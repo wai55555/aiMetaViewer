@@ -20,17 +20,24 @@ const adaptersSource = fs.readFileSync(path.join(extensionDir, 'adapters.js'), '
 const contentSource = fs.readFileSync(path.join(extensionDir, 'content.js'), 'utf8');
 const manifest = JSON.parse(fs.readFileSync(path.join(extensionDir, 'manifest.json'), 'utf8'));
 
-/** 画像要素のスタブ（closest は data-file-url を持つ祖先だけ返す）。 */
-function imageStub({ src = '', fileUrl = null, holderSrc = null } = {}) {
+/** 画像要素のスタブ（closest は data-file-url の祖先と article[data-tags] を返す）。 */
+function imageStub({ src = '', fileUrl = null, tags = null, holderSrc = null } = {}) {
     const holder = fileUrl == null
         ? null
         : { getAttribute: name => (name === 'data-file-url' ? fileUrl : null) };
+    const article = tags == null
+        ? null
+        : { getAttribute: name => (name === 'data-tags' ? tags : null) };
     return {
         currentSrc: src,
         src,
         _holderSrc: holderSrc,
         getAttribute: name => (name === 'data-file-url' ? fileUrl : null),
-        closest: selector => (selector === '[data-file-url]' ? holder : null),
+        closest: selector => {
+            if (selector === '[data-file-url]') return holder;
+            if (selector === 'article[data-tags]') return article;
+            return null;
+        },
     };
 }
 
@@ -161,4 +168,50 @@ test('the adapter paces automatic analysis of gallery thumbnails', () => {
     assert.match(contentSource, /this\.pacingTimer = setTimeout\(\(\) => \{/);
     // 間隔の判定はアダプターの宣言だけを見る（= 汎用フォールバックには効かない）。
     assert.match(contentSource, /const interval = Number\(adapter\.requestIntervalMs\);/);
+});
+
+test('video posts on list pages resolve to the mp4 original from the poster', () => {
+    const adapter = findAdapter(loadAdapters('aibooru.online'));
+    const poster = `https://cdn.example-cdn.test/180x180/4b/f9/${MD5}.jpg`;
+    const videoPost = imageStub({ src: poster, tags: '1girl animated highres video solo' });
+
+    assert.equal(
+        adapter.videoOriginal(videoPost),
+        `https://cdn.example-cdn.test/original/4b/f9/${MD5}.mp4`
+    );
+    // 一覧のポスターはタグ推定なので画像解析は止めない（gif / zip を巻き込まない）。
+    assert.equal(adapter.isAnalysisExcluded(videoPost), false);
+    // ただし画像経路には動画の原本を流さない（サムネイル JPEG を見るだけ）。
+    assert.equal(adapter.resolve(videoPost), null);
+
+    const imagePost = imageStub({ src: poster, tags: '1girl highres solo' });
+    assert.equal(adapter.videoOriginal(imagePost), '');
+    assert.equal(adapter.isAnalysisExcluded(imagePost), false);
+    assert.ok(Array.isArray(adapter.resolve(imagePost)), 'image posts still resolve as images');
+});
+
+test('video posts on post pages use the container file-url', () => {
+    const adapter = findAdapter(loadAdapters('aibooru.online'));
+    const mp4 = `https://cdn.example-cdn.test/original/4b/f9/${MD5}.mp4`;
+    const video = imageStub({ src: mp4, fileUrl: mp4, tags: 'animated video' });
+    assert.equal(adapter.videoOriginal(video), mp4);
+    assert.equal(adapter.isAnalysisExcluded(video), true);
+
+    // 画像の data-file-url は動画経路に流さない。
+    const png = `https://cdn.example-cdn.test/original/4b/f9/${MD5}.png`;
+    const image = imageStub({ src: png, fileUrl: png });
+    assert.equal(adapter.videoOriginal(image), '');
+    assert.equal(adapter.isAnalysisExcluded(image), false);
+    assert.equal(adapter.resolve(image), png);
+});
+
+test('content.js routes adapter-reported video originals into the video path', () => {
+    assert.match(contentSource, /function getAdapterVideoOriginal\(element\)/);
+    assert.match(contentSource, /return Boolean\(getVideoLinkedAnchor\(img\)\) \|\| Boolean\(getAdapterVideoOriginal\(img\)\);/);
+    assert.match(contentSource, /const adapterSource = getAdapterVideoOriginal\(element\);/);
+    assert.match(contentSource, /if \(adapterSource\) \{/);
+    // 画像経路はアダプターの除外判定を resolve より先に見る。
+    const excludeIndex = contentSource.indexOf('adapter.isAnalysisExcluded?.(img)');
+    const resolveIndex = contentSource.indexOf('adapter.resolve(img)');
+    assert.ok(excludeIndex > 0 && resolveIndex > excludeIndex, 'exclusion is checked before resolve');
 });

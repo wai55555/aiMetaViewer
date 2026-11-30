@@ -1515,12 +1515,43 @@ function getVideoLinkedAnchor(img) {
         : null;
 }
 
+/**
+ * アダプターが「この要素の原本は動画」と申告している場合の URL。
+ * booru の一覧サムネイルは <a href> が投稿ページを指すため、リンク判定では拾えない。
+ * @param {Element} element
+ * @returns {string|null}
+ */
+function getAdapterVideoOriginal(element) {
+    if (!element || !Array.isArray(window.SiteAdapters)) return null;
+    for (const adapter of window.SiteAdapters) {
+        if (!adapter || typeof adapter.videoOriginal !== 'function') continue;
+        try {
+            if (adapter.match() !== true) continue;
+            const value = adapter.videoOriginal(element);
+            if (typeof value === 'string' && value) return value;
+        } catch (error) {
+            // アダプターの失敗は動画判定そのものを壊さない。
+        }
+    }
+    return null;
+}
+
 function isVideoLinkedThumbnail(img) {
-    return Boolean(getVideoLinkedAnchor(img));
+    return Boolean(getVideoLinkedAnchor(img)) || Boolean(getAdapterVideoOriginal(img));
 }
 
 function getVideoMetadataSource(element) {
     if (!element || !element.isConnected) return null;
+    // アダプターが原本を返すならそれを優先する（<video src> はサンプル版のことがある）。
+    const adapterSource = getAdapterVideoOriginal(element);
+    if (adapterSource) {
+        try {
+            const url = new URL(adapterSource, document.baseURI);
+            if (['http:', 'https:', 'file:'].includes(url.protocol)) return url.href;
+        } catch (error) {
+            // 解決できない場合は従来の経路へ落とす。
+        }
+    }
     let value = '';
     if (element.tagName === 'VIDEO') {
         value = element.currentSrc || element.src || element.querySelector('source[src]')?.src || '';

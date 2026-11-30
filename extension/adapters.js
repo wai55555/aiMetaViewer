@@ -131,6 +131,11 @@ function civitaiApiOrigin() {
 // （メタデータを保持し得る PNG を先頭に置く）。
 const DANBOORU_HOSTS = /(^|\.)aibooru\.online$/i;
 const DANBOORU_ORIGINAL_EXTENSIONS = Object.freeze(['png', 'jpg', 'webp']);
+// 動画投稿の原本。この系列は mp4 に統一されている（webm は観測していない）。
+const DANBOORU_VIDEO_EXTENSIONS = Object.freeze(['mp4']);
+const DANBOORU_VIDEO_FILE = /\.(?:mp4|m4v|mov|webm|mkv)$/i;
+// 一覧のサムネイルには拡張子が無いので、タグで動画投稿を見分ける。
+const DANBOORU_VIDEO_TAGS = /(?:^|\s)(?:video|animated)(?:\s|$)/;
 const DANBOORU_THUMB_PATTERN =
     /\/\/([^/]+)\/(?:180x180|inline-preview|preview|sample)\/([0-9a-f]{2})\/([0-9a-f]{2})\/(?:sample-)?([0-9a-f]{32})\.[a-z0-9]+/i;
 
@@ -139,14 +144,35 @@ const DANBOORU_THUMB_PATTERN =
  * @param {string} src
  * @returns {string[]|null}
  */
-function danbooruOriginalCandidates(src) {
+function danbooruOriginalCandidates(src, extensions = DANBOORU_ORIGINAL_EXTENSIONS) {
     const match = String(src || '').match(DANBOORU_THUMB_PATTERN);
     if (!match) return null;
     const host = match[1];
     const dirA = match[2];
     const dirB = match[3];
     const md5 = match[4];
-    return DANBOORU_ORIGINAL_EXTENSIONS.map(ext => `https://${host}/original/${dirA}/${dirB}/${md5}.${ext}`);
+    return extensions.map(ext => `https://${host}/original/${dirA}/${dirB}/${md5}.${ext}`);
+}
+
+/**
+ * 動画投稿の原本 URL（無ければ空文字）。
+ * 投稿ページは画像コンテナの data-file-url が mp4 を指す。一覧ページはサムネイルの
+ * md5 とタグ（video / animated）から原本を組み立てる。
+ * @param {Element} element - img / video
+ * @returns {string}
+ */
+function danbooruVideoOriginal(element) {
+    if (!element) return '';
+    const fromDom = danbooruFileUrlFromDom(element);
+    if (fromDom && DANBOORU_VIDEO_FILE.test(fromDom)) return fromDom;
+    const article = typeof element.closest === 'function' ? element.closest('article[data-tags]') : null;
+    const tags = article ? String(article.getAttribute('data-tags') || '') : '';
+    if (!DANBOORU_VIDEO_TAGS.test(tags)) return '';
+    const candidates = danbooruOriginalCandidates(
+        element.currentSrc || element.src,
+        DANBOORU_VIDEO_EXTENSIONS
+    );
+    return Array.isArray(candidates) && candidates.length > 0 ? candidates[0] : '';
 }
 
 /**
@@ -376,9 +402,20 @@ window.SiteAdapters = [
         // 一覧をスクロールしただけで原本へ連続アクセスしないよう、解析の開始間隔を空ける
         // （hover は対象外。ユーザー操作は即時に始める）。
         requestIntervalMs: 300,
+        // 動画そのものを表示している要素（投稿ページの <video> コンテナ）だけ画像解析から外す。
+        // 一覧のポスターはタグ推定なので、gif / zip を巻き込まないよう除外しない。
+        isAnalysisExcluded: (img) => {
+            const fromDom = danbooruFileUrlFromDom(img);
+            return Boolean(fromDom && DANBOORU_VIDEO_FILE.test(fromDom));
+        },
+        // 動画経路から参照される原本（投稿ページの <video>、一覧のポスター）。
+        videoOriginal: (element) => danbooruVideoOriginal(element),
         resolve: (img) => {
             const fromDom = danbooruFileUrlFromDom(img);
-            if (fromDom) return fromDom;
+            // 動画の URL は画像経路へ流さない（形式判定で失敗するだけ）。
+            if (fromDom) return DANBOORU_VIDEO_FILE.test(fromDom) ? null : fromDom;
+            // 一覧の動画投稿もポスターを画像として解決しない。
+            if (danbooruVideoOriginal(img)) return null;
             return danbooruOriginalCandidates(img?.currentSrc || img?.src);
         },
     },
