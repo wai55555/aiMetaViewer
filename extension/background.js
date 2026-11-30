@@ -434,6 +434,9 @@ class PersistentLRUCache {
             if (cachedValue && typeof cachedValue === 'object' && cachedValue[CACHE_ENTRY_MARKER] === true) {
                 if (cachedValue.scannerVersion && cachedValue.scannerVersion !== PNG_SCANNER_CACHE_VERSION) return undefined;
                 if (cachedValue.parserVersion && cachedValue.parserVersion !== PARSER_CACHE_VERSION) return undefined;
+                // 動画エントリは版数が一致しない限り使わない（判定を変えたときに
+                // 古い resolved を返してバッジが残るのを防ぐ）。
+                if (cachedValue.videoParserVersion && cachedValue.videoParserVersion !== VIDEO_PARSER_CACHE_VERSION) return undefined;
                 const metadata = cachedValue.metadata;
                 if (metadata && typeof metadata === 'object' && cachedValue.parserState) {
                     Object.defineProperty(metadata, 'cacheEntryState', {
@@ -488,11 +491,12 @@ class PersistentLRUCache {
 
             this.index.set(url, { t: Date.now(), s: size });
             this.totalBytes += size;
-            const cacheValue = options.scannerVersion || options.parserVersion || options.parserState
+            const cacheValue = options.scannerVersion || options.parserVersion || options.videoParserVersion || options.parserState
                 ? {
                     [CACHE_ENTRY_MARKER]: true,
                     ...(options.scannerVersion ? { scannerVersion: options.scannerVersion } : {}),
                     ...(options.parserVersion ? { parserVersion: options.parserVersion } : {}),
+                    ...(options.videoParserVersion ? { videoParserVersion: options.videoParserVersion } : {}),
                     ...(options.parserState ? { parserState: options.parserState } : {}),
                     metadata,
                 }
@@ -591,6 +595,10 @@ class PersistentLRUCache {
         }
     }
 }
+
+// 動画メタデータのキャッシュ版数。動画パーサの判定を変えたらこの値を上げる。
+// 旧版で保存されたエントリは読み出し時に捨てられ、次回表示で再解析される。
+const VIDEO_PARSER_CACHE_VERSION = 'video-parser-v2';
 
 // 永続キャッシュインスタンス
 const metadataCache = new PersistentLRUCache(2000);
@@ -1615,7 +1623,7 @@ function requestImageMetadata(imageUrl, { tabId = null, priority = ANALYSIS_PRIO
 }
 
 function requestVideoMetadata(videoUrl, { tabId = null } = {}) {
-    const cacheUrl = `video-metadata-v1:${videoUrl}`;
+    const cacheUrl = `video-metadata-v2:${videoUrl}`;
     const existing = inFlightVideoAnalyses.get(cacheUrl);
     if (existing && !existing.settled && !existing.signal?.aborted) {
         existing.activeRefs += 1;
@@ -1666,7 +1674,7 @@ function requestVideoMetadata(videoUrl, { tabId = null } = {}) {
 }
 
 function cancelVideoMetadata(videoUrl) {
-    const entry = inFlightVideoAnalyses.get(`video-metadata-v1:${videoUrl}`);
+    const entry = inFlightVideoAnalyses.get(`video-metadata-v2:${videoUrl}`);
     if (!entry || entry.settled || entry.activeRefs <= 0) return false;
     entry.activeRefs -= 1;
     if (entry.activeRefs > 0 || !entry.controller) return false;
@@ -3100,11 +3108,17 @@ async function handleFetchVideoMetadata(videoUrl, signal, cacheUrl) {
         if (state === 'resolved' && Object.keys(parserResult).length > 0) {
             const metadata = {};
             for (const [key, value] of Object.entries(parserResult)) metadata[key] = value;
-            await metadataCache.set(cacheUrl, metadata, { parserState: 'resolved' });
+            await metadataCache.set(cacheUrl, metadata, {
+                parserState: 'resolved',
+                videoParserVersion: VIDEO_PARSER_CACHE_VERSION,
+            });
             return { success: true, analysisState: 'resolved', metadata, format: parserResult.format || 'video' };
         }
         if (state === 'empty-confirmed' || state === 'unsupported-format') {
-            await metadataCache.set(cacheUrl, {}, { parserState: state });
+            await metadataCache.set(cacheUrl, {}, {
+                parserState: state,
+                videoParserVersion: VIDEO_PARSER_CACHE_VERSION,
+            });
             return { success: true, analysisState: 'confirmed-empty', metadata: {}, parserState: state, format: parserResult.format || 'video' };
         }
         return {

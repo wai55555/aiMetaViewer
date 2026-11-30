@@ -179,3 +179,38 @@ test('cache get refreshes insertion order without changing FIFO eviction semanti
     await cache.set('added', { value: 'added' });
     assert.deepEqual(Array.from(cache.index.keys()), ['newest', 'oldest', 'added']);
 });
+
+/*
+ * 動画メタデータのキャッシュ版数。
+ *
+ * 動画パーサの判定を変えても、旧版で resolved として保存されたエントリが
+ * そのまま返ると「メタデータが無いのにバッジが出る」状態が残る。
+ * 版数が一致しない動画エントリは読み出し時に捨てる。
+ */
+test('video cache entries are versioned and stale versions are ignored', async () => {
+    const { cache, store, context } = createCache();
+    const url = 'video-metadata-v2:https://example.test/a.mp4';
+    const written = await cache.set(url, { 'Video Tag: ©too': 'Lavf58.45.100' }, {
+        parserState: 'resolved',
+        videoParserVersion: 'video-parser-v2',
+    });
+    assert.notEqual(written.stored, false, 'the entry is stored');
+
+    const key = cache.cacheKeyPrefix + url;
+    assert.equal(store.get(key).videoParserVersion, 'video-parser-v2');
+    assert.equal(store.get(key).parserState, 'resolved');
+
+    const hit = await cache.get(url);
+    assert.equal(hit['Video Tag: ©too'], 'Lavf58.45.100');
+
+    // 版数が上がったら旧エントリは miss になる（保存済みの版数違いを再現）。
+    store.set(key, { ...store.get(key), videoParserVersion: 'video-parser-v1' });
+    assert.equal(await cache.get(url), undefined);
+    void context;
+});
+
+test('the video cache namespace was bumped so pre-fix entries are not reused', () => {
+    assert.equal(backgroundSource.includes('video-metadata-v1:'), false);
+    assert.equal(backgroundSource.includes('video-metadata-v2:'), true);
+    assert.match(backgroundSource, /videoParserVersion: VIDEO_PARSER_CACHE_VERSION/);
+});
