@@ -1256,6 +1256,33 @@ function mediaExportStem(mediaUrl) {
 }
 
 /**
+ * テキストを Blob にして、ブラウザの download 属性で保存する。
+ *
+ * chrome.downloads.download() に data URL を渡すと、現行の Chrome は
+ * filename を無視して MIME 由来の既定名（download.json）で保存する。
+ * download 属性はその制限を受けず、付けた名前がそのまま使われる。
+ * @param {string} text - 保存する内容
+ * @param {string} filename - 保存名
+ * @param {string} mimeType - Blob の MIME タイプ
+ * @returns {string} - 生成した blob URL（再利用はしない）
+ */
+function saveTextFileWithDownloadAttribute(text, filename, mimeType = 'application/json') {
+    const blob = new Blob([text], { type: mimeType });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = filename;
+    link.style.display = 'none';
+    const parent = document.body || document.documentElement;
+    parent.appendChild(link);
+    link.click();
+    link.remove();
+    // ダウンロードが始まるまで URL を残す。
+    setTimeout(() => URL.revokeObjectURL(url), 60000);
+    return url;
+}
+
+/**
  * ComfyUI のグラフ JSON をファイル保存するための記述子を組み立てる。
  * ワークフロー（UI 形式）を主、API 形式のプロンプトを従として返す。
  * @param {Object|null} metadata - モーダルに渡されたメタデータ
@@ -2156,15 +2183,8 @@ async function createModal(metadata, imageUrl = null, options = {}) {
             event.stopPropagation();
             jsonBtn.disabled = true;
             try {
-                const response = await sendBackgroundMessage({
-                    action: 'downloadMetadataJson',
-                    filename: descriptor.filename,
-                    text: descriptor.text,
-                });
-                if (!response || response.success !== true) {
-                    throw new Error(response && response.error ? response.error : 'Download failed');
-                }
-                showNotification(`${response.filename || descriptor.filename} saved`);
+                saveTextFileWithDownloadAttribute(descriptor.text, descriptor.filename);
+                showNotification(`${descriptor.filename} saved`);
             } catch (error) {
                 showNotification('Error: ' + error.message, 'error');
             } finally {
@@ -3205,6 +3225,7 @@ window.detectGenerator = detectGenerator;
 window.buildSections = buildSections;
 window.buildGrid = buildGrid;
 window.buildComfyJsonExports = buildComfyJsonExports;
+window.saveTextFileWithDownloadAttribute = saveTextFileWithDownloadAttribute;
 window.createStealthSection = createStealthSection;
 window.observeVideoMetadata = observeVideoMetadata;
 window.observeGenericSafetensorsLinks = observeGenericSafetensorsLinks;

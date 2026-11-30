@@ -83,15 +83,79 @@ test('the export name follows the original file name but stays filesystem-safe',
     assert.equal(longName.slice(-5), '.json');
 });
 
-test('the modal footer offers the download and the worker saves it with a unique name', () => {
+test('the export is handed to the browser download attribute with the media-derived name', () => {
+    // 疑似 DOM: <a> の download 属性とクリック、Blob の中身だけを見る。
+    const created = [];
+    class FakeLink {
+        constructor() {
+            this.style = {};
+            this.attributes = {};
+            this.clicked = 0;
+            this.parent = null;
+        }
+        set download(value) { this.attributes.download = String(value); }
+        get download() { return this.attributes.download; }
+        set href(value) { this.attributes.href = String(value); }
+        get href() { return this.attributes.href; }
+        click() { this.clicked += 1; }
+        remove() { if (this.parent) this.parent.children = this.parent.children.filter(node => node !== this); }
+    }
+    const body = {
+        children: [],
+        appendChild(node) { node.parent = this; this.children.push(node); return node; },
+    };
+    const revoked = [];
+    const scheduled = [];
+    let blobArgs = null;
+    // URL のコンストラクタはそのまま（保存名の算出に使う）、静的メソッドだけ差し替える。
+    class DownloadURL extends URL {}
+    DownloadURL.createObjectURL = blob => { blobArgs = blob; return 'blob:https://example.com/fake'; };
+    DownloadURL.revokeObjectURL = url => { revoked.push(url); };
+    const context = {
+        console,
+        window: { ComfyUIParser },
+        URL: DownloadURL,
+        Blob,
+        setTimeout: (callback, delay) => { scheduled.push({ callback, delay }); return 0; },
+        JSON,
+        String,
+        Object,
+        Array,
+        document: {
+            body,
+            documentElement: body,
+            createElement(tag) { const link = new FakeLink(); link.tag = tag; created.push(link); return link; },
+        },
+    };
+    vm.createContext(context);
+    vm.runInContext(uiSource, context);
+
+    const [entry] = context.window.buildComfyJsonExports({ workflow: uiWorkflow }, 'https://example.com/foo.png');
+    const blobUrl = context.window.saveTextFileWithDownloadAttribute(entry.text, entry.filename);
+
+    assert.equal(blobUrl, 'blob:https://example.com/fake');
+    assert.equal(created.length, 1);
+    const [anchor] = created;
+    assert.equal(anchor.tag, 'a');
+    // Chrome ignores `filename` for data: URLs in chrome.downloads.download(),
+    // so the name must travel through the anchor's download attribute.
+    assert.equal(anchor.download, 'foo.json');
+    assert.equal(anchor.href, 'blob:https://example.com/fake');
+    assert.equal(anchor.clicked, 1);
+    assert.equal(anchor.style.display, 'none');
+    assert.equal(body.children.length, 0, 'the temporary anchor is removed again');
+    assert.equal(blobArgs.type, 'application/json');
+    assert.equal(scheduled.length, 1, 'the blob URL is released later, not immediately');
+    scheduled[0].callback();
+    assert.deepEqual(revoked, ['blob:https://example.com/fake']);
+});
+
+test('the footer wiring names the button, the payload and the saved file', () => {
     assert.match(uiSource, /buildComfyJsonExports\(metadata, imageUrl\)/);
     assert.match(uiSource, /footer\.appendChild\(jsonBtn\)/);
-    assert.match(uiSource, /action: 'downloadMetadataJson'/);
     assert.match(uiSource, /jsonBtn\.dataset\.filename = descriptor\.filename/);
-
-    assert.match(backgroundSource, /if \(request\.action === 'downloadMetadataJson'\)/);
-    assert.match(backgroundSource, /async function handleDownloadMetadataJson\(/);
-    assert.match(backgroundSource, /conflictAction: 'uniquify'/);
-    assert.match(backgroundSource, /data:application\/json;charset=utf-8/);
-    assert.match(backgroundSource, /function sanitizeDownloadFilename\(/);
+    assert.match(uiSource, /saveTextFileWithDownloadAttribute\(descriptor\.text, descriptor\.filename\)/);
+    // data URL + downloads API の組み合わせは現行 Chrome で名前が捨てられるため使わない。
+    assert.doesNotMatch(uiSource, /action: 'downloadMetadataJson'/);
+    assert.doesNotMatch(backgroundSource, /downloadMetadataJson/);
 });
