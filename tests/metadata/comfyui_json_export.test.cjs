@@ -3,7 +3,9 @@
  *
  * The modal saves the embedded ComfyUI graph as a JSON file. The file name
  * follows the original image/video file name, so the workflow can be dropped
- * back into ComfyUI without renaming it by hand.
+ * back into ComfyUI without renaming it by hand. Sites whose media names are
+ * meaningless hashes get a "site_postId" name instead, while board threads
+ * keep the media name (there it is the post id).
  */
 'use strict';
 
@@ -21,6 +23,8 @@ const backgroundSource = fs.readFileSync(path.join(REPO, 'extension/background.j
 const uiContext = { window: { ComfyUIParser }, console, URL, JSON, String, Object, Array };
 vm.runInNewContext(uiSource, uiContext);
 const buildExports = uiContext.window.buildComfyJsonExports;
+const exportFileStem = uiContext.window.exportFileStem;
+const stemFor = (pageUrl, mediaUrl) => exportFileStem(pageUrl, mediaUrl);
 
 const apiPrompt = {
     '1': { class_type: 'CLIPTextEncode', inputs: { text: 'positive prompt' } },
@@ -158,4 +162,65 @@ test('the footer wiring names the button, the payload and the saved file', () =>
     // data URL + downloads API の組み合わせは現行 Chrome で名前が捨てられるため使わない。
     assert.doesNotMatch(uiSource, /action: 'downloadMetadataJson'/);
     assert.doesNotMatch(backgroundSource, /downloadMetadataJson/);
+});
+
+test('board threads keep the media file name after site, board and thread id', () => {
+    // ふたば: スレッドは /<board>/res/<thread>.htm、画像は /<board>/src/<timestamp>.jpg
+    const page = 'https://may.2chan.net/b/res/1759999999000.htm';
+    assert.equal(stemFor(page, 'https://may.2chan.net/b/src/1759999999123.jpg'), 'futaba_b_1759999999000_1759999999123');
+    assert.equal(stemFor(page, 'https://may.2chan.net/b/src/1759999999123.webm'), 'futaba_b_1759999999000_1759999999123');
+    // 板の一覧から開いた場合はスレッドIDが無いので、板名と元ファイル名だけ残す。
+    assert.equal(stemFor('https://may.2chan.net/b/', 'https://may.2chan.net/b/src/1759999999123.jpg'), 'futaba_b_1759999999123');
+    // 2chan 系でも板名が取れない URL ではサイト別ルールを適用しない。
+    assert.equal(stemFor('https://2chan.net/', 'https://may.2chan.net/b/src/1759999999123.jpg'), '1759999999123');
+});
+
+test('hash-named media is replaced by site and post id', () => {
+    const md5 = 'ab'.repeat(16);
+    // Danbooru 系は共通URL。/posts/<id> とサイト名だけを残す。
+    assert.equal(stemFor('https://danbooru.donmai.us/posts/123456?q=test',
+        `https://cdn.donmai.us/original/ab/cd/${md5}.png`), 'danbooru_123456');
+    assert.equal(stemFor('https://aibooru.online/posts/4242',
+        `https://cdn.aibooru.online/original/ab/cd/${md5}.webp`), 'aibooru_4242');
+    // Civitai の CDN 名は UUID なので投稿IDだけ。
+    assert.equal(stemFor('https://civitai.com/images/1234567',
+        'https://image.civitai.com/xG1nkqKTMzGDvpLrqFT7WA/9daebb64-42ff-4292-9f25-6dfe8de3a665/width=450/image.jpeg'),
+        'civitai_1234567');
+    // 一覧ページなどで投稿IDが取れない場合は元ファイル名へフォールバック。
+    assert.equal(stemFor('https://danbooru.donmai.us/posts?tags=test',
+        `https://cdn.donmai.us/original/ab/cd/${md5}.png`), md5);
+});
+
+test('meaningful media names are kept and not duplicated', () => {
+    // Pixiv の元ファイル名は <id>_p<i>。投稿IDの繰り返しは落とす。
+    assert.equal(stemFor('https://www.pixiv.net/artworks/12345678',
+        'https://i.pximg.net/img-original/img/2024/01/02/03/04/05/12345678_p0.png'), 'pixiv_12345678_p0');
+    assert.equal(stemFor('https://www.pixiv.net/artworks/12345678',
+        'https://i.pximg.net/img-original/img/2024/01/02/03/04/05/12345678.png'), 'pixiv_12345678');
+    // クエリからも投稿IDを拾う。
+    assert.equal(stemFor('https://www.pixiv.net/member_illust.php?illust_id=87654321',
+        'https://i.pximg.net/img-original/img/2024/01/02/03/04/05/87654321_p2.jpg'), 'pixiv_87654321_p2');
+    // Discord は投稿ID（メッセージID）＋元ファイル名。
+    assert.equal(stemFor('https://discord.com/channels/1284860627151753359/1326573297953148968/1326573297953148969',
+        'https://cdn.discordapp.com/attachments/1326573297953148968/1326573297953148969/00103-4200756156.png?ex=1'),
+        'discord_1326573297953148969_00103-4200756156');
+});
+
+test('sites without a rule and 4chan keep the media name only', () => {
+    assert.equal(stemFor('https://example.com/gallery/photo.PNG?w=832', 'https://example.com/gallery/photo.PNG?w=832'), 'photo');
+    // 4chan は対象外（メタデータが無いため）。サイト名を付けない。
+    assert.equal(stemFor('https://boards.4chan.org/g/thread/1759999999',
+        'https://i.4cdn.org/g/1759999999123456.jpg'), '1759999999123456');
+    // file:// のローカル画像も元ファイル名のまま。
+    assert.equal(stemFor('file:///C:/Users/y/Pictures/asdf.png', 'file:///C:/Users/y/Pictures/asdf.png'), 'asdf');
+});
+
+test('the site rule composes with the workflow / API prompt suffixes', () => {
+    const page = 'https://may.2chan.net/b/res/1759999999000.htm';
+    const media = 'https://may.2chan.net/b/src/1759999999123.jpg';
+    const entries = buildExports({ workflow: uiWorkflow, prompt: apiPrompt }, media, page);
+    assert.deepEqual(Array.from(entries, entry => entry.filename), [
+        'futaba_b_1759999999000_1759999999123.json',
+        'futaba_b_1759999999000_1759999999123.api-prompt.json',
+    ]);
 });
