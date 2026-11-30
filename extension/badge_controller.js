@@ -319,6 +319,13 @@ function createPositionUpdater(el, badge, { isDiscord = false, isPixiv = false }
 }
 
 /**
+ * 画像バッジのホバー表示遅延。
+ * モーダルを閉じた直後はポインタが画像の上に戻るため、この遅延がそのまま
+ * 「バッジが戻るまでの待ち時間」になる。体感で遅いので短くする。
+ */
+const IMAGE_BADGE_SHOW_DELAY_MS = 50;
+
+/**
  * ホバー制御（表示/非表示の遅延）を設定する
  * @param {HTMLElement} el
  * @param {HTMLElement} badge
@@ -419,7 +426,7 @@ function attachBadgeToWebPage(img, badge) {
     window.addEventListener('scroll', onScroll, { passive: true, capture: true });
     resizeObserver.observe(img);
 
-    const showDelay = (isDiscord || isPixiv) ? 0 : 300;
+    const showDelay = (isDiscord || isPixiv) ? 0 : IMAGE_BADGE_SHOW_DELAY_MS;
     const { showBadge, hideBadge } = createHoverController(img, badge, { isDiscord, isPixiv, updatePosition, showDelay });
 
     processedImages.set(img, {

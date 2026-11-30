@@ -1713,13 +1713,20 @@ async function createModal(metadata, imageUrl = null, options = {}) {
     const closeModal = () => {
         if (closePromise) return closePromise;
         closePromise = (async () => {
+            // 閉じる操作は待たせない。セクション状態は先に控え、保存は後追いにする
+            // （バッジが再表示されるまでの体感が storage の往復に引きずられるため）。
+            let states = {};
             try {
-                await sectionStateStore.mergeAndSave(collectSectionStates());
+                states = collectSectionStates();
+            } catch (error) {
+                states = {};
+            }
+            overlay.remove();
+            document.removeEventListener('keydown', handleEsc);
+            try {
+                await sectionStateStore.mergeAndSave(states);
             } catch (error) {
                 // 保存失敗時もModalの終了処理は継続する。
-            } finally {
-                overlay.remove();
-                document.removeEventListener('keydown', handleEsc);
             }
         })();
         return closePromise;

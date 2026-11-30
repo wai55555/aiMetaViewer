@@ -1,0 +1,133 @@
+/*
+ * バッジの表示タイミング。
+ *
+ * モーダルを閉じるとポインタが画像の上に戻るため、バッジの「表示遅延」が
+ * そのまま再表示までの待ち時間になる。以前は 300ms で、閉じたあとの戻りが
+ * もたついて見えた。画像バッジは 50ms に短縮し、Discord / Pixiv の常時表示は
+ * 従来どおり 0ms のままにする。
+ *
+ * あわせて、モーダルの終了処理が storage の往復を待ってから overlay を消していたのを、
+ * 先に消して保存を後追いにする（閉じる操作を待たせない）。
+ */
+'use strict';
+
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const vm = require('node:vm');
+
+const REPO = path.resolve(__dirname, '../..');
+const badgeSource = fs.readFileSync(path.join(REPO, 'extension/badge_controller.js'), 'utf8');
+const uiSource = fs.readFileSync(path.join(REPO, 'extension/ui.js'), 'utf8');
+
+function fakeClassList() {
+    const set = new Set();
+    return {
+        add: (...names) => names.forEach(name => set.add(name)),
+        remove: (...names) => names.forEach(name => set.delete(name)),
+        contains: name => set.has(name),
+        toggle: name => (set.has(name) ? (set.delete(name), false) : (set.add(name), true)),
+    };
+}
+
+function loadBadgeController() {
+    const timers = [];
+    const context = {
+        console,
+        Map,
+        Set,
+        WeakMap,
+        WeakSet,
+        Promise,
+        JSON,
+        Math,
+        Object,
+        Array,
+        String,
+        Number,
+        Boolean,
+        RegExp,
+        Error,
+        Date,
+        setTimeout: (callback, delay) => {
+            timers.push({ callback, delay });
+            return timers.length;
+        },
+        clearTimeout: () => {},
+        setInterval: () => 0,
+        clearInterval: () => {},
+        MutationObserver: class { observe() {} disconnect() {} takeRecords() { return []; } },
+        IntersectionObserver: class { observe() {} disconnect() {} },
+        ResizeObserver: class { observe() {} unobserve() {} disconnect() {} },
+        chrome: {
+            runtime: { onMessage: { addListener: () => {} }, sendMessage: () => {}, lastError: null },
+            storage: {
+                local: { get: () => {}, set: () => {} },
+                sync: { get: () => {}, set: () => {} },
+                onChanged: { addListener: () => {} },
+            },
+        },
+        document: {
+            body: { appendChild() {}, removeChild() {} },
+            addEventListener: () => {},
+            removeEventListener: () => {},
+            createElement: () => ({
+                classList: fakeClassList(),
+                style: {},
+                dataset: {},
+                setAttribute() {},
+                addEventListener() {},
+                appendChild() {},
+            }),
+            documentElement: { style: {} },
+        },
+        navigator: { userAgent: 'node' },
+        location: { hostname: 'example.test' },
+    };
+    context.window = context;
+    context.globalThis = context;
+    vm.createContext(context);
+    vm.runInContext(badgeSource, context, { filename: 'badge_controller.js' });
+    return { context, timers };
+}
+
+test('image badges reveal in 50ms, and Discord/Pixiv stay instant', () => {
+    const { context, timers } = loadBadgeController();
+    assert.equal(
+        vm.runInContext('IMAGE_BADGE_SHOW_DELAY_MS', context),
+        50,
+        'image reveal delay is 50ms'
+    );
+    assert.match(
+        badgeSource,
+        /const showDelay = \(isDiscord \|\| isPixiv\) \? 0 : IMAGE_BADGE_SHOW_DELAY_MS;/,
+        'the image path uses the short delay and keeps Discord/Pixiv instant'
+    );
+
+    // 仕組みの確認: showDelay を渡した分だけ待ってから visible を付ける。
+    const el = { addEventListener: () => {} };
+    const badge = { classList: fakeClassList(), addEventListener: () => {} };
+    const { showBadge } = context.createHoverController(el, badge, {
+        updatePosition: () => {},
+        showDelay: 50,
+    });
+
+    showBadge();
+    assert.equal(badge.classList.contains('visible'), false, 'not shown synchronously');
+    assert.equal(timers.at(-1).delay, 50, 'scheduled with the 50ms delay');
+    assert.equal(badge.classList.contains('visible'), false);
+
+    // 予約されたコールバックを実行すると表示される。
+    timers.at(-1).callback();
+    assert.equal(badge.classList.contains('visible'), true);
+});
+
+test('closing the modal removes the overlay before saving section state', () => {
+    const closeIndex = uiSource.indexOf('overlay.remove();\n            document.removeEventListener(\'keydown\', handleEsc);');
+    assert.ok(closeIndex > 0, 'overlay removal is immediate in closeModal');
+    const saveIndex = uiSource.indexOf('await sectionStateStore.mergeAndSave(states);');
+    assert.ok(saveIndex > 0, 'state is saved afterwards');
+    assert.ok(closeIndex < saveIndex, 'the overlay goes away first');
+    assert.match(uiSource, /states = collectSectionStates\(\);/, 'state is snapshotted before removal');
+});
