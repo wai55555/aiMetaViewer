@@ -547,6 +547,8 @@ async function checkImageMetadata(img, requestOptions = {}) {
     // ターゲットURLの解決
     let targetUrl = src;
     let isLinkedImage = false;
+    // サムネイルが解析の入口になるサイト（booru 系など）はサイズ下限を適用しない。
+    let adapterIgnoresSizeLimits = false;
 
     // アダプターを使ってオリジナル画像を探索（対象ホストでのみ adapters.js が読み込まれる）
     if (Array.isArray(window.SiteAdapters)) {
@@ -557,6 +559,7 @@ async function checkImageMetadata(img, requestOptions = {}) {
                     debugLog('[AI Meta Viewer] Image is excluded by site adapter:', src.substring(0, 80));
                     return;
                 }
+                if (adapter.ignoreSizeLimits === true) adapterIgnoresSizeLimits = true;
                 const resolvedUrl = adapter.resolve(img);
                 if (resolvedUrl) {
                     targetUrl = resolvedUrl;
@@ -598,12 +601,14 @@ async function checkImageMetadata(img, requestOptions = {}) {
     let isTooSmall = false;
 
     // リンク画像でない場合（直接表示など）は、設定された最小画素数でチェック
-    if (!debugAllDetections && !isLinkedImage && pixelCount < settings.minPixelCount) {
+    if (!debugAllDetections && !adapterIgnoresSizeLimits && !isLinkedImage && pixelCount < settings.minPixelCount) {
         isTooSmall = true;
     }
 
-    // リンク画像の場合でも、設定された最小サイズ未満は除外（デフォルト200x200）
-    if (!debugAllDetections && isLinkedImage && (actualWidth < settings.minImageSize || actualHeight < settings.minImageSize)) {
+    // リンク画像の場合でも、設定された最小サイズ未満は除外（デフォルト200x200）。
+    // ただしアダプターが「サムネイルが入口」と宣言しているサイトは下限を外す。
+    if (!debugAllDetections && !adapterIgnoresSizeLimits && isLinkedImage &&
+        (actualWidth < settings.minImageSize || actualHeight < settings.minImageSize)) {
         isTooSmall = true;
     }
 
@@ -1198,6 +1203,34 @@ const MAX_PENDING_ANALYSIS_QUEUE = 32;
 /** content script から同時に送る解析要求の上限 */
 const MAX_INFLIGHT_VIEWPORT_ANALYSES = 4;
 
+// アダプターが requestIntervalMs を宣言しているサイトでは、解析の開始間隔を空ける。
+// 一覧サムネイルをスクロールしただけで原本へ連続アクセスするのを避けるためで、
+// ユーザー操作（hover）はこの間隔を通さない。
+let siteRequestIntervalMsCache = null;
+function siteRequestIntervalMs() {
+    if (siteRequestIntervalMsCache !== null) return siteRequestIntervalMsCache;
+    siteRequestIntervalMsCache = 0;
+    // adapters.js がまだ読まれていない場合は判定しない（次回に持ち越す）。
+    if (!Array.isArray(window.SiteAdapters)) {
+        siteRequestIntervalMsCache = null;
+        return 0;
+    }
+    for (const adapter of window.SiteAdapters) {
+        if (!adapter || typeof adapter.match !== 'function') continue;
+        const interval = Number(adapter.requestIntervalMs);
+        if (!(interval > 0)) continue;
+        try {
+            if (adapter.match() === true) {
+                siteRequestIntervalMsCache = interval;
+                break;
+            }
+        } catch (error) {
+            // 判定できないアダプターは無視する。
+        }
+    }
+    return siteRequestIntervalMsCache;
+}
+
 const viewportAnalysisQueue = {
     /** @type {Map<HTMLImageElement, {sequence: number}>} */
     pending: new Map(),
@@ -1206,6 +1239,8 @@ const viewportAnalysisQueue = {
     sequence: 0,
     observer: null,
     drainScheduled: false,
+    lastStartAt: 0,
+    pacingTimer: null,
 
     /**
      * viewport へ入った画像を待機列へ入れ、実行枠があればすぐに解析する。
@@ -1326,7 +1361,20 @@ const viewportAnalysisQueue = {
 
     /** 実行枠が空いている間、待機列から新しいものを取り出して開始する */
     drain() {
+        if (this.pacingTimer !== null) return;
+        const interval = siteRequestIntervalMs();
         while (this.running.size < MAX_INFLIGHT_VIEWPORT_ANALYSES && this.pending.size > 0) {
+            if (interval > 0) {
+                const wait = this.lastStartAt + interval - Date.now();
+                if (wait > 0) {
+                    this.pacingTimer = setTimeout(() => {
+                        this.pacingTimer = null;
+                        this.drain();
+                    }, wait);
+                    return;
+                }
+                this.lastStartAt = Date.now();
+            }
             const taken = this.takeNext();
             if (!taken) return;
             this.start(taken.img, taken.entry);

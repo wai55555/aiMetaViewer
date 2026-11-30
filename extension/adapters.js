@@ -124,6 +124,43 @@ function civitaiApiOrigin() {
     return 'https://civitai.com';
 }
 
+// --- Danbooru 2.x 系 ---
+// 投稿ページは画像コンテナに data-file-url を持つ。一覧ページのサムネイルは
+// cdn.<host>/180x180/<xx>/<yy>/<md5>.jpg で、原本は同じ CDN の
+// original/<xx>/<yy>/<md5>.<ext>。サムネイルからは拡張子が分からないため候補を順に試す
+// （メタデータを保持し得る PNG を先頭に置く）。
+const DANBOORU_HOSTS = /(^|\.)aibooru\.online$/i;
+const DANBOORU_ORIGINAL_EXTENSIONS = Object.freeze(['png', 'jpg', 'webp']);
+const DANBOORU_THUMB_PATTERN =
+    /\/\/([^/]+)\/(?:180x180|inline-preview|preview|sample)\/([0-9a-f]{2})\/([0-9a-f]{2})\/(?:sample-)?([0-9a-f]{32})\.[a-z0-9]+/i;
+
+/**
+ * サムネイル URL から原本の候補を作る。
+ * @param {string} src
+ * @returns {string[]|null}
+ */
+function danbooruOriginalCandidates(src) {
+    const match = String(src || '').match(DANBOORU_THUMB_PATTERN);
+    if (!match) return null;
+    const host = match[1];
+    const dirA = match[2];
+    const dirB = match[3];
+    const md5 = match[4];
+    return DANBOORU_ORIGINAL_EXTENSIONS.map(ext => `https://${host}/original/${dirA}/${dirB}/${md5}.${ext}`);
+}
+
+/**
+ * 投稿ページの data-file-url（画像コンテナ）を読む。
+ * @param {Element} img
+ * @returns {string}
+ */
+function danbooruFileUrlFromDom(img) {
+    if (!img || typeof img.closest !== 'function') return '';
+    const holder = img.closest('[data-file-url]');
+    if (!holder) return '';
+    return holder.getAttribute('data-file-url') || '';
+}
+
 // --- サイト別アダプター ---
 window.SiteAdapters = [
     // Discord
@@ -330,6 +367,20 @@ window.SiteAdapters = [
             }
         },
         getBadgeTargets: () => null
+    },
+    // Danbooru 2.x 系
+    {
+        match: () => DANBOORU_HOSTS.test(String(window.location.hostname || '')),
+        // 一覧のサムネイル（150x180 程度）が解析の入口なので、サイズ下限では弾かない。
+        ignoreSizeLimits: true,
+        // 一覧をスクロールしただけで原本へ連続アクセスしないよう、解析の開始間隔を空ける
+        // （hover は対象外。ユーザー操作は即時に始める）。
+        requestIntervalMs: 300,
+        resolve: (img) => {
+            const fromDom = danbooruFileUrlFromDom(img);
+            if (fromDom) return fromDom;
+            return danbooruOriginalCandidates(img?.currentSrc || img?.src);
+        },
     },
     // Civitai
     {

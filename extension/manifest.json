@@ -37,6 +37,8 @@
                 "*://*.civitai.com/*",
                 "*://civitai.red/*",
                 "*://*.civitai.red/*",
+                "*://aibooru.online/*",
+                "*://*.aibooru.online/*",
                 "file:///*"
             ],
             "js": [
