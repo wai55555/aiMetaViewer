@@ -782,10 +782,22 @@ class CivitaiDomainManager {
     static isCivitaiDomain(url) {
         try {
             const hostname = new URL(url).hostname.toLowerCase();
-            return hostname === 'civitai.com' || hostname.endsWith('.civitai.com');
+            return CivitaiDomainManager.isCivitaiHostname(hostname);
         } catch (e) {
             return false;
         }
+    }
+
+    /**
+     * ホスト名が Civitai（本家とミラー civitai.red）かどうか
+     * @param {string} hostname
+     * @returns {boolean}
+     */
+    static isCivitaiHostname(hostname) {
+        const lower = String(hostname || '').toLowerCase();
+        if (!lower) return false;
+        return lower === 'civitai.com' || lower.endsWith('.civitai.com') ||
+            lower === 'civitai.red' || lower.endsWith('.civitai.red');
     }
 
     /**
@@ -795,8 +807,7 @@ class CivitaiDomainManager {
      */
     static shouldExemptFromBlocking(domain) {
         if (!domain) return false;
-        const lowerDomain = domain.toLowerCase();
-        return lowerDomain === 'civitai.com' || lowerDomain.endsWith('.civitai.com');
+        return CivitaiDomainManager.isCivitaiHostname(domain);
     }
 
     /**
@@ -812,7 +823,7 @@ class CivitaiDomainManager {
                 rangeRequestBlockList.delete(domain);
                 debugLog('[AI Meta Viewer] Civitai block-list exemption applied during startup cleanup:', {
                     domain,
-                    reason: 'civitai.com domains must never be blocked for Range Request failures'
+                    reason: 'civitai.com / civitai.red domains must never be blocked for Range Request failures'
                 });
             });
             debugLog('[AI Meta Viewer] Startup cleanup removed Civitai domains from rangeRequestBlockList:', civitaiDomains);
@@ -4544,7 +4555,7 @@ async function handleFetchImageMetadata(imageUrl) {
                 let response;
                 try {
                     // URL タイプの判定
-                    const isCivitaiApiUrl = imageUrl.includes('civitai.com/api/download/models/');
+                    const isCivitaiApiUrl = /civitai\.(?:com|red)\/api\/download\/models\//i.test(imageUrl);
                     const isCloudflareCDN = imageUrl.includes('cloudflarestorage.com');
 
                     if (isCivitaiApiUrl || isCloudflareCDN) {
@@ -4679,7 +4690,7 @@ async function handleFetchImageMetadata(imageUrl) {
                         debugLog('[AI Meta Viewer] Range Request block exemption:', {
                             domain,
                             reason: isCivitaiDomain
-                                ? 'civitai.com domains are exempt from rangeRequestBlockList'
+                                ? 'civitai.com / civitai.red domains are exempt from rangeRequestBlockList'
                                 : 'huggingface.co domains are exempt from rangeRequestBlockList',
                             status: response?.status ?? null,
                             error: e.message

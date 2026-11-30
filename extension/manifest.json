@@ -35,6 +35,8 @@
                 "*://*.pixiv.net/*",
                 "*://civitai.com/*",
                 "*://*.civitai.com/*",
+                "*://civitai.red/*",
+                "*://*.civitai.red/*",
                 "file:///*"
             ],
             "js": [

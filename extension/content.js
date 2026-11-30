@@ -973,7 +973,7 @@ function logContentAnalysisFailure(response) {
  */
 function observeSiteSpecificElements() {
     // Civitai の deepScan は adapters.js 側に移した。Civitai 以外では実行しない。
-    const isCivitai = window.location.hostname.includes('civitai.com') || document.title.includes('Civitai');
+    const isCivitai = /(^|\.)civitai\.(?:com|red)$/i.test(window.location.hostname) || document.title.includes('Civitai');
     if (isCivitai && typeof runCivitaiRetryCheck === 'function' && typeof executeDeepScanAndAddBadges === 'function') {
         const startRetry = () => {
             if (typeof resetCivitaiRetryCheck === 'function') resetCivitaiRetryCheck();
@@ -1041,7 +1041,7 @@ function handleSpaUrlChange(currentUrl, previousUrl) {
     debugLog(`[AI Meta Viewer] Cleanup complete. Badges removed: ${existingBadges.length} (Current in DOM: ${document.querySelectorAll('.ai-meta-badge').length}), Map entries cleared: ${beforeMapSize}`);
 
     setTimeout(() => {
-        const isCivitai = window.location.hostname.includes('civitai.com') || document.title.includes('Civitai');
+        const isCivitai = /(^|\.)civitai\.(?:com|red)$/i.test(window.location.hostname) || document.title.includes('Civitai');
         if (isCivitai && typeof runCivitaiRetryCheck === 'function') {
             if (typeof resetCivitaiRetryCheck === 'function') resetCivitaiRetryCheck();
             runCivitaiRetryCheck();

@@ -90,6 +90,40 @@ function isPixivAdImage(img) {
     });
 }
 
+// --- Civitai ドメイン ---
+// civitai.red は civitai.com の完全なミラー（同じ Next.js アプリ・同じ画像 CDN・
+// 同じ /api/download/models を中継する）なので、ページのドメインだけを広げる。
+// 画像 CDN の候補は従来どおり image-b1/b2.civitai.com を使う。
+const CIVITAI_PAGE_HOSTS = /(^|\.)civitai\.(?:com|red)$/i;
+
+/**
+ * Civitai のページかどうか（本家とミラーを同一視する）。
+ * @param {string} hostname
+ * @param {string} title
+ * @returns {boolean}
+ */
+function isCivitaiPageHost(hostname, title) {
+    if (CIVITAI_PAGE_HOSTS.test(String(hostname || ''))) return true;
+    return typeof title === 'string' && title.includes('Civitai');
+}
+
+/**
+ * Civitai API（/api/download/models/...）の origin。
+ * ミラー上では同じミラーへ投げる（civitai.com が使えない環境でも動くように）。
+ * @returns {string}
+ */
+function civitaiApiOrigin() {
+    try {
+        const origin = String(window.location.origin || '');
+        if (/^https?:\/\//i.test(origin) && CIVITAI_PAGE_HOSTS.test(String(window.location.hostname || ''))) {
+            return origin;
+        }
+    } catch (error) {
+        // location が読めない場合は本家にフォールバックする。
+    }
+    return 'https://civitai.com';
+}
+
 // --- サイト別アダプター ---
 window.SiteAdapters = [
     // Discord
@@ -299,7 +333,7 @@ window.SiteAdapters = [
     },
     // Civitai
     {
-        match: () => window.location.hostname.includes('civitai.com') || document.title.includes('Civitai'),
+        match: () => isCivitaiPageHost(window.location.hostname, document.title),
         resolve: (img) => {
             const src = img.currentSrc || img.src;
 
@@ -383,7 +417,7 @@ window.SiteAdapters = [
                                         const isSafetensors = cleanUrl.endsWith('.safetensors') || fileName.endsWith('.safetensors');
 
                                         // URL タイプの診断ログ
-                                        const isCivitaiApiUrl = file.url.includes('civitai.com/api/download/models/');
+                                        const isCivitaiApiUrl = /civitai\.(?:com|red)\/api\/download\/models\//i.test(file.url);
                                         const isCloudflareCDN = file.url.includes('cloudflarestorage.com');
                                         const urlType = isCivitaiApiUrl ? '✓ Civitai API' : isCloudflareCDN ? '⚠ Cloudflare CDN' : '? Other';
 
@@ -416,7 +450,7 @@ window.SiteAdapters = [
                     // ギャラリー画像
                     if (queryData.items && Array.isArray(queryData.items)) {
                         queryData.items.forEach(item => {
-                            if (item.url && item.url.includes('image.civitai.com')) {
+                            if (item.url && /^https?:\/\/image(?:-b\d+)?\.civitai\.(?:com|red)\//i.test(item.url)) {
                                 candidates.push({
                                     type: 'image',
                                     url: item.url,
@@ -563,7 +597,7 @@ function processCandidatesWithTargets(safetensorsCandidates, targets, fetchMetad
                 apiUrlForFetch = matchedElement.href;
             } else if (modelVersionId) {
                 // クエリパラメータを最小限にして 404 を防ぐ（サーバー側のリダイレクトに任せる）
-                apiUrlForFetch = `https://civitai.com/api/download/models/${modelVersionId}`;
+                apiUrlForFetch = `${civitaiApiOrigin()}/api/download/models/${modelVersionId}`;
             }
         }
 
