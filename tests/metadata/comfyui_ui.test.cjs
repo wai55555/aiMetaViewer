@@ -107,7 +107,7 @@ test('source contract disables video editing and metadata-writing while image fl
     assert.match(uiSource, /if \(mediaType !== 'video' && modalSettings\.advancedModeEnabled/);
     assert.match(uiSource, /async function createModal\(metadata, imageUrl = null, options = \{\}\)/);
     const badgeSource = fs.readFileSync(path.join(repoRoot, 'extension/badge_controller.js'), 'utf8');
-    assert.match(badgeSource, /createModal\(currentMetadata, badge\._originalUrl, \{ mediaType: badge\._mediaType \}\)/);
+    assert.match(badgeSource, /createModal\(currentMetadata, badge\._originalUrl, \{[\s\S]{0,120}mediaType: badge\._mediaType,[\s\S]{0,80}postId: badge\._postId,/);
     assert.match(uiSource, /mediaType !== 'video' && modalSettings\.advancedModeEnabled/);
 });
 

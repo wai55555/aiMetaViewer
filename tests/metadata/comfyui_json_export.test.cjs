@@ -19,12 +19,13 @@ const ComfyUIParser = require('../../extension/comfyui_parser.js');
 const REPO = path.resolve(__dirname, '../..');
 const uiSource = fs.readFileSync(path.join(REPO, 'extension/ui.js'), 'utf8');
 const backgroundSource = fs.readFileSync(path.join(REPO, 'extension/background.js'), 'utf8');
+const badgeControllerSource = fs.readFileSync(path.join(REPO, 'extension/badge_controller.js'), 'utf8');
 
 const uiContext = { window: { ComfyUIParser }, console, URL, JSON, String, Object, Array };
 vm.runInNewContext(uiSource, uiContext);
 const buildExports = uiContext.window.buildComfyJsonExports;
 const exportFileStem = uiContext.window.exportFileStem;
-const stemFor = (pageUrl, mediaUrl) => exportFileStem(pageUrl, mediaUrl);
+const stemFor = (pageUrl, mediaUrl, domPostId = '') => exportFileStem(pageUrl, mediaUrl, domPostId);
 
 const apiPrompt = {
     '1': { class_type: 'CLIPTextEncode', inputs: { text: 'positive prompt' } },
@@ -155,9 +156,12 @@ test('the export is handed to the browser download attribute with the media-deri
 });
 
 test('the footer wiring names the button, the payload and the saved file', () => {
-    assert.match(uiSource, /buildComfyJsonExports\(metadata, imageUrl\)/);
+    assert.match(uiSource, /buildComfyJsonExports\(metadata, imageUrl, undefined, options\?\.postId\)/);
     assert.match(uiSource, /footer\.appendChild\(jsonBtn\)/);
     assert.match(uiSource, /jsonBtn\.dataset\.filename = descriptor\.filename/);
+    // 一覧ページではバッジ対象の祖先から拾った投稿IDをバッジがモーダルへ渡す。
+    assert.match(badgeControllerSource, /badge\._postId = \/\^\\d\+\$\//);
+    assert.match(badgeControllerSource, /finally|postId: badge\._postId/);
     assert.match(uiSource, /saveTextFileWithDownloadAttribute\(descriptor\.text, descriptor\.filename\)/);
     // data URL + downloads API の組み合わせは現行 Chrome で名前が捨てられるため使わない。
     assert.doesNotMatch(uiSource, /action: 'downloadMetadataJson'/);
@@ -223,4 +227,103 @@ test('the site rule composes with the workflow / API prompt suffixes', () => {
         'futaba_b_1759999999000_1759999999123.json',
         'futaba_b_1759999999000_1759999999123.api-prompt.json',
     ]);
+});
+
+test('search and listing pages take the post id from the thumbnail DOM', () => {
+    const md5 = '28189c3405ddd256aa2ab5b298a40d8f';
+    // aibooru の検索ページ: URL には投稿IDが無いので、祖先リンクから拾ったIDを使う。
+    assert.equal(
+        stemFor('https://aibooru.online/posts?tags=test_character', `https://cdn.aibooru.online/original/28/18/${md5}.png`, '4242'),
+        'aibooru_4242'
+    );
+    // DOM からも取れない場合は従来どおり元ファイル名（ハッシュ）。
+    assert.equal(
+        stemFor('https://aibooru.online/posts?tags=test_character', `https://cdn.aibooru.online/original/28/18/${md5}.png`),
+        md5
+    );
+    // 数字以外の値は投稿IDとして採用しない。
+    assert.equal(
+        stemFor('https://aibooru.online/posts?tags=test_character', `https://cdn.aibooru.online/original/28/18/${md5}.png`, 'post_4242'),
+        md5
+    );
+    // URL に投稿IDがある場合はそちらを優先する。
+    assert.equal(
+        stemFor('https://aibooru.online/posts/111', `https://cdn.aibooru.online/original/28/18/${md5}.png`, '999'),
+        'aibooru_111'
+    );
+});
+
+test('the DOM post id keeps a meaningful media name on non-booru hosts', () => {
+    // ハッシュ名ではないので元ファイル名を残す（/posts/<id> を持つ一般サイト）。
+    assert.equal(
+        stemFor('https://example.com/posts?page=2', 'https://example.com/files/photo.png', '123'),
+        'example_123_photo'
+    );
+    // Pixiv の一覧から開いた場合も <id>_p<i> の重複を避ける。
+    assert.equal(
+        stemFor('https://www.pixiv.net/tags/test', 'https://i.pximg.net/img-original/img/2024/01/02/03/04/05/12345678_p1.png', '12345678'),
+        'pixiv_12345678_p1'
+    );
+});
+
+test('the badge derives the post id from listing markup', () => {
+    // 実サイト（Danbooru 系）の一覧は、投稿IDを属性・祖先リンク・要素IDのいずれかに持つ。
+    const source = fs.readFileSync(path.join(REPO, 'extension/badge_controller.js'), 'utf8');
+    const start = source.indexOf('function postIdFromElement');
+    assert.ok(start > 0, 'postIdFromElement exists');
+    let depth = 0;
+    let end = -1;
+    let seen = false;
+    for (let index = start; index < source.length; index++) {
+        const character = source[index];
+        if (character === '{') { depth += 1; seen = true; }
+        else if (character === '}') { depth -= 1; if (seen && depth === 0) { end = index + 1; break; } }
+    }
+    assert.ok(end > start, 'function body is complete');
+    const context = { String, RegExp };
+    vm.createContext(context);
+    const postIdFromElement = vm.runInContext(`${source.slice(start, end)}\npostIdFromElement`, context);
+
+    const fake = ({ attributes = {}, id = '', href = '', tagName = 'DIV', parent = null } = {}) => ({
+        tagName,
+        id,
+        href,
+        attributes,
+        parentElement: parent,
+        closest(selector) {
+            let node = this;
+            while (node) {
+                const wanted = selector.split(',').map(part => part.trim());
+                const matches = wanted.some(part => {
+                    if (part === '[data-post-id]') return Object.prototype.hasOwnProperty.call(node.attributes, 'data-post-id');
+                    if (part === '[data-id]') return Object.prototype.hasOwnProperty.call(node.attributes, 'data-id');
+                    if (part === '[id^="post_"]') return String(node.id || '').startsWith('post_');
+                    return false;
+                });
+                if (matches) return node;
+                node = node.parentElement;
+            }
+            return null;
+        },
+        getAttribute(name) {
+            return Object.prototype.hasOwnProperty.call(this.attributes, name) ? this.attributes[name] : null;
+        },
+    });
+
+    const img = fake();
+    // 1) data-id（<article data-id="4242"> など）
+    const withDataId = fake({ attributes: { 'data-id': '4242' }, parent: img });
+    assert.equal(postIdFromElement(fake({ parent: withDataId })), '4242');
+    // 2) 祖先リンク（<a href="/posts/777"> でサムネイルを包む形）
+    const link = fake({ tagName: 'A', href: 'https://aibooru.online/posts/777?q=x', parent: img });
+    assert.equal(postIdFromElement(fake({ parent: link })), '777');
+    // 3) 要素ID（<article id="post_888">）
+    const article = fake({ id: 'post_888', parent: img });
+    assert.equal(postIdFromElement(fake({ parent: article })), '888');
+    // 4) 数字でない値は無視し、無関係なリンクは拾わない
+    assert.equal(postIdFromElement(fake({ parent: fake({ attributes: { 'data-id': 'abc' }, parent: img }) })), '');
+    assert.equal(postIdFromElement(fake({ parent: fake({ tagName: 'A', href: 'https://aibooru.online/users/777', parent: img }) })), '');
+    // 5) 両方のバッジ生成経路が投稿IDを渡す（一覧の解析は addBadgeToImage 経由）
+    assert.match(source, /addBadgeToImage[\s\S]{0,900}createBadgeElement\(metadata, originalUrl, 'image', postIdFromElement\(img\)\)/);
+    assert.match(source, /addBadgeToElement[\s\S]{0,900}createBadgeElement\(metadata, originalUrl, mediaType, postIdFromElement\(el\)\)/);
 });

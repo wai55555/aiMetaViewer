@@ -179,16 +179,50 @@ function requestUiForBadge(badge) {
 }
 
 /**
+ * 投稿ページへのリンクや投稿要素から数字の投稿IDを抜き出す。
+ * 一覧・検索ページでは URL に投稿IDが無いため、サムネイルの祖先要素から拾う。
+ * @param {Element} element - バッジ対象の img/video
+ * @returns {string} - 見つかった投稿ID（数字のみ）。無ければ空文字
+ */
+function postIdFromElement(element) {
+    if (!element || typeof element.closest !== 'function') return '';
+    const holders = element.closest('[data-post-id], [data-id]');
+    if (holders) {
+        const value = String(
+            holders.getAttribute('data-post-id') || holders.getAttribute('data-id') || ''
+        ).trim();
+        if (/^\d+$/.test(value)) return value;
+    }
+    const postNode = element.closest('[id^="post_"]');
+    if (postNode) {
+        const value = String(postNode.id || '').replace(/^post_/, '');
+        if (/^\d+$/.test(value)) return value;
+    }
+    let node = element;
+    for (let depth = 0; node && depth < 6; depth++) {
+        if (node.tagName === 'A' && node.href) {
+            const match = String(node.href).match(/\/(?:posts?|images?|artworks?|p|i)\/(\d+)(?:[/?#]|$)/i);
+            if (match) return match[1];
+        }
+        node = node.parentElement;
+    }
+    return '';
+}
+
+/**
  * バッジ要素を生成してメタデータ・URLを設定する
  * @param {Object} metadata
  * @param {string} originalUrl
+ * @param {string} mediaType
+ * @param {string} postId - 保存名に使う投稿ID（不明なら空）
  * @returns {HTMLElement}
  */
-function createBadgeElement(metadata, originalUrl, mediaType = 'image') {
+function createBadgeElement(metadata, originalUrl, mediaType = 'image', postId = '') {
     const badge = createResidentBadge();
     badge.style.zIndex = '2147483640';
     badge._metadata = metadata;
     badge._originalUrl = originalUrl;
+    badge._postId = /^\d+$/.test(String(postId || '')) ? String(postId) : '';
     badge._mediaType = mediaType === 'video' ? 'video' : 'image';
     if (badge._mediaType === 'video') badge.setAttribute('aria-label', 'Click to view video metadata');
     applyRichBadgePresentation(badge);
@@ -214,7 +248,10 @@ function attachBadgeClickHandler(badge) {
         try {
             await ensureLazyUiModule();
             applyRichBadgePresentation(badge);
-            const modal = await createModal(currentMetadata, badge._originalUrl, { mediaType: badge._mediaType }); // ui.js
+            const modal = await createModal(currentMetadata, badge._originalUrl, {
+                mediaType: badge._mediaType,
+                postId: badge._postId,
+            }); // ui.js
             if (document.body) document.body.appendChild(modal);
         } catch (error) {
             if (typeof debugLog === 'function') {
@@ -464,7 +501,7 @@ function addBadgeToImage(img, metadata, originalUrl) {
         }
     }
 
-    const badge = createBadgeElement(metadata, originalUrl);
+    const badge = createBadgeElement(metadata, originalUrl, 'image', postIdFromElement(img));
 
     const imgRect = img.getBoundingClientRect();
     debugLog('[AI Meta Viewer] Badge created for image:', {
@@ -509,7 +546,7 @@ function addBadgeToElement(el, metadata, originalUrl, options = {}) {
 
     if (!document.body) return false;
 
-    const badge = createBadgeElement(metadata, originalUrl, mediaType);
+    const badge = createBadgeElement(metadata, originalUrl, mediaType, postIdFromElement(el));
     attachBadgeClickHandler(badge);
 
     badge.style.position = 'fixed';

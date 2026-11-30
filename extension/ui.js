@@ -1286,12 +1286,25 @@ function hostnameSlug(hostname) {
  *
  * 並び順は優先順。`hosts: null` のルールは任意のホストに適用される。
  */
+const EXPORT_HASH_NAME =
+    /^(?:[0-9a-f]{32}|[0-9a-f]{40}|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/i;
+
+/**
+ * 元ファイル名がハッシュ（md5/sha1/UUID）かどうか。
+ * ハッシュ名のサイトでは投稿IDだけを残し、それ以外では元ファイル名も残す。
+ * @param {string} stem - 拡張子を除いた元ファイル名
+ * @returns {boolean}
+ */
+function looksLikeHashName(stem) {
+    return EXPORT_HASH_NAME.test(String(stem || ''));
+}
+
 const EXPORT_SITE_RULES = [
     {
         // 掲示板（ふたば等）: /<board>/res/<thread>.htm と /<board>/src/<timestamp>.jpg。
         // 元ファイル名がそのまま投稿の識別子なので必ず残す。
         hosts: /(?:^|\.)2chan\.net$/i,
-        describe: pageUrl => {
+        describe: ({ pageUrl }) => {
             const segments = pageUrl.pathname.split('/').filter(Boolean);
             const board = /^[a-z][a-z0-9]{0,9}$/.test(segments[0] || '') ? segments[0] : '';
             const threadId = (pageUrl.pathname.match(/\/res\/(\d+)\.html?$/i) || [])[1] || '';
@@ -1302,25 +1315,25 @@ const EXPORT_SITE_RULES = [
     {
         // Pixiv: 元ファイル名は <id>_p<i>.png で、投稿IDとページ番号が入っている。
         hosts: /(?:^|\.)pixiv\.net$/i,
-        describe: pageUrl => {
+        describe: ({ pageUrl, domPostId }) => {
             const fromQuery = pageUrl.searchParams.get('illust_id') || '';
             const postId = (pageUrl.pathname.match(/\/artworks\/(\d+)/) || [])[1] ||
-                (/^\d+$/.test(fromQuery) ? fromQuery : '');
+                (/^\d+$/.test(fromQuery) ? fromQuery : '') || domPostId;
             return postId ? { site: 'pixiv', postId, keepMediaName: true } : null;
         },
     },
     {
         // Civitai: 元ファイル名は CDN の UUID。投稿IDだけを残す。
         hosts: /(?:^|\.)civitai\.(?:com|red)$/i,
-        describe: pageUrl => {
-            const postId = (pageUrl.pathname.match(/\/images\/(\d+)/) || [])[1] || '';
+        describe: ({ pageUrl, domPostId }) => {
+            const postId = (pageUrl.pathname.match(/\/images\/(\d+)/) || [])[1] || domPostId;
             return postId ? { site: 'civitai', postId, keepMediaName: false } : null;
         },
     },
     {
         // Discord: CDN のパスに channel/message のIDが入っている。
         hosts: /(?:^|\.)discord(?:app)?\.(?:com|net)$/i,
-        describe: (pageUrl, mediaUrl) => {
+        describe: ({ pageUrl, mediaUrl }) => {
             const fromPage = (pageUrl.pathname.match(/\/channels\/[^/]+\/\d+\/(\d+)/) || [])[1] || '';
             const fromMedia = (mediaUrl.pathname.match(/\/attachments\/\d+\/(\d+)/) || [])[1] || '';
             const postId = fromPage || fromMedia;
@@ -1330,23 +1343,26 @@ const EXPORT_SITE_RULES = [
     {
         // Danbooru 系の共通URL。/posts/<id> を持つ booru はサイト名＋IDで十分
         // （元ファイル名は md5 ハッシュで、残しても管理の役に立たない）。
+        // 検索・一覧ページでは URL にIDが無いため、サムネイルの祖先から拾ったIDを使う。
         hosts: null,
-        describe: pageUrl => {
-            const postId = (pageUrl.pathname.match(/\/posts\/(\d+)/) || [])[1] || '';
+        describe: ({ pageUrl, mediaStem, domPostId }) => {
+            const postId = (pageUrl.pathname.match(/\/posts\/(\d+)/) || [])[1] || domPostId;
             const site = hostnameSlug(pageUrl.hostname);
-            return postId && site ? { site, postId, keepMediaName: false } : null;
+            if (!postId || !site) return null;
+            return { site, postId, keepMediaName: !looksLikeHashName(mediaStem) };
         },
     },
 ];
 
 /**
- * ページ URL とメディア URL からサイト別の保存名の文脈を返す。
+ * ページ URL・メディア URL・DOM から取れた投稿IDから、サイト別の保存名の文脈を返す。
  * 該当ルールが無い（file:// や一般サイト）場合は null。
  * @param {string} pageUrl - モーダルを開いているページの URL
  * @param {string} mediaUrl - 画像/動画の URL
+ * @param {string} [domPostId] - バッジ対象要素の祖先から拾った投稿ID（一覧ページ用）
  * @returns {{site:string,board?:string,postId?:string,keepMediaName:boolean}|null}
  */
-function describeExportSite(pageUrl, mediaUrl) {
+function describeExportSite(pageUrl, mediaUrl, domPostId = '') {
     if (typeof pageUrl !== 'string' || pageUrl.length === 0) return null;
     let page;
     let media;
@@ -1357,11 +1373,17 @@ function describeExportSite(pageUrl, mediaUrl) {
         return null;
     }
     if (!/^https?:$/i.test(page.protocol)) return null;
+    const context = {
+        pageUrl: page,
+        mediaUrl: media,
+        mediaStem: mediaExportStem(mediaUrl),
+        domPostId: /^\d+$/.test(String(domPostId || '')) ? String(domPostId) : '',
+    };
     for (const rule of EXPORT_SITE_RULES) {
         if (rule.hosts && !rule.hosts.test(page.hostname)) continue;
-        const context = rule.describe(page, media);
-        if (!context) continue;
-        if (context.postId || context.board) return context;
+        const matched = rule.describe(context);
+        if (!matched) continue;
+        if (matched.postId || matched.board) return matched;
     }
     return null;
 }
@@ -1371,11 +1393,12 @@ function describeExportSite(pageUrl, mediaUrl) {
  * 当たらなければ元ファイル名だけ。
  * @param {string} pageUrl - モーダルを開いているページの URL
  * @param {string} mediaUrl - 画像/動画の URL
+ * @param {string} [domPostId] - バッジ対象要素の祖先から拾った投稿ID
  * @returns {string} - 拡張子を除いた保存名
  */
-function exportFileStem(pageUrl, mediaUrl) {
+function exportFileStem(pageUrl, mediaUrl, domPostId = '') {
     const mediaStem = mediaExportStem(mediaUrl);
-    const context = describeExportSite(pageUrl, mediaUrl);
+    const context = describeExportSite(pageUrl, mediaUrl, domPostId);
     if (!context) return mediaStem;
     const parts = [context.site];
     if (context.board) parts.push(context.board);
@@ -1423,14 +1446,15 @@ function saveTextFileWithDownloadAttribute(text, filename, mimeType = 'applicati
  * @param {Object|null} metadata - モーダルに渡されたメタデータ
  * @param {string|null} mediaUrl - 画像/動画の URL（保存名の元）
  * @param {string} [pageUrl] - モーダルを開いているページの URL（省略時は location）
+ * @param {string} [domPostId] - 一覧ページで祖先要素から拾った投稿ID
  * @returns {Array<{id:string,label:string,filename:string,text:string}>}
  */
-function buildComfyJsonExports(metadata, mediaUrl, pageUrl = undefined) {
+function buildComfyJsonExports(metadata, mediaUrl, pageUrl = undefined, domPostId = '') {
     const source = metadata && typeof metadata === 'object' ? metadata : {};
     const page = typeof pageUrl === 'string' && pageUrl
         ? pageUrl
         : (typeof location !== 'undefined' && location && typeof location.href === 'string' ? location.href : '');
-    const stem = toSafeExportStem(exportFileStem(page, mediaUrl));
+    const stem = toSafeExportStem(exportFileStem(page, mediaUrl, domPostId));
     const toJsonText = value => {
         if (typeof value === 'string') {
             const text = value.trim();
@@ -2312,7 +2336,7 @@ async function createModal(metadata, imageUrl = null, options = {}) {
 
     // ComfyUI のグラフをそのまま JSON ファイルとして保存する。
     // 保存名は元の画像/動画ファイル名に合わせる（video でも同じ扱い）。
-    buildComfyJsonExports(metadata, imageUrl).forEach(descriptor => {
+    buildComfyJsonExports(metadata, imageUrl, undefined, options?.postId).forEach(descriptor => {
         const jsonBtn = document.createElement('button');
         jsonBtn.className = 'ai-meta-copy-all-btn ai-meta-json-download-btn';
         jsonBtn.textContent = descriptor.label;
