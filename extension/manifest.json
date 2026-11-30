@@ -39,6 +39,11 @@
                 "*://*.civitai.red/*",
                 "*://aibooru.online/*",
                 "*://*.aibooru.online/*",
+                "*://*.donmai.us/*",
+                "*://*.gelbooru.com/*",
+                "*://*.safebooru.org/*",
+                "*://*.rule34.xxx/*",
+                "*://*.xbooru.com/*",
                 "file:///*"
             ],
             "js": [

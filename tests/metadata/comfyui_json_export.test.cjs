@@ -269,8 +269,8 @@ test('the DOM post id keeps a meaningful media name on non-booru hosts', () => {
 test('the badge derives the post id from listing markup', () => {
     // 実サイト（Danbooru 系）の一覧は、投稿IDを属性・祖先リンク・要素IDのいずれかに持つ。
     const source = fs.readFileSync(path.join(REPO, 'extension/badge_controller.js'), 'utf8');
-    const start = source.indexOf('function postIdFromElement');
-    assert.ok(start > 0, 'postIdFromElement exists');
+    const start = source.indexOf('const POST_ID_LINK_PATTERN');
+    assert.ok(start > 0, 'POST_ID_LINK_PATTERN exists');
     let depth = 0;
     let end = -1;
     let seen = false;
@@ -326,4 +326,111 @@ test('the badge derives the post id from listing markup', () => {
     // 5) 両方のバッジ生成経路が投稿IDを渡す（一覧の解析は addBadgeToImage 経由）
     assert.match(source, /addBadgeToImage[\s\S]{0,900}createBadgeElement\(metadata, originalUrl, 'image', postIdFromElement\(img\)\)/);
     assert.match(source, /addBadgeToElement[\s\S]{0,900}createBadgeElement\(metadata, originalUrl, mediaType, postIdFromElement\(el\)\)/);
+});
+
+test('the well-known booru URL shapes resolve to site_postId', () => {
+    const md5 = '28189c3405ddd256aa2ab5b298a40d8f';
+    const sha1 = 'f70536a5234203351f6c7d80e7dc61fa4bacf5f8';
+    const cases = [
+        // Danbooru 本体（CDN は /original/<xx>/<yy>/<md5>）
+        ['https://danbooru.donmai.us/posts/12666176?q=test', `https://cdn.donmai.us/original/44/40/${md5}.jpg`, 'danbooru_12666176'],
+        // e621 も /posts/<id>
+        ['https://e621.net/posts/1234567', `https://static1.e621.net/data/4a/bc/${md5}.png`, 'e621_1234567'],
+        // Moebooru（yande.re / konachan）は /post/show/<id>
+        ['https://yande.re/post/show/123456', `https://files.yande.re/sample/${md5}.jpg`, 'yande_123456'],
+        ['https://konachan.com/post/show/654321', `https://konachan.com/sample/sample-${md5}.jpg`, 'konachan_654321'],
+        // Gelbooru 系は index.php?page=post&s=view&id=<id>
+        ['https://gelbooru.com/index.php?page=post&s=view&id=15376525', `https://img4.gelbooru.com/images/ec/ea/${md5}.jpeg`, 'gelbooru_15376525'],
+        ['https://safebooru.org/index.php?page=post&s=view&id=7366120', `https://safebooru.org/images/605/${sha1}.jpg`, 'safebooru_7366120'],
+        ['https://rule34.xxx/index.php?page=post&s=view&id=98765', `https://img.rule34.xxx/images/aa/bb/${md5}.jpg`, 'rule34_98765'],
+        ['https://xbooru.com/index.php?page=post&s=view&id=4242', `https://img.xbooru.com/images/aa/bb/${md5}.png`, 'xbooru_4242'],
+    ];
+    for (const [page, media, expected] of cases) {
+        assert.equal(stemFor(page, media), expected, page);
+    }
+});
+
+test('booru listing pages fall back to the thumbnail post id', () => {
+    const md5 = '28189c3405ddd256aa2ab5b298a40d8f';
+    // Gelbooru の一覧は <a id="p15376525" href="...page=post&s=view&id=15376525">
+    assert.equal(
+        stemFor('https://gelbooru.com/index.php?page=post&s=list&tags=all', `https://img4.gelbooru.com/thumbnails/ec/ea/thumbnail_${md5}.jpg`, '15376525'),
+        'gelbooru_15376525'
+    );
+    assert.equal(
+        stemFor('https://danbooru.donmai.us/posts?tags=test', `https://cdn.donmai.us/180x180/44/40/${md5}.jpg`, '12666176'),
+        'danbooru_12666176'
+    );
+    // 一覧でもIDが取れなければ元ファイル名（原本まで解決できていればその名前）。
+    assert.equal(
+        stemFor('https://gelbooru.com/index.php?page=post&s=list&tags=all', `https://img4.gelbooru.com/images/ec/ea/${md5}.jpeg`),
+        md5
+    );
+});
+
+test('the badge reads the post id from booru listing markup', () => {
+    const source = fs.readFileSync(path.join(REPO, 'extension/badge_controller.js'), 'utf8');
+    const start = source.indexOf('function postIdFromElement');
+    let depth = 0;
+    let end = -1;
+    let seen = false;
+    for (let index = start; index < source.length; index++) {
+        const character = source[index];
+        if (character === '{') { depth += 1; seen = true; }
+        else if (character === '}') { depth -= 1; if (seen && depth === 0) { end = index + 1; break; } }
+    }
+    // パターン定義も同じスコープで評価する。
+    const patternStart = source.indexOf('const POST_ID_LINK_PATTERN');
+    const context = { String, RegExp };
+    vm.createContext(context);
+    const postIdFromElement = vm.runInContext(
+        `${source.slice(patternStart, end)}\npostIdFromElement`, context
+    );
+
+    const fake = ({ attributes = {}, id = '', href = '', tagName = 'DIV', parent = null } = {}) => ({
+        tagName, id, href, attributes, parentElement: parent,
+        closest(selector) {
+            const wanted = selector.split(',').map(part => part.trim());
+            let node = this;
+            while (node) {
+                const matches = wanted.some(part => {
+                    const attrs = node.attributes || {};
+                    if (part === '[data-post-id]') return Object.prototype.hasOwnProperty.call(attrs, 'data-post-id');
+                    if (part === '[data-id]') return Object.prototype.hasOwnProperty.call(attrs, 'data-id');
+                    if (part === '[id^="post_"]') return String(node.id || '').startsWith('post_');
+                    if (part === 'a[id]') return node.tagName === 'A' && Boolean(node.id);
+                    return false;
+                });
+                if (matches) return node;
+                node = node.parentElement;
+            }
+            return null;
+        },
+        getAttribute(name) {
+            const attrs = this.attributes || {};
+            return Object.prototype.hasOwnProperty.call(attrs, name) ? attrs[name] : null;
+        },
+    });
+
+    const img = fake();
+    // Gelbooru: <a id="p15376525" href="https://gelbooru.com/index.php?page=post&s=view&id=15376525">
+    const gelbooruLink = fake({
+        tagName: 'A',
+        id: 'p15376525',
+        href: 'https://gelbooru.com/index.php?page=post&s=view&id=15376525',
+        parent: img,
+    });
+    assert.equal(postIdFromElement(fake({ parent: gelbooruLink })), '15376525');
+    // link に id が無くても href の page=post&id= から拾う。
+    assert.equal(postIdFromElement(fake({
+        parent: fake({ tagName: 'A', href: 'https://safebooru.org/index.php?page=post&s=view&id=7366120', parent: img }),
+    })), '7366120');
+    // Moebooru の /post/show/<id>
+    assert.equal(postIdFromElement(fake({
+        parent: fake({ tagName: 'A', href: 'https://yande.re/post/show/123456', parent: img }),
+    })), '123456');
+    // 投稿ページ内の無関係な id= は拾わない。
+    assert.equal(postIdFromElement(fake({
+        parent: fake({ tagName: 'A', href: 'https://example.com/index.php?id=999', parent: img }),
+    })), '');
 });

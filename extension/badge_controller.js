@@ -181,9 +181,18 @@ function requestUiForBadge(badge) {
 /**
  * 投稿ページへのリンクや投稿要素から数字の投稿IDを抜き出す。
  * 一覧・検索ページでは URL に投稿IDが無いため、サムネイルの祖先要素から拾う。
+ *
+ * 対象: 祖先の <a href="/posts/123">、Gelbooru 系の
+ * <a id="p123" href="index.php?page=post&s=view&id=123">、
+ * <article id="post_123" data-id="123"> など。
  * @param {Element} element - バッジ対象の img/video
  * @returns {string} - 見つかった投稿ID（数字のみ）。無ければ空文字
  */
+const POST_ID_LINK_PATTERN = new RegExp(
+    '(?:/(?:posts?|images?|artworks?|post/show)/|[?&]page=post\\b[^#]*?[?&]id=)(\\d+)(?:[/?#&]|$)',
+    'i'
+);
+
 function postIdFromElement(element) {
     if (!element || typeof element.closest !== 'function') return '';
     const holders = element.closest('[data-post-id], [data-id]');
@@ -198,10 +207,16 @@ function postIdFromElement(element) {
         const value = String(postNode.id || '').replace(/^post_/, '');
         if (/^\d+$/.test(value)) return value;
     }
+    // Gelbooru 系の一覧は <a id="p123" href="...&id=123"> でサムネイルを包む。
+    const anchor = element.closest('a[id]');
+    if (anchor) {
+        const value = String(anchor.id || '').match(/^p(\d+)$/);
+        if (value) return value[1];
+    }
     let node = element;
     for (let depth = 0; node && depth < 6; depth++) {
         if (node.tagName === 'A' && node.href) {
-            const match = String(node.href).match(/\/(?:posts?|images?|artworks?|p|i)\/(\d+)(?:[/?#]|$)/i);
+            const match = String(node.href).match(POST_ID_LINK_PATTERN);
             if (match) return match[1];
         }
         node = node.parentElement;

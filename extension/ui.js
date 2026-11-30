@@ -1286,8 +1286,34 @@ function hostnameSlug(hostname) {
  *
  * 並び順は優先順。`hosts: null` のルールは任意のホストに適用される。
  */
+/**
+ * booru 系の投稿IDが現れる URL の形。
+ *   Danbooru / e621 / aibooru … /posts/<id>
+ *   Moebooru (yande.re / konachan) … /post/show/<id>
+ *   Gelbooru 系 (gelbooru / safebooru / rule34 / xbooru) … index.php?page=post&s=view&id=<id>
+ */
+const BOORU_POST_ID_PATTERNS = [
+    /\/posts?\/(\d+)(?:[/?#]|$)/i,
+    /\/post\/show\/(\d+)(?:[/?#]|$)/i,
+    /[?&]page=post\b[^#]*?[?&]id=(\d+)/i,
+];
+
 const EXPORT_HASH_NAME =
-    /^(?:[0-9a-f]{32}|[0-9a-f]{40}|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/i;
+    /^(?:(?:thumbnail|sample|preview)[_-])?(?:[0-9a-f]{32}|[0-9a-f]{40}|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/i;
+
+/**
+ * booru 系の URL から投稿IDを抜き出す。
+ * @param {URL} pageUrl
+ * @returns {string} - 数字の投稿ID。見つからなければ空文字
+ */
+function booruPostIdFromUrl(pageUrl) {
+    const target = `${pageUrl.pathname}${pageUrl.search}`;
+    for (const pattern of BOORU_POST_ID_PATTERNS) {
+        const match = target.match(pattern);
+        if (match) return match[1];
+    }
+    return '';
+}
 
 /**
  * 元ファイル名がハッシュ（md5/sha1/UUID）かどうか。
@@ -1341,12 +1367,12 @@ const EXPORT_SITE_RULES = [
         },
     },
     {
-        // Danbooru 系の共通URL。/posts/<id> を持つ booru はサイト名＋IDで十分
-        // （元ファイル名は md5 ハッシュで、残しても管理の役に立たない）。
+        // booru 系の共通ルール（Danbooru / e621 / Moebooru / Gelbooru 系）。
+        // 元ファイル名はハッシュであることが多いので、サイト名＋投稿IDを基本とする。
         // 検索・一覧ページでは URL にIDが無いため、サムネイルの祖先から拾ったIDを使う。
         hosts: null,
         describe: ({ pageUrl, mediaStem, domPostId }) => {
-            const postId = (pageUrl.pathname.match(/\/posts\/(\d+)/) || [])[1] || domPostId;
+            const postId = booruPostIdFromUrl(pageUrl) || domPostId;
             const site = hostnameSlug(pageUrl.hostname);
             if (!postId || !site) return null;
             return { site, postId, keepMediaName: !looksLikeHashName(mediaStem) };

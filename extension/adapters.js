@@ -129,7 +129,8 @@ function civitaiApiOrigin() {
 // cdn.<host>/180x180/<xx>/<yy>/<md5>.jpg で、原本は同じ CDN の
 // original/<xx>/<yy>/<md5>.<ext>。サムネイルからは拡張子が分からないため候補を順に試す
 // （メタデータを保持し得る PNG を先頭に置く）。
-const DANBOORU_HOSTS = /(^|\.)aibooru\.online$/i;
+// Danbooru 本体とその all-ages ミラーも同じ CDN レイアウト（/original/<xx>/<yy>/<md5>.<ext>）。
+const DANBOORU_HOSTS = /(^|\.)(?:aibooru\.online|danbooru\.donmai\.us|safebooru\.donmai\.us)$/i;
 const DANBOORU_ORIGINAL_EXTENSIONS = Object.freeze(['png', 'jpg', 'webp']);
 // 動画投稿の原本候補。mp4 が大半で、webm も少数ある（一覧サムネイルからは区別できない）。
 const DANBOORU_VIDEO_EXTENSIONS = Object.freeze(['mp4', 'webm']);
@@ -195,6 +196,35 @@ function danbooruFileUrlFromDom(img) {
     const holder = img.closest('[data-file-url]');
     if (!holder) return '';
     return holder.getAttribute('data-file-url') || '';
+}
+
+// --- Gelbooru 系 ---
+// 投稿ページは <img id="image" src="https://imgN.<host>/images/<dir>/<hash>.<ext>"> で原本を出す。
+// 一覧ページのサムネイルは同じホストの
+// /thumbnails/<dir...>/thumbnail_<hash>.<ext>、大きい画像は /samples/<dir...>/sample_<hash>.<ext>。
+// 原本は必ず /images/<dir...>/<hash>.<ext> なので、ディレクトリを保ったまま置き換える。
+// ハッシュの長さはサイトにより 32 (md5) / 40 (sha1) と異なるため、長さは問わない。
+const GELBOORU_HOSTS = /(^|\.)(?:gelbooru\.com|safebooru\.org|rule34\.xxx|xbooru\.com)$/i;
+const GELBOORU_THUMB_PATTERN =
+    /\/\/([^/]+)\/(?:thumbnails|samples)\/((?:[^/]+\/)+)(?:thumbnail_|sample_)?([0-9a-z]+)\.([a-z0-9]+)(?:[?#]|$)/i;
+// 原本の拡張子はサムネイルと一致しないことがある（例: thumbnail .jpg / original .jpeg）。
+const GELBOORU_ORIGINAL_EXTENSIONS = Object.freeze(['png', 'jpeg', 'jpg', 'webp', 'gif']);
+
+/**
+ * Gelbooru 系のサムネイル/サンプル URL から原本の候補を作る。
+ * @param {string} src
+ * @returns {string[]|null}
+ */
+function gelbooruOriginalCandidates(src) {
+    const match = String(src || '').match(GELBOORU_THUMB_PATTERN);
+    if (!match) return null;
+    const host = match[1];
+    const directories = match[2];
+    const hash = match[3];
+    const extension = match[4].toLowerCase();
+    const extensions = [extension, ...GELBOORU_ORIGINAL_EXTENSIONS]
+        .filter((value, index, list) => value && list.indexOf(value) === index);
+    return extensions.map(ext => `https://${host}/images/${directories}${hash}.${ext}`);
 }
 
 // --- サイト別アダプター ---
@@ -430,6 +460,16 @@ window.SiteAdapters = [
             if (danbooruVideoOriginal(img)) return null;
             return danbooruOriginalCandidates(img?.currentSrc || img?.src);
         },
+    },
+    // Gelbooru 系（Gelbooru / Safebooru / rule34 / xbooru）
+    {
+        match: () => GELBOORU_HOSTS.test(String(window.location.hostname || '')),
+        // 一覧のサムネイル（150x200 程度）が解析の入口なので、サイズ下限では弾かない。
+        ignoreSizeLimits: true,
+        // 一覧をスクロールしただけで原本へ連続アクセスしないよう、解析の開始間隔を空ける。
+        requestIntervalMs: 300,
+        // 投稿ページの <img id="image"> は既に原本なので null を返し、そのまま解析させる。
+        resolve: (img) => gelbooruOriginalCandidates(img?.currentSrc || img?.src),
     },
     // Civitai
     {
