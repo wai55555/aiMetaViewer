@@ -3,6 +3,8 @@ const assert = require('node:assert/strict');
 const {
     detectVideoContainer,
     extractVideoMetadata,
+    extractMp4VideoMetadata,
+    extractWebmVideoMetadata,
     parseWebmTagsElement,
     readMp4BoxHeader,
     scanMp4VideoMetadata,
@@ -618,4 +620,100 @@ test('WebM range scanner honors zero byte and request limits', async () => {
     assert.equal((await scanWebmVideoMetadata(readRange, bytes.length, { maxBytes: 0 })).parserState, 'resource-limit');
     assert.equal((await scanWebmVideoMetadata(readRange, bytes.length, { maxReads: 0 })).parserState, 'resource-limit');
     assert.equal(reads, 0);
+});
+
+/*
+ * エンコーダ（来歴）タグのみのメタデータは「メタデータなし」として扱う。
+ * `©too` は ffmpeg/libavformat のバージョン、`ENCODER` は変換ツール名で、
+ * 生成情報でも workflow でもない。値ではなくタグ族で判定する。
+ */
+function makeMp4Items(items) {
+    const ilst = isoBox('ilst', Buffer.concat(items.map(([type, value]) => {
+        const data = isoBox('data', Buffer.concat([uint32(1), uint32(0), utf8(value)]));
+        return isoBox(type, data);
+    })));
+    const meta = isoBox('meta', Buffer.concat([Buffer.alloc(4), ilst]));
+    const moov = isoBox('moov', isoBox('udta', meta), true);
+    const ftyp = isoBox('ftyp', Buffer.from('isom\0\0\0\0isom', 'latin1'));
+    return Buffer.concat([ftyp, moov]);
+}
+
+test('MP4 with only the encoder tag confirms empty metadata (Lavf58.45.100)', () => {
+    const bytes = makeMp4Items([['\u00A9too', 'Lavf58.45.100']]);
+    const metadata = extractVideoMetadata(bytes, { inputComplete: true, totalSize: bytes.length });
+    assert.equal(metadata.parserState, 'empty-confirmed');
+    assert.deepEqual(Object.keys(metadata), []);
+});
+
+test('MP4 with only the encoder tag confirms empty metadata (Lavf62.12.103)', () => {
+    const bytes = makeMp4Items([['\u00A9too', 'Lavf62.12.103']]);
+    const metadata = extractVideoMetadata(bytes, { inputComplete: true, totalSize: bytes.length });
+    assert.equal(metadata.parserState, 'empty-confirmed');
+    assert.deepEqual(Object.keys(metadata), []);
+    assert.equal(metadata['Video Tag: \u00A9too'], undefined);
+});
+
+test('an incomplete MP4 carrying only the encoder tag stays unresolved', () => {
+    const bytes = makeMp4Items([['\u00A9too', 'Lavf58.45.100']]);
+    const metadata = extractMp4VideoMetadata(bytes, { inputComplete: false });
+    assert.equal(metadata.parserState, 'unresolved');
+    assert.deepEqual(Object.keys(metadata), []);
+});
+
+test('an encoder tag next to real metadata keeps both entries', () => {
+    const bytes = makeMp4Items([
+        ['\u00A9too', 'Lavf58.45.100'],
+        ['\u00A9cmt', 'a fox under snow'],
+    ]);
+    const metadata = extractVideoMetadata(bytes, { inputComplete: true, totalSize: bytes.length });
+    assert.equal(metadata.parserState, 'resolved');
+    assert.equal(metadata.Description, 'a fox under snow');
+    assert.equal(metadata['Video Tag: \u00A9too'], 'Lavf58.45.100');
+});
+
+test('the MP4 range scan does not resolve on the encoder tag alone', async () => {
+    const bytes = makeMp4Items([['\u00A9too', 'Lavf58.45.100']]);
+    const metadata = await scanMp4VideoMetadata(async (offset, length) =>
+        bytes.subarray(offset, offset + length), bytes.length);
+    assert.equal(metadata.parserState, 'empty-confirmed');
+    assert.deepEqual(Object.keys(metadata), []);
+});
+
+test('WebM with only the ENCODER tag confirms empty metadata', async () => {
+    const tags = webmTags('ENCODER', 'Lavf58.45.100');
+    const info = ebmlElement('1549a966', Buffer.alloc(0));
+    const segment = ebmlElement('18538067', Buffer.concat([info, tags]));
+    const header = ebmlElement('1a45dfa3', ebmlElement('4282', utf8('webm')));
+    const bytes = Buffer.concat([header, segment]);
+
+    const extracted = extractWebmVideoMetadata(bytes, { inputComplete: true });
+    assert.equal(extracted.parserState, 'empty-confirmed');
+    assert.deepEqual(Object.keys(extracted), []);
+
+    const scanned = await scanWebmVideoMetadata(async (offset, length) =>
+        bytes.subarray(offset, offset + length), bytes.length);
+    assert.equal(scanned.parserState, 'empty-confirmed');
+    assert.deepEqual(Object.keys(scanned), []);
+
+    // タグ要素単体でも resolved にしない。
+    const tagsOnly = parseWebmTagsElement(tags, { inputComplete: true });
+    assert.equal(tagsOnly.parserState, 'empty-confirmed');
+    assert.deepEqual(Object.keys(tagsOnly), []);
+});
+
+test('WebM keeps ENCODER when real tags are present', async () => {
+    const tags = webmTagsMany([
+        ['ENCODER', 'Lavf58.45.100'],
+        ['PROMPT', 'a fox under snow'],
+    ]);
+    const info = ebmlElement('1549a966', Buffer.alloc(0));
+    const segment = ebmlElement('18538067', Buffer.concat([info, tags]));
+    const header = ebmlElement('1a45dfa3', ebmlElement('4282', utf8('webm')));
+    const bytes = Buffer.concat([header, segment]);
+
+    const metadata = extractWebmVideoMetadata(bytes, { inputComplete: true });
+    assert.equal(metadata.parserState, 'resolved');
+    assert.equal(metadata.prompt, 'a fox under snow');
+    assert.equal(metadata['Video Tag: ENCODER'], 'Lavf58.45.100');
+    assert.ok(Array.isArray(metadata['WebM Tags']));
 });

@@ -254,6 +254,63 @@ function assignVideoTag(metadata, key, text) {
     }
 }
 
+// エンコーダ（変換・多重化の来歴）を表すタグ。値は判定に使わない。
+const VIDEO_ENCODER_TAG_LEAVES = Object.freeze(['\u00A9too', 'encoder', 'encodedby']);
+
+/**
+ * タグキーの末尾要素（assignVideoTag と同じ正規化）。
+ * @param {string} key
+ * @returns {string}
+ */
+function videoTagLeafName(key) {
+    const leaf = String(key || '').split(/[/:.]/).pop() || '';
+    return leaf.toLowerCase().replace(/[\s_.-]/g, '');
+}
+
+/**
+ * エンコーダタグ族か（値は見ない）。
+ * @param {string} key
+ * @returns {boolean}
+ */
+function isVideoEncoderTag(key) {
+    return VIDEO_ENCODER_TAG_LEAVES.includes(videoTagLeafName(key));
+}
+
+/**
+ * エンコーダタグ族だけで構成されたメタデータか。
+ * WebM のタグ一覧（WebM Tags）は各エントリの name で判定する。
+ * 抽出済みキーの線形走査のみで、追加の取得や再解析は行わない。
+ * @param {Object} metadata
+ * @returns {boolean}
+ */
+function isVideoEncoderOnlyMetadata(metadata) {
+    if (!metadata || typeof metadata !== 'object') return false;
+    const keys = Object.keys(metadata);
+    if (keys.length === 0) return false;
+    for (const key of keys) {
+        if (key === 'WebM Tags') {
+            const tags = metadata[key];
+            if (!Array.isArray(tags) || tags.length === 0) return false;
+            if (!tags.every(tag => tag && typeof tag.name === 'string' && isVideoEncoderTag(tag.name))) return false;
+            continue;
+        }
+        if (!isVideoEncoderTag(key)) return false;
+    }
+    return true;
+}
+
+/**
+ * エンコーダタグ族だけなら中身を捨てる（「メタデータなし」と同じ扱いにする）。
+ * 他の実メタデータと同居する場合は何もしない。
+ * @param {Object} metadata
+ * @returns {boolean} 捨てた場合 true
+ */
+function dropEncoderOnlyVideoMetadata(metadata) {
+    if (!isVideoEncoderOnlyMetadata(metadata)) return false;
+    for (const key of Object.keys(metadata)) delete metadata[key];
+    return true;
+}
+
 function parseIsoIlst(bytes, ilstBox, keys, metadata) {
     const itemList = readIsoBoxes(bytes, ilstBox.payloadStart, ilstBox.end, { complete: true });
     if (itemList.state !== 'complete') return false;
@@ -412,6 +469,8 @@ function extractMp4VideoMetadata(input, options = {}) {
     if (!parseMp4Moov(bytes, found.box, metadata)) {
         return videoParserResult(metadata, 'unresolved', { format: 'mp4', reason: 'incomplete-moov' });
     }
+    // エンコーダタグ（©too 等）だけなら生成情報ではないので空として扱う。
+    dropEncoderOnlyVideoMetadata(metadata);
     if (Object.keys(metadata).length > 0) return videoParserResult(metadata, 'resolved', { format: 'mp4' });
     return videoParserResult({}, inputComplete ? 'empty-confirmed' : 'unresolved', { format: 'mp4' });
 }
@@ -590,6 +649,8 @@ function parseWebmTagsElement(input, options = {}) {
 
     for (const tag of tags) assignVideoTag(metadata, tag.name, tag.value);
     if (tags.length > 0) metadata['WebM Tags'] = tags;
+    // ENCODER 等の来歴タグだけなら空として扱う（呼び出し側は resolved を見ない）。
+    dropEncoderOnlyVideoMetadata(metadata);
     if (Object.keys(metadata).length > 0) return videoParserResult(metadata, 'resolved', { format: 'webm' });
     return videoParserResult({}, options.inputComplete === true ? 'empty-confirmed' : 'unresolved', { format: 'webm' });
 }
