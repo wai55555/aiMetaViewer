@@ -2483,6 +2483,16 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
         return true;
     }
 
+    if (request.action === 'downloadMetadataJson') {
+        handleDownloadMetadataJson(request.filename, request.text)
+            .then(sendResponse)
+            .catch(error => {
+                debugLog('Metadata JSON download error', error);
+                sendResponse({ success: false, error: error.message });
+            });
+        return true;
+    }
+
     if (request.action === 'writeMetadataAndDownload') {
         handleWriteMetadataAndDownload(request.imageUrl, request.metadata)
             .then(sendResponse)
@@ -2579,6 +2589,58 @@ async function handleWriteMetadataAndDownload(imageUrl, metadataObj) {
     } catch (e) {
         throw e;
     }
+}
+
+/**
+ * ダウンロード名として安全な形へ整える。
+ * パス区切りや Windows の禁止文字・予約名・末尾のドットを落とし、
+ * UTF-8 で 200 バイトに収める（content script 側の検証に対する二重の備え）。
+ * @param {*} value - 提案されたファイル名
+ * @returns {string} - chrome.downloads に渡せるファイル名
+ */
+function sanitizeDownloadFilename(value) {
+    const raw = String(value == null ? '' : value)
+        .replace(/[<>:"/\\|?*\u0000-\u001f\u007f]/g, '-')
+        .trim();
+    const dot = raw.lastIndexOf('.');
+    const extension = dot > 0 ? raw.slice(dot).toLowerCase() : '.json';
+    let stem = dot > 0 ? raw.slice(0, dot) : raw;
+    let capped = '';
+    let bytes = 0;
+    for (const character of stem) {
+        const codePoint = character.codePointAt(0);
+        const size = codePoint < 0x80 ? 1 : codePoint < 0x800 ? 2 : codePoint < 0x10000 ? 3 : 4;
+        if (bytes + size > 200) break;
+        capped += character;
+        bytes += size;
+    }
+    capped = capped.replace(/[. ]+$/, '');
+    if (!capped) return `metadata${extension}`;
+    if (/^(?:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(?:\.|$)/i.test(capped)) capped = `_${capped}`;
+    return `${capped}${extension}`;
+}
+
+/**
+ * モーダルから渡された JSON テキストをファイルとして保存する。
+ * 拡張機能のサービスワーカーには URL.createObjectURL が無いため、
+ * 既存の画像保存と同じく data URL を downloads API へ渡す。
+ * @param {string} filename - 保存名（元の画像/動画ファイル名由来）
+ * @param {string} text - JSON テキスト
+ * @returns {Promise<Object>} - 保存結果
+ */
+async function handleDownloadMetadataJson(filename, text) {
+    const body = typeof text === 'string' ? text : '';
+    if (!body.trim()) throw new Error('No JSON payload to save');
+    const safeFilename = sanitizeDownloadFilename(filename);
+    const url = `data:application/json;charset=utf-8,${encodeURIComponent(body)}`;
+    const downloadId = await chrome.downloads.download({
+        url,
+        filename: safeFilename,
+        conflictAction: 'uniquify',
+        saveAs: false,
+    });
+    debugLog('[AI Meta Viewer] Metadata JSON download started:', safeFilename);
+    return { success: true, filename: safeFilename, downloadId };
 }
 
 /**

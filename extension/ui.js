@@ -1182,6 +1182,132 @@ function buildGrid(metadata) {
     }
 }
 
+// ---------------------------------------------------------------------------
+// ComfyUI graph JSON export
+//
+// A ComfyUI image/video keeps the executed graph in its PNG/MP4 metadata.
+// The modal offers that payload as a file named after the original media file,
+// so a saved workflow can be dropped back into ComfyUI without renaming.
+// ---------------------------------------------------------------------------
+const EXPORT_NAME_FORBIDDEN = /[<>:"/\\|?*\u0000-\u001f\u007f]/g;
+const EXPORT_NAME_DEVICE = /^(?:CON|PRN|AUX|NUL|COM[1-9¹²³]|LPT[1-9¹²³])(?:\.|$)/i;
+const EXPORT_NAME_MAX_BYTES = 200;
+
+const utf8ByteLength = character => {
+    const codePoint = character.codePointAt(0);
+    if (codePoint < 0x80) return 1;
+    if (codePoint < 0x800) return 2;
+    if (codePoint < 0x10000) return 3;
+    return 4;
+};
+
+/**
+ * 保存名として安全な幹（拡張子なし）へ整える。
+ * 禁止文字を置換し、末尾のドット/空白を落とし、UTF-8 で 200 バイトに収める。
+ * Windows の予約名は先頭に "_" を足して回避する。
+ * @param {*} value - 元のファイル名
+ * @returns {string} - 安全な幹
+ */
+function toSafeExportStem(value) {
+    const cleaned = String(value == null ? '' : value).replace(EXPORT_NAME_FORBIDDEN, '-').trim();
+    let stem = '';
+    let bytes = 0;
+    for (const character of cleaned) {
+        const size = utf8ByteLength(character);
+        if (bytes + size > EXPORT_NAME_MAX_BYTES) break;
+        stem += character;
+        bytes += size;
+    }
+    stem = stem.replace(/[. ]+$/, '');
+    if (!stem || stem === '.' || stem === '..') return 'metadata';
+    return EXPORT_NAME_DEVICE.test(stem) ? `_${stem}` : stem;
+}
+
+/**
+ * モーダルを開いた画像/動画の URL から元ファイル名（拡張子なし）を取り出す。
+ * クエリ・ハッシュ・パーセントエスケープは落とし、名前を持たない
+ * blob:/data: URL は既定名にフォールバックする。
+ * @param {*} mediaUrl - 画像/動画の URL
+ * @returns {string} - 拡張子を除いたファイル名
+ */
+function mediaExportStem(mediaUrl) {
+    if (typeof mediaUrl !== 'string' || mediaUrl.length === 0) return 'metadata';
+    if (/^(?:data|blob):/i.test(mediaUrl)) return 'metadata';
+    let url;
+    try {
+        url = new URL(mediaUrl, 'https://media.invalid/');
+    } catch (error) {
+        return 'metadata';
+    }
+    let name = url.pathname.split('/').filter(Boolean).pop() || '';
+    try {
+        name = decodeURIComponent(name);
+    } catch (error) {
+        // 壊れたパーセントエスケープはそのまま使う
+    }
+    if (name.lastIndexOf('.') <= 0) {
+        // ComfyUI の /view?filename=... のように、名前がクエリ側にある URL も拾う。
+        const hinted = url.searchParams.get('filename');
+        if (hinted) name = hinted.split('/').pop() || name;
+    }
+    const dot = name.lastIndexOf('.');
+    if (dot > 0) name = name.slice(0, dot);
+    return name || 'metadata';
+}
+
+/**
+ * ComfyUI のグラフ JSON をファイル保存するための記述子を組み立てる。
+ * ワークフロー（UI 形式）を主、API 形式のプロンプトを従として返す。
+ * @param {Object|null} metadata - モーダルに渡されたメタデータ
+ * @param {string|null} mediaUrl - 画像/動画の URL（保存名の元）
+ * @returns {Array<{id:string,label:string,filename:string,text:string}>}
+ */
+function buildComfyJsonExports(metadata, mediaUrl) {
+    const source = metadata && typeof metadata === 'object' ? metadata : {};
+    const stem = toSafeExportStem(mediaExportStem(mediaUrl));
+    const toJsonText = value => {
+        if (typeof value === 'string') {
+            const text = value.trim();
+            if (!text) return '';
+            try {
+                const parsed = JSON.parse(text);
+                // 元の文字列をそのまま保存する（埋め込み時の改行や空白を保つ）。
+                return parsed && typeof parsed === 'object' ? value : '';
+            } catch (error) {
+                return '';
+            }
+        }
+        if (!value || typeof value !== 'object') return '';
+        try {
+            return JSON.stringify(value, null, 2);
+        } catch (error) {
+            return '';
+        }
+    };
+    const entries = [];
+    const workflowText = toJsonText(source.workflow);
+    if (workflowText) {
+        entries.push({
+            id: 'workflow',
+            label: 'Download Workflow JSON',
+            filename: `${stem}.json`,
+            text: workflowText,
+        });
+    }
+    if (window.ComfyUIParser?.normalizeGraph(source.prompt)) {
+        const promptText = toJsonText(source.prompt);
+        if (promptText) {
+            entries.push({
+                id: 'apiPrompt',
+                label: 'Download API Prompt JSON',
+                filename: `${stem}${entries.length > 0 ? '.api-prompt' : ''}.json`,
+                text: promptText,
+            });
+        }
+    }
+    return entries;
+}
+
 /**
  * Modal Sectionの共有状態を管理するStoreを作成する。
  * @returns {{STORAGE_KEY:string,load:Function,normalize:Function,mergeAndSave:Function,getInitialState:Function}}
@@ -1378,7 +1504,7 @@ function setupCopyButton(button, text) {
  * @param {Object} message
  * @returns {Promise<Object>}
  */
-function sendStealthMessage(message) {
+function sendBackgroundMessage(message) {
     return new Promise((resolve, reject) => {
         try {
             chrome.runtime.sendMessage(message, response => {
@@ -1406,7 +1532,7 @@ function getCachedStealthProbe(imageUrl) {
 async function probePngInfoForModal(imageUrl) {
     const cached = stealthProbeCache.get(imageUrl);
     if (cached) return cached;
-    const response = await sendStealthMessage({ action: 'probePngInfo', imageUrl });
+    const response = await sendBackgroundMessage({ action: 'probePngInfo', imageUrl });
     if (response && response.success === true) {
         stealthProbeCache.set(imageUrl, response);
         return response;
@@ -1610,7 +1736,7 @@ function createStealthSection(imageUrl, metadata) {
             setStatus('Scanning pixel LSBs…');
             revealAtTop();
             try {
-                const response = await sendStealthMessage({ action: 'scanStealthMetadata', imageUrl });
+                const response = await sendBackgroundMessage({ action: 'scanStealthMetadata', imageUrl });
                 if (!response || response.success !== true) {
                     setStatus('Stealth scan failed.');
                     button.disabled = false;
@@ -2017,6 +2143,36 @@ async function createModal(metadata, imageUrl = null, options = {}) {
         };
         footer.appendChild(writeBtn);
     }
+
+    // ComfyUI のグラフをそのまま JSON ファイルとして保存する。
+    // 保存名は元の画像/動画ファイル名に合わせる（video でも同じ扱い）。
+    buildComfyJsonExports(metadata, imageUrl).forEach(descriptor => {
+        const jsonBtn = document.createElement('button');
+        jsonBtn.className = 'ai-meta-copy-all-btn ai-meta-json-download-btn';
+        jsonBtn.textContent = descriptor.label;
+        jsonBtn.dataset.filename = descriptor.filename;
+        jsonBtn.setAttribute('data-tooltip', `Save as ${descriptor.filename}`);
+        jsonBtn.onclick = async event => {
+            event.stopPropagation();
+            jsonBtn.disabled = true;
+            try {
+                const response = await sendBackgroundMessage({
+                    action: 'downloadMetadataJson',
+                    filename: descriptor.filename,
+                    text: descriptor.text,
+                });
+                if (!response || response.success !== true) {
+                    throw new Error(response && response.error ? response.error : 'Download failed');
+                }
+                showNotification(`${response.filename || descriptor.filename} saved`);
+            } catch (error) {
+                showNotification('Error: ' + error.message, 'error');
+            } finally {
+                jsonBtn.disabled = false;
+            }
+        };
+        footer.appendChild(jsonBtn);
+    });
 
     const copyAllBtn = document.createElement('button');
     copyAllBtn.className = 'ai-meta-copy-all-btn';
@@ -3048,6 +3204,7 @@ window.createDownloaderModal = createDownloaderModal;
 window.detectGenerator = detectGenerator;
 window.buildSections = buildSections;
 window.buildGrid = buildGrid;
+window.buildComfyJsonExports = buildComfyJsonExports;
 window.createStealthSection = createStealthSection;
 window.observeVideoMetadata = observeVideoMetadata;
 window.observeGenericSafetensorsLinks = observeGenericSafetensorsLinks;
