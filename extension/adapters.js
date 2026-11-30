@@ -131,8 +131,8 @@ function civitaiApiOrigin() {
 // （メタデータを保持し得る PNG を先頭に置く）。
 const DANBOORU_HOSTS = /(^|\.)aibooru\.online$/i;
 const DANBOORU_ORIGINAL_EXTENSIONS = Object.freeze(['png', 'jpg', 'webp']);
-// 動画投稿の原本。この系列は mp4 に統一されている（webm は観測していない）。
-const DANBOORU_VIDEO_EXTENSIONS = Object.freeze(['mp4']);
+// 動画投稿の原本候補。mp4 が大半で、webm も少数ある（一覧サムネイルからは区別できない）。
+const DANBOORU_VIDEO_EXTENSIONS = Object.freeze(['mp4', 'webm']);
 const DANBOORU_VIDEO_FILE = /\.(?:mp4|m4v|mov|webm|mkv)$/i;
 // 一覧のサムネイルには拡張子が無いので、タグで動画投稿を見分ける。
 const DANBOORU_VIDEO_TAGS = /(?:^|\s)(?:video|animated)(?:\s|$)/;
@@ -155,24 +155,34 @@ function danbooruOriginalCandidates(src, extensions = DANBOORU_ORIGINAL_EXTENSIO
 }
 
 /**
- * 動画投稿の原本 URL（無ければ空文字）。
- * 投稿ページは画像コンテナの data-file-url が mp4 を指す。一覧ページはサムネイルの
- * md5 とタグ（video / animated）から原本を組み立てる。
+ * 動画投稿の原本候補（無ければ空配列）。
+ * 投稿ページは画像コンテナの data-file-url が原本を指すので確定（1 件）。
+ * 一覧ページはサムネイルの md5 とタグ（video / animated）から mp4 / webm を組み立てる。
  * @param {Element} element - img / video
- * @returns {string}
+ * @returns {string[]}
  */
-function danbooruVideoOriginal(element) {
-    if (!element) return '';
+function danbooruVideoCandidates(element) {
+    if (!element) return [];
     const fromDom = danbooruFileUrlFromDom(element);
-    if (fromDom && DANBOORU_VIDEO_FILE.test(fromDom)) return fromDom;
+    if (fromDom && DANBOORU_VIDEO_FILE.test(fromDom)) return [fromDom];
     const article = typeof element.closest === 'function' ? element.closest('article[data-tags]') : null;
     const tags = article ? String(article.getAttribute('data-tags') || '') : '';
-    if (!DANBOORU_VIDEO_TAGS.test(tags)) return '';
+    if (!DANBOORU_VIDEO_TAGS.test(tags)) return [];
     const candidates = danbooruOriginalCandidates(
         element.currentSrc || element.src,
         DANBOORU_VIDEO_EXTENSIONS
     );
-    return Array.isArray(candidates) && candidates.length > 0 ? candidates[0] : '';
+    return Array.isArray(candidates) ? candidates : [];
+}
+
+/**
+ * 動画投稿の第一候補（無ければ空文字）。
+ * @param {Element} element
+ * @returns {string}
+ */
+function danbooruVideoOriginal(element) {
+    const candidates = danbooruVideoCandidates(element);
+    return candidates.length > 0 ? candidates[0] : '';
 }
 
 /**
@@ -409,7 +419,9 @@ window.SiteAdapters = [
             return Boolean(fromDom && DANBOORU_VIDEO_FILE.test(fromDom));
         },
         // 動画経路から参照される原本（投稿ページの <video>、一覧のポスター）。
+        // 一覧は mp4 / webm の候補を返し、動画側が順に試す。
         videoOriginal: (element) => danbooruVideoOriginal(element),
+        videoCandidates: (element) => danbooruVideoCandidates(element),
         resolve: (img) => {
             const fromDom = danbooruFileUrlFromDom(img);
             // 動画の URL は画像経路へ流さない（形式判定で失敗するだけ）。

@@ -1516,24 +1516,44 @@ function getVideoLinkedAnchor(img) {
 }
 
 /**
- * アダプターが「この要素の原本は動画」と申告している場合の URL。
+ * アダプターが「この要素の原本は動画」と申告している場合の候補 URL 列。
  * booru の一覧サムネイルは <a href> が投稿ページを指すため、リンク判定では拾えない。
+ * 拡張子が URL から分からないサイトがあるので、候補を順に試せるよう配列で返す。
  * @param {Element} element
- * @returns {string|null}
+ * @returns {string[]}
  */
-function getAdapterVideoOriginal(element) {
-    if (!element || !Array.isArray(window.SiteAdapters)) return null;
+function getAdapterVideoCandidates(element) {
+    if (!element || !Array.isArray(window.SiteAdapters)) return [];
     for (const adapter of window.SiteAdapters) {
-        if (!adapter || typeof adapter.videoOriginal !== 'function') continue;
+        if (!adapter || typeof adapter.match !== 'function') continue;
         try {
             if (adapter.match() !== true) continue;
-            const value = adapter.videoOriginal(element);
-            if (typeof value === 'string' && value) return value;
+            if (typeof adapter.videoCandidates === 'function') {
+                const list = adapter.videoCandidates(element);
+                if (Array.isArray(list)) {
+                    const urls = list.filter(value => typeof value === 'string' && value);
+                    if (urls.length > 0) return urls;
+                }
+            }
+            if (typeof adapter.videoOriginal === 'function') {
+                const value = adapter.videoOriginal(element);
+                if (typeof value === 'string' && value) return [value];
+            }
         } catch (error) {
             // アダプターの失敗は動画判定そのものを壊さない。
         }
     }
-    return null;
+    return [];
+}
+
+/**
+ * アダプターが申告する第一候補（無ければ null）。
+ * @param {Element} element
+ * @returns {string|null}
+ */
+function getAdapterVideoOriginal(element) {
+    const candidates = getAdapterVideoCandidates(element);
+    return candidates.length > 0 ? candidates[0] : null;
 }
 
 function isVideoLinkedThumbnail(img) {

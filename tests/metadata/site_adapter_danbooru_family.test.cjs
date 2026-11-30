@@ -18,6 +18,7 @@ const REPO = path.resolve(__dirname, '../..');
 const extensionDir = path.join(REPO, 'extension');
 const adaptersSource = fs.readFileSync(path.join(extensionDir, 'adapters.js'), 'utf8');
 const contentSource = fs.readFileSync(path.join(extensionDir, 'content.js'), 'utf8');
+const uiSource = fs.readFileSync(path.join(extensionDir, 'ui.js'), 'utf8');
 const manifest = JSON.parse(fs.readFileSync(path.join(extensionDir, 'manifest.json'), 'utf8'));
 
 /** 画像要素のスタブ（closest は data-file-url の祖先と article[data-tags] を返す）。 */
@@ -175,6 +176,10 @@ test('video posts on list pages resolve to the mp4 original from the poster', ()
     const poster = `https://cdn.example-cdn.test/180x180/4b/f9/${MD5}.jpg`;
     const videoPost = imageStub({ src: poster, tags: '1girl animated highres video solo' });
 
+    assert.deepEqual([...adapter.videoCandidates(videoPost)], [
+        `https://cdn.example-cdn.test/original/4b/f9/${MD5}.mp4`,
+        `https://cdn.example-cdn.test/original/4b/f9/${MD5}.webm`,
+    ], 'the poster cannot tell mp4 from webm, so both are offered in order');
     assert.equal(
         adapter.videoOriginal(videoPost),
         `https://cdn.example-cdn.test/original/4b/f9/${MD5}.mp4`
@@ -194,8 +199,14 @@ test('video posts on post pages use the container file-url', () => {
     const adapter = findAdapter(loadAdapters('aibooru.online'));
     const mp4 = `https://cdn.example-cdn.test/original/4b/f9/${MD5}.mp4`;
     const video = imageStub({ src: mp4, fileUrl: mp4, tags: 'animated video' });
+    assert.deepEqual([...adapter.videoCandidates(video)], [mp4], 'the container URL is exact');
     assert.equal(adapter.videoOriginal(video), mp4);
     assert.equal(adapter.isAnalysisExcluded(video), true);
+
+    // webm の投稿ページは webm だけを返す（余計な 404 を出さない）。
+    const webm = `https://cdn.example-cdn.test/original/4b/f9/${MD5}.webm`;
+    const webmVideo = imageStub({ src: webm, fileUrl: webm, tags: 'animated video' });
+    assert.deepEqual([...adapter.videoCandidates(webmVideo)], [webm]);
 
     // 画像の data-file-url は動画経路に流さない。
     const png = `https://cdn.example-cdn.test/original/4b/f9/${MD5}.png`;
@@ -210,6 +221,16 @@ test('content.js routes adapter-reported video originals into the video path', (
     assert.match(contentSource, /return Boolean\(getVideoLinkedAnchor\(img\)\) \|\| Boolean\(getAdapterVideoOriginal\(img\)\);/);
     assert.match(contentSource, /const adapterSource = getAdapterVideoOriginal\(element\);/);
     assert.match(contentSource, /if \(adapterSource\) \{/);
+    // 候補列もアダプターから取り、動画側が順に試す。
+    assert.match(contentSource, /function getAdapterVideoCandidates\(element\)/);
+    assert.match(contentSource, /const list = adapter\.videoCandidates\(element\);/);
+    assert.match(uiSource, /function videoAnalysisCandidates\(element, url\)/);
+    assert.match(uiSource, /for \(const \[candidateIndex, candidate\] of candidates\.entries\(\)\)/);
+    // 存在するが空（confirmed-empty）のときは次の候補へ進まない。
+    assert.match(
+        uiSource,
+        /if \(response\?\.analysisState === 'confirmed-empty' && response\.success === true\) \{[\s\S]{0,240}return;/
+    );
     // 画像経路はアダプターの除外判定を resolve より先に見る。
     const excludeIndex = contentSource.indexOf('adapter.isAnalysisExcluded?.(img)');
     const resolveIndex = contentSource.indexOf('adapter.resolve(img)');

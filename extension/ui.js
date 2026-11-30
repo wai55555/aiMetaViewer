@@ -2857,29 +2857,56 @@ function drainVideoAnalyses() {
     }
 }
 
+/**
+ * 動画の取得候補。アダプターが複数返す場合（サムネイルから拡張子が分からない等）は
+ * 失敗したときだけ次を試す。取得順は最大 3 件に制限する。
+ * @param {Element} element
+ * @param {string} url - 第一候補（videoSelectedSources の値）
+ * @returns {string[]}
+ */
+function videoAnalysisCandidates(element, url) {
+    const list = typeof getAdapterVideoCandidates === 'function'
+        ? getAdapterVideoCandidates(element)
+        : [];
+    const candidates = Array.isArray(list)
+        ? list.filter(value => typeof value === 'string' && value)
+        : [];
+    if (url && !candidates.includes(url)) candidates.unshift(url);
+    return candidates.slice(0, 3);
+}
+
 async function runVideoAnalysis(element, url) {
     if (!isExtensionContextValid()) return;
     const state = { url, cancelled: false };
     activeVideoAnalysisStates.set(element, state);
     runningVideoAnalyses.add(element);
+    const candidates = videoAnalysisCandidates(element, url);
     try {
-        const response = await sendMessageToBrave({ action: 'fetchVideoMetadata', videoUrl: url });
-        if (state.cancelled || activeVideoAnalysisStates.get(element) !== state ||
-            !element.isConnected || getVideoMetadataSource(element) !== url) return;
+        for (const [candidateIndex, candidate] of candidates.entries()) {
+            const response = await sendMessageToBrave({ action: 'fetchVideoMetadata', videoUrl: candidate });
+            if (state.cancelled || activeVideoAnalysisStates.get(element) !== state ||
+                !element.isConnected || getVideoMetadataSource(element) !== url) return;
 
-        const hasMetadata = response?.success === true && response.metadata &&
-            typeof response.metadata === 'object' && Object.keys(response.metadata).length > 0;
-        if (response?.analysisState === 'resolved' && hasMetadata) {
-            if (addBadgeToElement(element, response.metadata, url, { mediaType: 'video' })) {
-                videoAnalyzedSources.set(element, url);
+            const hasMetadata = response?.success === true && response.metadata &&
+                typeof response.metadata === 'object' && Object.keys(response.metadata).length > 0;
+            if (response?.analysisState === 'resolved' && hasMetadata) {
+                if (addBadgeToElement(element, response.metadata, candidate, { mediaType: 'video' })) {
+                    videoAnalyzedSources.set(element, url);
+                }
+                return;
             }
-        } else if (response?.analysisState === 'confirmed-empty' && response.success === true) {
-            videoAnalyzedSources.set(element, url);
-            if (processedImages.get(element)?.badge?._mediaType === 'video') removeBadge(element);
-        } else {
-            logContentAnalysisFailure(response && typeof response === 'object'
-                ? { ...response, success: false, analysisState: response?.analysisState || 'unresolved' }
-                : { success: false, analysisState: 'unresolved', diagnostics: { category: 'response-contract', phase: 'content' } });
+            if (response?.analysisState === 'confirmed-empty' && response.success === true) {
+                // ファイルは存在する（メタデータが無いだけ）。別候補は試さない。
+                videoAnalyzedSources.set(element, url);
+                if (processedImages.get(element)?.badge?._mediaType === 'video') removeBadge(element);
+                return;
+            }
+            // 取得失敗（404 等）のときだけ次の候補へ進む。
+            if (candidateIndex === candidates.length - 1) {
+                logContentAnalysisFailure(response && typeof response === 'object'
+                    ? { ...response, success: false, analysisState: response?.analysisState || 'unresolved' }
+                    : { success: false, analysisState: 'unresolved', diagnostics: { category: 'response-contract', phase: 'content' } });
+            }
         }
     } catch (error) {
         if (!isTransientExtensionContextError(error)) {
