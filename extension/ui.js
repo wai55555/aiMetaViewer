@@ -1287,6 +1287,27 @@ function hostnameSlug(hostname) {
  * 並び順は優先順。`hosts: null` のルールは任意のホストに適用される。
  */
 /**
+ * ホスト名から機械的に決めたスラッグが実態と合わないサイトの上書き。
+ * 例: chan.sankakucomplex.com の先頭ラベルは "chan" だが、保存名は "sankaku" が分かりやすい。
+ */
+const EXPORT_SITE_SLUGS = [
+    [/(?:^|\.)sankakucomplex\.com$/i, 'sankaku'],
+];
+
+/**
+ * ホスト名から booru 系の保存名用スラッグを決める。
+ * @param {string} hostname
+ * @returns {string}
+ */
+function booruSiteSlug(hostname) {
+    const name = String(hostname || '');
+    for (const [pattern, slug] of EXPORT_SITE_SLUGS) {
+        if (pattern.test(name)) return slug;
+    }
+    return hostnameSlug(name);
+}
+
+/**
  * booru 系の投稿IDが現れる URL の形。
  *   Danbooru / e621 / aibooru … /posts/<id>
  *   Moebooru (yande.re / konachan) … /post/show/<id>
@@ -1373,7 +1394,7 @@ const EXPORT_SITE_RULES = [
         hosts: null,
         describe: ({ pageUrl, mediaStem, domPostId }) => {
             const postId = booruPostIdFromUrl(pageUrl) || domPostId;
-            const site = hostnameSlug(pageUrl.hostname);
+            const site = booruSiteSlug(pageUrl.hostname);
             if (!postId || !site) return null;
             return { site, postId, keepMediaName: !looksLikeHashName(mediaStem) };
         },

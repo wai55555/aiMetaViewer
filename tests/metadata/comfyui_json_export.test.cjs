@@ -344,6 +344,9 @@ test('the well-known booru URL shapes resolve to site_postId', () => {
         ['https://safebooru.org/index.php?page=post&s=view&id=7366120', `https://safebooru.org/images/605/${sha1}.jpg`, 'safebooru_7366120'],
         ['https://rule34.xxx/index.php?page=post&s=view&id=98765', `https://img.rule34.xxx/images/aa/bb/${md5}.jpg`, 'rule34_98765'],
         ['https://xbooru.com/index.php?page=post&s=view&id=4242', `https://img.xbooru.com/images/aa/bb/${md5}.png`, 'xbooru_4242'],
+        // Sankaku Complex は /post/show/<id>。ホスト先頭ラベル "chan" ではなく "sankaku" を使う。
+        ['https://chan.sankakucomplex.com/post/show/3965316', `https://v.sankakucomplex.com/data/ab/cd/${md5}.png?e=1&m=1`, 'sankaku_3965316'],
+        ['https://chan.sankakucomplex.com/post/show/3965316?tags=test', `https://v.sankakucomplex.com/data/ab/cd/${md5}.jpg?e=1&m=1`, 'sankaku_3965316'],
     ];
     for (const [page, media, expected] of cases) {
         assert.equal(stemFor(page, media), expected, page);
@@ -365,6 +368,14 @@ test('booru listing pages fall back to the thumbnail post id', () => {
     assert.equal(
         stemFor('https://gelbooru.com/index.php?page=post&s=list&tags=all', `https://img4.gelbooru.com/images/ec/ea/${md5}.jpeg`),
         md5
+    );
+});
+
+test('Sankaku listing pages also fall back to the thumbnail post id', () => {
+    const md5 = '28189c3405ddd256aa2ab5b298a40d8f';
+    assert.equal(
+        stemFor('https://chan.sankakucomplex.com/?tags=test', `https://v.sankakucomplex.com/data/ab/cd/${md5}.jpg?e=1&m=1`, '3965316'),
+        'sankaku_3965316'
     );
 });
 
