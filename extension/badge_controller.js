@@ -329,6 +329,32 @@ function createBadgeElement(metadata, originalUrl, mediaType = 'image', postId =
 }
 
 /**
+ * 同じバッジ要素の中身だけを差し替える。
+ * 要素を作り直すと、クリックの最中に DOM から消えて操作が落ちるため、
+ * メタデータが更新されたときはこの関数で使い回す。
+ * @param {HTMLElement} badge
+ * @param {Object} metadata
+ * @param {string} originalUrl
+ * @param {string} mediaType
+ * @param {string} postId
+ */
+function updateBadgeInPlace(badge, metadata, originalUrl, mediaType, postId) {
+    if (!badge || typeof badge !== 'object') return false;
+    badge._metadata = metadata;
+    badge._originalUrl = originalUrl;
+    badge._postId = /^\d+$/.test(String(postId || '')) ? String(postId) : '';
+    badge._mediaType = mediaType === 'video' ? 'video' : 'image';
+    if (badge._mediaType === 'video') {
+        badge.setAttribute('aria-label', 'Click to view video metadata');
+    } else if (typeof badge.removeAttribute === 'function') {
+        badge.removeAttribute('aria-label');
+    }
+    applyRichBadgePresentation(badge);
+    applyDebugBadgeLabel(badge);
+    return true;
+}
+
+/**
  * バッジにクリックイベント（モーダル表示）を登録する
  * @param {HTMLElement} badge
  */
@@ -599,11 +625,13 @@ function addBadgeToImage(img, metadata, originalUrl) {
         const existing = processedImages.get(img);
         if (existing && existing.badge) {
             if (existing.badge._originalUrl === originalUrl && existing.badge._mediaType !== 'video') return;
-            debugLog('[AI Meta Viewer] URL changed for the same element. Refreshing badge.', {
+            debugLog('[AI Meta Viewer] URL changed for the same element. Refreshing badge in place.', {
                 old: existing.badge._originalUrl,
                 new: originalUrl
             });
-            removeBadge(img);
+            // 要素は使い回す（作り直すとクリックを取り落とす）。
+            updateBadgeInPlace(existing.badge, metadata, originalUrl, 'image', postIdFromElement(img));
+            return;
         }
     }
 
@@ -646,7 +674,8 @@ function addBadgeToElement(el, metadata, originalUrl, options = {}) {
         const existing = processedImages.get(el);
         if (existing && existing.badge) {
             if (existing.badge._originalUrl === originalUrl && existing.badge._mediaType === mediaType) return true;
-            removeBadge(el);
+            // 動画バッジも同じ要素を使い回す。
+            return updateBadgeInPlace(existing.badge, metadata, originalUrl, mediaType, postIdFromElement(el));
         }
     }
 

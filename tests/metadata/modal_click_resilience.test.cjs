@@ -137,3 +137,135 @@ test('the lazy module request is bounded so a silent service worker cannot hang 
     assert.match(uiSource, /Chrome storage operation timed out/);
     assert.match(badgeSource, /__aiMetaViewerModalWatchdogMs/);
 });
+
+/*
+ * メタデータ更新時にバッジ要素を作り直すと、クリックの最中に DOM から
+ * 消えて操作が落ちる。同じ要素を使い回すことを固定する。
+ */
+test('a refreshed badge reuses the same element instead of being replaced', async () => {
+    const created = [];
+    const listeners = new Map();
+    const makeNode = tag => {
+        const node = {
+            tagName: tag,
+            children: [],
+            style: {},
+            dataset: {},
+            attributes: {},
+            isConnected: false,
+            parentNode: null,
+            _text: '',
+            onclick: null,
+            set className(value) { this._className = value; },
+            get className() { return this._className || ''; },
+            classList: { add() {}, remove() {}, toggle() {}, contains: () => false },
+            setAttribute(name, value) { this.attributes[name] = String(value); },
+            getAttribute(name) { return this.attributes[name] ?? null; },
+            removeAttribute(name) { delete this.attributes[name]; },
+            addEventListener(type, handler) {
+                const key = `${type}`;
+                if (!listeners.has(this)) listeners.set(this, new Map());
+                const own = listeners.get(this);
+                if (!own.has(key)) own.set(key, []);
+                own.get(key).push(handler);
+                this._listenerCount = (this._listenerCount || 0) + 1;
+            },
+            removeEventListener() {},
+            appendChild(child) {
+                child.parentNode = this;
+                child.isConnected = true;
+                this.children.push(child);
+                return child;
+            },
+            removeChild(child) {
+                const index = this.children.indexOf(child);
+                if (index >= 0) this.children.splice(index, 1);
+                child.isConnected = false;
+                return child;
+            },
+            remove() { if (this.parentNode) this.parentNode.removeChild(this); },
+            querySelector: () => null,
+            querySelectorAll: () => [],
+        };
+        setText(node);
+        created.push(node);
+        return node;
+    };
+    function setText(node) {
+        Object.defineProperty(node, 'textContent', {
+            configurable: true,
+            get() { return node._text; },
+            set(value) { node._text = String(value); },
+        });
+    }
+
+    const body = makeNode('body');
+    const element = {
+        tagName: 'IMG',
+        isConnected: true,
+        addEventListener() {},
+        removeEventListener() {},
+        getBoundingClientRect: () => ({ left: 0, top: 0, right: 100, bottom: 100, width: 100, height: 100 }),
+        closest: () => null,
+    };
+    const context = {
+        console,
+        setTimeout,
+        clearTimeout,
+        setInterval,
+        clearInterval,
+        Map,
+        Set,
+        WeakMap,
+        Promise,
+        JSON,
+        Object,
+        Array,
+        String,
+        Number,
+        Boolean,
+        RegExp,
+        Error,
+        Date,
+        MutationObserver: class { observe() {} disconnect() {} takeRecords() { return []; } },
+        IntersectionObserver: class { observe() {} disconnect() {} },
+        ResizeObserver: class { observe() {} unobserve() {} disconnect() {} },
+        chrome: {
+            runtime: { onMessage: { addListener: () => {} }, sendMessage: () => {}, lastError: null },
+            storage: { local: { get: () => {}, set: () => {} }, sync: { get: () => {}, set: () => {} }, onChanged: { addListener: () => {} } },
+        },
+        document: {
+            body,
+            addEventListener: () => {},
+            removeEventListener: () => {},
+            createElement: tag => makeNode(tag),
+            documentElement: { style: {} },
+            elementFromPoint: () => element,
+        },
+        navigator: { userAgent: 'node' },
+        location: { hostname: 'example.test', href: 'https://example.test/' },
+    };
+    context.window = context;
+    context.window.innerHeight = 1000;
+    context.window.innerWidth = 1000;
+    context.window.getComputedStyle = () => ({ display: 'block' });
+    context.window.addEventListener = () => {};
+    context.window.removeEventListener = () => {};
+    vm.createContext(context);
+    vm.runInContext(badgeSource, context, { filename: 'badge_controller.js' });
+
+    assert.equal(context.addBadgeToElement(element, { parameters: 'first' }, 'https://example.test/p1.png'), true);
+    const firstBadge = context.processedImages.get(element).badge;
+    assert.ok(firstBadge, 'the badge is created');
+    assert.equal(body.children.length, 1);
+    const listenersBefore = firstBadge._listenerCount;
+
+    // 原本 URL が変わった（プレビュー → 原本）ケース。
+    assert.equal(context.addBadgeToElement(element, { parameters: 'second' }, 'https://example.test/p2.png'), true);
+    const secondBadge = context.processedImages.get(element).badge;
+    assert.equal(secondBadge, firstBadge, 'the same element is reused');
+    assert.equal(body.children.length, 1, 'nothing is detached and re-added');
+    assert.equal(firstBadge._originalUrl, 'https://example.test/p2.png');
+    assert.equal(firstBadge._metadata.parameters, 'second');
+    assert.equal(firstBadge._listenerCount, listenersBefore, 'listeners are not duplicated');
+});
