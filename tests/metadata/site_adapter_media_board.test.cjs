@@ -47,6 +47,8 @@ function apiPost(overrides = {}) {
 function loadAdapters(hostname, {
     posts = [apiPost()],
     ok = true,
+    apiStatus = null,
+    pageStatus = null,
     now = { value: 1_000_000 },
     pageHtml = '',
     pathname = '/',
@@ -77,11 +79,21 @@ function loadAdapters(hostname, {
         fetch: async (url, options) => {
             calls.push({ url, credentials: options?.credentials });
             if (String(url).includes('sankakuapi.com')) {
-                return { ok, status: ok ? 200 : 404, json: async () => posts };
+                const status = apiStatus === null ? (ok ? 200 : 404) : apiStatus;
+                return { ok: status >= 200 && status < 300, status, json: async () => posts };
             }
             // 投稿ページの取得（フォールバック）
-            return { ok: true, status: 200, text: async () => pageHtml };
+            const status = pageStatus === null ? 200 : pageStatus;
+            return { ok: status >= 200 && status < 300, status, text: async () => pageHtml };
         },
+        sessionStorage: (() => {
+            const store = new Map();
+            return {
+                getItem: key => (store.has(key) ? store.get(key) : null),
+                setItem: (key, value) => store.set(key, String(value)),
+                removeItem: key => store.delete(key),
+            };
+        })(),
         location: {
             hostname,
             pathname,
@@ -454,4 +466,55 @@ test('the post page budget is per URL, so paged-in listings get their own allowa
     await flush();
     await flush();
     assert.equal(vm.runInContext('mediaBoardPageFallbackCount', context), 1);
+});
+
+test('a 429 pauses the API instead of hammering it', async () => {
+    const { adapter, calls, now } = loadAdapters(HOSTS[0], { apiStatus: 429, posts: [] });
+    adapter.resolve(listThumb({ id: 'FirstPost001' }));
+    await flush();
+    await flush();
+    assert.equal(calls.filter(call => call.url.includes('sankakuapi.com')).length, 1, 'the first call happens');
+    assert.equal(adapter.resolve(listThumb({ id: 'FirstPost001' })), null, 'no original is learnt');
+
+    // 停止中は別の投稿でも API を叩かない。
+    adapter.resolve(listThumb({ id: 'SecondPost01' }));
+    await flush();
+    await flush();
+    assert.equal(calls.filter(call => call.url.includes('sankakuapi.com')).length, 1, 'still paused');
+
+    // 待ち時間が過ぎたら再開する。
+    now.value += 61 * 1000;
+    adapter.resolve(listThumb({ id: 'ThirdPost001' }));
+    await flush();
+    await flush();
+    assert.equal(calls.filter(call => call.url.includes('sankakuapi.com')).length, 2, 'resumes after the pause');
+});
+
+test('a 429 on the post page pauses only that path', async () => {
+    const { adapter, calls, now } = loadAdapters(HOSTS[0], {
+        apiStatus: 200,
+        posts: [],
+        pageStatus: 429,
+        pathname: '/ja/posts?tags=x',
+        pageHtml: '',
+    });
+    adapter.resolve(listThumb({ id: 'PagePost0001' }));
+    await flush();
+    await flush();
+    await flush();
+    const pageCalls = () => calls.filter(call => call.url.includes('/ja/posts/')).length;
+    assert.equal(pageCalls(), 1, 'the page fetch happens once');
+
+    adapter.resolve(listThumb({ id: 'PagePost0002' }));
+    await flush();
+    await flush();
+    await flush();
+    assert.equal(pageCalls(), 1, 'the page path stays paused');
+
+    now.value += 11 * 60 * 1000;
+    adapter.resolve(listThumb({ id: 'PagePost0003' }));
+    await flush();
+    await flush();
+    await flush();
+    assert.equal(pageCalls(), 2, 'resumes after the pause');
 });

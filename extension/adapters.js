@@ -263,9 +263,47 @@ const MEDIA_BOARD_HOSTS =
     /(^|\.)(?:chan\.sankakucomplex\.com|beta\.sankakucomplex\.com|www\.sankakucomplex\.com|sankaku\.app)$/i;
 const MEDIA_BOARD_API = 'https://sankakuapi.com/v2/posts';
 const MEDIA_BOARD_ORIGINAL_TTL_MS = 45 * 60 * 1000; // 署名の失効（約 60 分）より短く
-// 取得の間隔は用途で分ける。API は軽い JSON なので短く、投稿ページは重いので長め。
-const MEDIA_BOARD_API_INTERVAL_MS = 50;
-const MEDIA_BOARD_PAGE_INTERVAL_MS = 200;
+// サイトはレート制限が厳しい（実測: 20 req/秒で 429 が返る）。
+// 間隔は控えめにし、429 を受けたらしばらく該当経路を止める。
+const MEDIA_BOARD_API_INTERVAL_MS = 400;
+const MEDIA_BOARD_PAGE_INTERVAL_MS = 1200;
+const MEDIA_BOARD_API_BACKOFF_MS = 60 * 1000;
+const MEDIA_BOARD_PAGE_BACKOFF_MS = 10 * 60 * 1000;
+const MEDIA_BOARD_BACKOFF_KEY = 'aiMetaViewerMediaBoardBackoff';
+const MEDIA_BOARD_HTTP_TOO_MANY = 429;
+
+/** 429 の記憶（F5 でリセットされないようタブ単位で保持する） */
+function mediaBoardReadBackoff() {
+    try {
+        const raw = sessionStorage.getItem(MEDIA_BOARD_BACKOFF_KEY);
+        const parsed = raw ? JSON.parse(raw) : null;
+        return parsed && typeof parsed === 'object' ? parsed : {};
+    } catch (error) {
+        return {};
+    }
+}
+
+function mediaBoardWriteBackoff(state) {
+    try {
+        sessionStorage.setItem(MEDIA_BOARD_BACKOFF_KEY, JSON.stringify(state));
+    } catch (error) {
+        // 保存できなくても動作は継続する。
+    }
+}
+
+function mediaBoardBackoffRemaining(channel) {
+    const state = mediaBoardReadBackoff();
+    const until = Number(state[channel]) || 0;
+    return Math.max(0, until - Date.now());
+}
+
+function mediaBoardApplyBackoff(channel, ms) {
+    const state = mediaBoardReadBackoff();
+    const until = Math.max(Number(state[channel]) || 0, Date.now() + ms);
+    state[channel] = until;
+    mediaBoardWriteBackoff(state);
+    mediaBoardDebug('rate limited', { channel, waitSeconds: Math.round((until - Date.now()) / 1000) });
+}
 const MEDIA_BOARD_VIDEO_EXT = /\.(?:mp4|m4v|mov|webm|mkv)$/i;
 // API が知らない投稿（ログインでしか見えない等）は投稿ページから原本を拾う。
 // 投稿ページは HTML が重いので 1 ページあたりの回数を絞るが、自動ページ送りで
@@ -391,11 +429,16 @@ async function mediaBoardPageFallback(id, md5) {
     }
     mediaBoardPageFallbackCount += 1;
     const url = `${window.location.origin}/${locale}/posts/${encodeURIComponent(id)}`;
+    if (mediaBoardGate('page') > 0) return null;
     let response = null;
     try {
         response = await fetch(url, { credentials: 'same-origin' });
     } catch (error) {
         mediaBoardDebug('page fetch failed', { id, error: String(error && error.message || error) });
+        return null;
+    }
+    if (response && response.status === MEDIA_BOARD_HTTP_TOO_MANY) {
+        mediaBoardApplyBackoff('page', MEDIA_BOARD_PAGE_BACKOFF_MS);
         return null;
     }
     mediaBoardDebug('page fetch', {
@@ -460,6 +503,14 @@ function mediaBoardCachedFresh(record) {
     return Boolean(record) && (Date.now() - record.at) < MEDIA_BOARD_ORIGINAL_TTL_MS;
 }
 
+/** 429 を受けたらその経路を止める。止まっている間は問い合わせない */
+function mediaBoardGate(channel) {
+    const remaining = mediaBoardBackoffRemaining(channel);
+    if (remaining <= 0) return 0;
+    mediaBoardDebug('skipped while rate limited', { channel, waitSeconds: Math.round(remaining / 1000) });
+    return remaining;
+}
+
 /** 開始時刻を最小間隔で間引く（待つだけで、取得自体は並行してよい） */
 function mediaBoardPacedChain(chain, lastAt, interval) {
     const next = chain.then(async () => {
@@ -508,6 +559,7 @@ function mediaBoardLookup(key, element, md5Hint = '') {
     const md5 = (key.startsWith('md5:') ? key.slice(4) : md5Hint) || '';
     mediaBoardDebug('lookup start', { key, host: String(window.location.hostname || '') });
     const promise = (async () => {
+        if (mediaBoardGate('api') > 0) return null;
         await mediaBoardApiThrottle();
         let response = null;
         try {
@@ -516,6 +568,10 @@ function mediaBoardLookup(key, element, md5Hint = '') {
             });
         } catch (error) {
             mediaBoardDebug('api fetch failed', { key, error: String(error && error.message || error) });
+        }
+        if (response && response.status === MEDIA_BOARD_HTTP_TOO_MANY) {
+            mediaBoardApplyBackoff('api', MEDIA_BOARD_API_BACKOFF_MS);
+            return null;
         }
         mediaBoardDebug('api result', { key, ok: Boolean(response && response.ok), status: response && response.status });
         if (response && response.ok) {
