@@ -277,10 +277,18 @@ let mediaBoardMatchLogged = false;
  * 調査用ログ。既存の debugLog は既知フィールド以外を落とすため、
  * ここはデバッグログ有効時にコンソールへ直接出す（コンソールで mediaBoard で絞れる）。
  */
+let mediaBoardDebugSent = 0;
 function mediaBoardDebug(message, detail) {
     try {
         if (typeof window === 'undefined' || !window.settings || window.settings.debugMode !== true) return;
-        console.log(`[AI Meta Viewer] mediaBoard ${message}`, detail || {});
+        const payload = { label: `mediaBoard ${message}`, ...(detail || {}) };
+        // Service Worker 側のコンソール（background.js の行）へ送る。
+        if (mediaBoardDebugSent < 60 && typeof window.__aiMetaViewerAdapterDiagnostics === 'function') {
+            mediaBoardDebugSent += 1;
+            window.__aiMetaViewerAdapterDiagnostics(payload);
+        }
+        // ページ側のコンソールにも出す（isolated world）。
+        if (mediaBoardDebugSent <= 60) console.log(`[AI Meta Viewer] ${payload.label}`, detail || {});
     } catch (error) {
         // ログ失敗は本処理に影響させない。
     }

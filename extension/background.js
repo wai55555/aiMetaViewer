@@ -2349,6 +2349,28 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
         return true;
     }
 
+    // 開発用: アダプターの状態を Service Worker 側のコンソールへ出す。
+    // content script の console.log はページ側のコンソールに出るため、
+    // ここで受け取って background.js の行として表示する。
+    if (request.action === 'adapterDiagnostics') {
+        try {
+            const payload = request.payload && typeof request.payload === 'object' ? request.payload : {};
+            const safe = {};
+            for (const [key, value] of Object.entries(payload)) {
+                if (typeof value === 'string') safe[key] = value.slice(0, 160);
+                else if (typeof value === 'number' || typeof value === 'boolean' || value === null) safe[key] = value;
+                else if (Array.isArray(value)) {
+                    safe[key] = value.slice(0, 8).map(item => (typeof item === 'string' ? item.slice(0, 120) : item));
+                }
+            }
+            console.log(`[AI Meta Viewer] ${safe.label || 'adapter diagnostics'}`, safe);
+        } catch (error) {
+            // 診断失敗は無視する。
+        }
+        sendResponse({ success: true });
+        return false;
+    }
+
     if (request.action === 'fetchVideoMetadata') {
         if (typeof request.videoUrl !== 'string' || request.videoUrl.length === 0) {
             sendResponse({ success: false, analysisState: 'failure', diagnostics: { category: 'message', phase: 'background', errorType: 'invalid-response' } });

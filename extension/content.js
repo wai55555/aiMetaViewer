@@ -275,6 +275,24 @@ function startExtensionHealthCheck() {
 }
 
 /**
+ * 診断情報を Service Worker 側のコンソールへ送る（デバッグログ有効時のみ）。
+ * ページ側のコンソールではなく、background.js の行として表示される。
+ * @param {Object} payload
+ */
+function sendAdapterDiagnostics(payload) {
+    try {
+        if (!window.settings || window.settings.debugMode !== true) return;
+        if (!chrome?.runtime?.sendMessage) return;
+        chrome.runtime.sendMessage({ action: 'adapterDiagnostics', payload }, () => {
+            void chrome.runtime.lastError;
+        });
+    } catch (error) {
+        // 診断の送信失敗は本処理に影響させない。
+    }
+}
+window.__aiMetaViewerAdapterDiagnostics = sendAdapterDiagnostics;
+
+/**
  * アダプターの注入状況を 1 行だけ記録する（デバッグログ有効時のみ）。
  * debugLog は既知フィールド以外を落とすため、ここはコンソールへ直接出す。
  */
@@ -301,7 +319,8 @@ function logAdapterDiagnostics() {
         } catch (error) {
             patterns = [];
         }
-        console.log('[AI Meta Viewer] adapter diagnostics', {
+        sendAdapterDiagnostics({
+            label: 'adapter diagnostics',
             host,
             adapterCount: adapters.length,
             matchedAdapterIndex: matchedIndex,
