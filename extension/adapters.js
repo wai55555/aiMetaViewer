@@ -317,6 +317,14 @@ function mediaBoardApplyBackoff(channel, ms) {
         waitSeconds: Math.round((until - Date.now()) / 1000),
         nextIntervalMs: nextPenalty,
     });
+    // 待っていることが分かるよう、右上に控えめに出す（終われば自動で消える）。
+    try {
+        if (typeof window.__aiMetaViewerSiteStatus?.waiting === 'function') {
+            window.__aiMetaViewerSiteStatus.waiting(until, channel === 'page' ? 'post pages' : 'api');
+        }
+    } catch (error) {
+        // 表示の失敗は取得処理に影響させない。
+    }
 }
 
 /** 429 を経験した経路の追加間隔（0 なら通常） */

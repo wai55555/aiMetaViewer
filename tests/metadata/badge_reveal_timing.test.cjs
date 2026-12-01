@@ -131,3 +131,46 @@ test('closing the modal removes the overlay before saving section state', () => 
     assert.ok(closeIndex < saveIndex, 'the overlay goes away first');
     assert.match(uiSource, /states = collectSectionStates\(\);/, 'state is snapshotted before removal');
 });
+
+test('the site status shows a countdown and clears itself', async () => {
+    const { context, timers } = loadBadgeController();
+    // document.body を持たせて要素を作れるようにする。
+    const body = {
+        children: [],
+        appendChild(node) { this.children.push(node); node.isConnected = true; node.parentNode = this; return node; },
+        removeChild(node) {
+            const index = this.children.indexOf(node);
+            if (index >= 0) this.children.splice(index, 1);
+            node.isConnected = false;
+            return node;
+        },
+    };
+    context.document.body = body;
+    const created = [];
+    context.document.createElement = () => {
+        const node = {
+            style: {},
+            children: [],
+            attributes: {},
+            isConnected: false,
+            parentNode: null,
+            textContent: '',
+            setAttribute(name, value) { this.attributes[name] = value; },
+            remove() { if (this.parentNode) this.parentNode.removeChild(this); },
+        };
+        created.push(node);
+        return node;
+    };
+
+    context.__aiMetaViewerSiteStatus.waiting(Date.now() + 90000, 'post pages');
+    assert.equal(body.children.length, 1, 'the indicator is added once');
+    const element = body.children[0];
+    assert.match(element.textContent, /AI Meta Viewer · analysis paused \(post pages\) · retrying in/);
+    // 秒の切り捨てで 1:29〜1:30 になるため、書式だけを固定する。
+    assert.match(element.textContent, /retrying in 1:\d\d$/, 'the remaining time is shown');
+
+    // 終了時刻を過ぎたら消える。
+    context.__aiMetaViewerSiteStatus.waiting(Date.now() - 1, 'api');
+    assert.equal(body.children.length, 0, 'it disappears when the wait ends');
+    void timers;
+});

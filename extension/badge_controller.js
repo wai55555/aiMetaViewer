@@ -225,6 +225,71 @@ function postIdFromElement(element) {
 }
 
 /**
+ * サイト側の状態（レート制限で待機中など）を右上に控えめに表示する。
+ * 待ち時間が見えないまま「バッジが出ない」状態になるのを避けるための表示で、
+ * 操作は受け付けない（pointer-events: none）。
+ */
+let siteStatusElement = null;
+let siteStatusTimer = null;
+
+function ensureSiteStatusElement() {
+    if (siteStatusElement && siteStatusElement.isConnected) return siteStatusElement;
+    if (!document.body) return null;
+    const element = document.createElement('div');
+    element.id = 'ai-meta-site-status';
+    element.className = 'ai-meta-site-status';
+    element.setAttribute('aria-live', 'polite');
+    document.body.appendChild(element);
+    siteStatusElement = element;
+    return element;
+}
+
+function clearSiteStatusTimer() {
+    if (siteStatusTimer !== null) {
+        clearInterval(siteStatusTimer);
+        siteStatusTimer = null;
+    }
+}
+
+/**
+ * 「待機中」を表示する。終了時刻を過ぎたら自動で消える。
+ * @param {number} untilMs - 待機が明ける時刻（Date.now() 基準）
+ * @param {string} label - 短い理由（例: 'post pages'）
+ */
+function showSiteStatusWait(untilMs, label = '') {
+    const element = ensureSiteStatusElement();
+    if (!element) return;
+    const render = () => {
+        const remaining = Math.max(0, Number(untilMs) - Date.now());
+        if (remaining <= 0) {
+            hideSiteStatus();
+            return;
+        }
+        const minutes = Math.floor(remaining / 60000);
+        const seconds = Math.floor((remaining % 60000) / 1000);
+        const clock = minutes > 0 ? `${minutes}:${String(seconds).padStart(2, '0')}` : `${seconds}s`;
+        element.textContent = `AI Meta Viewer · analysis paused${label ? ` (${label})` : ''} · retrying in ${clock}`;
+        element.style.opacity = '0.75';
+    };
+    clearSiteStatusTimer();
+    render();
+    siteStatusTimer = setInterval(render, 1000);
+}
+
+function hideSiteStatus() {
+    clearSiteStatusTimer();
+    if (siteStatusElement) {
+        siteStatusElement.remove();
+        siteStatusElement = null;
+    }
+}
+
+window.__aiMetaViewerSiteStatus = {
+    waiting: showSiteStatusWait,
+    clear: hideSiteStatus,
+};
+
+/**
  * バッジ要素を生成してメタデータ・URLを設定する
  * @param {Object} metadata
  * @param {string} originalUrl

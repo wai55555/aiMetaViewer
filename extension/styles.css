@@ -66,3 +66,22 @@
   z-index: 2147483647;
   box-shadow: 0 2px 5px rgba(0, 0, 0, 0.5);
 }
+
+/* サイト状態（レート制限で待機中など）。右上に控えめに出す。 */
+.ai-meta-site-status {
+  position: fixed;
+  top: 12px;
+  right: 12px;
+  z-index: 2147483000;
+  max-width: 280px;
+  padding: 4px 8px;
+  border-radius: 4px;
+  background: rgba(0, 0, 0, 0.55);
+  color: #e8e8e8;
+  font-family: sans-serif;
+  font-size: 11px;
+  line-height: 1.4;
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 0.3s;
+}
