@@ -345,3 +345,54 @@ test('the post page fallback is skipped on hosts without the legacy locale route
     assert.equal(calls.some(call => call.url.includes('/posts/')), false, 'no legacy route is guessed');
     assert.equal(adapter.resolve(listThumb()), null);
 });
+
+test('the post page parse does not depend on attribute order', async () => {
+    const pageHtml = `<a href="https://s.example-cdn.test/data/d4/30/${MD5}.png?e=3&amp;m=sig" id="image-link" class="sample">x</a>`;
+    const { adapter } = loadAdapters(HOSTS[0], {
+        posts: [],
+        pathname: '/ja/posts?tags=x',
+        pageHtml,
+    });
+    adapter.resolve(listThumb());
+    await flush();
+    await flush();
+    await flush();
+    assert.ok(
+        String(adapter.resolve(listThumb())).includes(`${MD5}.png`),
+        'href before id still resolves'
+    );
+});
+
+test('the post page parse falls back to any original URL in the HTML', async () => {
+    const pageHtml = [
+        '<html><head>',
+        `<meta property="og:image" content="https://v.example-cdn.test/data/preview/d4/30/${MD5}.avif?e=1">`,
+        '</head><body><script>window.__X = {"file_url":"https:\/\/s.example-cdn.test\/data\/d4\/30\/' + MD5 + '.webp?e=9"};</script></body></html>',
+    ].join('');
+    const { adapter } = loadAdapters(HOSTS[0], {
+        posts: [],
+        pathname: '/ja/posts?tags=x',
+        pageHtml,
+    });
+    adapter.resolve(listThumb());
+    await flush();
+    await flush();
+    await flush();
+    const resolved = adapter.resolve(listThumb());
+    assert.ok(String(resolved).includes(`${MD5}.webp`), 'the non-preview URL is chosen');
+    assert.equal(String(resolved).includes('/preview/'), false, 'preview URLs are never used');
+});
+
+test('a page with only preview URLs leaves the post unresolved', async () => {
+    const pageHtml = `<img src="https://v.example-cdn.test/data/preview/d4/30/${MD5}.avif?e=1"><img src="https://v.example-cdn.test/data/sample/d4/30/sample-${MD5}.webp?e=1">`;
+    const { adapter } = loadAdapters(HOSTS[0], {
+        posts: [],
+        pathname: '/ja/posts?tags=x',
+        pageHtml,
+    });
+    adapter.resolve(listThumb());
+    await flush();
+    await flush();
+    await flush();
+    assert.equal(adapter.resolve(listThumb()), null);
+});

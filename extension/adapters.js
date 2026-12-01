@@ -381,12 +381,31 @@ async function mediaBoardPageFallback(id, md5) {
     if (!response || !response.ok || response.redirected === true) return null;
     const html = await response.text();
     if (typeof html !== 'string' || html.length === 0) return null;
+
+    // 1) 原本リンク（#image-link / #highres）。属性順に依存しないようタグ単位で見る。
     const hrefs = [];
-    const pattern = /<a[^>]*id="(?:image-link|highres)"[^>]*href="([^"]+)"/gi;
-    let match;
-    while ((match = pattern.exec(html)) !== null) hrefs.push(mediaBoardDecode(match[1]));
-    const chosen = hrefs.find(href => /^https?:\/\/[^/]+\/data\//i.test(href) &&
-        (!md5 || href.toLowerCase().includes(md5))) || hrefs.find(href => /^https?:\/\/[^/]+\/data\//i.test(href));
+    for (const tag of html.match(/<a\b[^>]*>/gi) || []) {
+        if (!/id="(?:image-link|highres)"/i.test(tag)) continue;
+        const href = tag.match(/href="([^"]+)"/i);
+        if (href) hrefs.push(mediaBoardDecode(href[1]));
+    }
+    // 2) それ以外は HTML 全体から原本らしい URL を拾う（プレビュー/サンプルを除く）。
+    const anyOriginal = (html.match(/https?:\/\/[^\s"'<>]*\/(?:data|o)\/[^\s"'<>]+/gi) || [])
+        .map(mediaBoardDecode)
+        // preview / sample は再生成画像なので除外する（原本が webp のこともあるため拡張子では弾かない）。
+        .filter(url => !/\/(?:preview|sample)\//i.test(url));
+    const candidates = hrefs.filter(href => /^https?:\/\//i.test(href)).concat(anyOriginal);
+    const chosen = candidates.find(href => (!md5 || href.toLowerCase().includes(md5)) &&
+        /\.(?:png|jpe?g|gif|webp|mp4|webm|m4v|mov|mkv)(?:[?#]|$)/i.test(href)) ||
+        candidates.find(href => /^https?:\/\/[^/]+\/(?:data|o)\//i.test(href));
+    mediaBoardDebug('page parse', {
+        id,
+        htmlLength: html.length,
+        hasImageLink: /id="image-link"/i.test(html),
+        hasHighres: /id="highres"/i.test(html),
+        hasOriginalHost: /s\.sankakucomplex\.com/i.test(html),
+        candidateCount: candidates.length,
+    });
     if (!chosen) return null;
     const ext = (chosen.match(/\.([a-z0-9]+)(?:[?#]|$)/i) || [])[1];
     return {
