@@ -747,6 +747,13 @@ function extractWebpMetadata(buffer, options = {}) {
 
     const chunkDataEnd = chunk.dataOffset + chunk.size;
     const chunkComplete = chunkDataEnd <= availableEnd && chunk.nextOffset <= availableEnd;
+    // アニメーション WebP はここで打ち切る（サイト限定のオプション）。
+    // VP8X のフラグ bit1 が animation。後続の ANMF を読まずに終わる。
+    if (options.skipAnimated === true && chunk.type === 'VP8X' &&
+        chunk.size >= 1 && chunk.dataOffset < availableEnd &&
+        (view[chunk.dataOffset] & 0x02) !== 0) {
+      return setParserState({}, PARSER_STATE_UNSUPPORTED_FORMAT, { parserReason: 'animated-webp-skipped' });
+    }
     if (chunk.type === 'EXIF') {
       const payload = view.subarray(chunk.dataOffset, Math.min(chunkDataEnd, availableEnd));
       const parsed = extractExifPayload(payload, {
@@ -800,6 +807,7 @@ function extractWebpMetadata(buffer, options = {}) {
 }
 
 function createWebpMetadataStreamScanner(options = {}) {
+  const skipAnimated = options.skipAnimated === true;
   const maxMetadataBytes = Number.isSafeInteger(options.maxMetadataBytes) && options.maxMetadataBytes > 0
     ? Math.min(options.maxMetadataBytes, 256 * 1024)
     : 64 * 1024;
@@ -905,6 +913,14 @@ function createWebpMetadataStreamScanner(options = {}) {
       }
       if (activeChunk) {
         const payloadOffset = absoluteOffset - activeChunk.dataOffset;
+        // アニメーション WebP はフラグを見た瞬間に打ち切る（ANMF を読まない）。
+        if (skipAnimated && activeChunk.type === 'VP8X' && payloadOffset === 0 && activeChunk.size >= 1) {
+          if ((bytes[index] & 0x02) !== 0) {
+            complete = true;
+            state = PARSER_STATE_UNSUPPORTED_FORMAT;
+            break;
+          }
+        }
         const remaining = activeChunk.size - payloadOffset;
         const amount = Math.min(bytes.length - index, remaining);
         if (capture && payloadOffset < capture.bytes.length && amount > 0) {

@@ -608,6 +608,8 @@ async function checkImageMetadata(img, requestOptions = {}) {
     let isLinkedImage = false;
     // サムネイルが解析の入口になるサイト（booru 系など）はサイズ下限を適用しない。
     let adapterIgnoresSizeLimits = false;
+    // アニメーション WebP を即打ち切りするサイト（アダプターの宣言）。
+    let adapterSkipsAnimatedWebp = false;
 
     // アダプターを使ってオリジナル画像を探索（対象ホストでのみ adapters.js が読み込まれる）
     if (Array.isArray(window.SiteAdapters)) {
@@ -619,6 +621,7 @@ async function checkImageMetadata(img, requestOptions = {}) {
                     return;
                 }
                 if (adapter.ignoreSizeLimits === true) adapterIgnoresSizeLimits = true;
+                if (adapter.skipAnimatedWebp === true) adapterSkipsAnimatedWebp = true;
                 const resolvedUrl = adapter.resolve(img);
                 if (resolvedUrl) {
                     targetUrl = resolvedUrl;
@@ -805,7 +808,8 @@ async function checkImageMetadata(img, requestOptions = {}) {
             // 優先度は action で表現し、fetchImageMetadata の契約へ項目を追加しない
             const message = {
                 action: fetchAction,
-                imageUrl: url
+                imageUrl: url,
+                ...(adapterSkipsAnimatedWebp ? { skipAnimatedWebp: true } : {}),
             };
 
             // ローカルファイル (file://) の場合

@@ -426,3 +426,50 @@ test('PNG ignores metadata-looking bytes embedded inside an IDAT chunk', () => {
     assert.equal(metadata.parserState, 'empty-confirmed');
     assert.equal(metadata.parameters, undefined);
 });
+
+/*
+ * アニメーション WebP の早期打ち切り（サイト限定オプション）。
+ * VP8X のフラグ bit1 が立っていれば、ANMF などを読まずに終わる。
+ */
+test('an animated WebP stops as soon as VP8X says so, when the option is set', () => {
+    const context = require('./phase3_helpers.cjs').loadParserContext();
+    const le32 = value => {
+        const buffer = Buffer.alloc(4);
+        buffer.writeUInt32LE(value >>> 0, 0);
+        return buffer;
+    };
+    const chunk = (type, payload) => Buffer.concat([
+        Buffer.from(type, 'ascii'),
+        le32(payload.length),
+        payload,
+        Buffer.alloc(payload.length % 2),
+    ]);
+    const vp8x = chunk('VP8X', Buffer.from([0x02, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]));
+    const anim = chunk('ANIM', Buffer.alloc(6));
+    const body = Buffer.concat([Buffer.from('WEBP', 'ascii'), vp8x, anim]);
+    const riff = Buffer.concat([Buffer.from('RIFF', 'ascii'), le32(body.length), body]);
+
+    const skipped = context.extractWebpMetadata(riff, { skipAnimated: true });
+    assert.equal(skipped.parserState, 'unsupported-format');
+    assert.equal(skipped.parserReason, 'animated-webp-skipped');
+
+    // オプションが無ければ従来どおり読み進める（他サイトの挙動は変えない）。
+    const normal = context.extractWebpMetadata(riff);
+    assert.notEqual(normal.parserState, 'unsupported-format');
+
+    // 静止 WebP（フラグ 0）は対象外。
+    const still = Buffer.concat([
+        Buffer.from('RIFF', 'ascii'),
+        le32(4 + 8 + 12),
+        Buffer.from('WEBP', 'ascii'),
+        chunk('VP8X', Buffer.alloc(12)),
+    ]);
+    assert.notEqual(context.extractWebpMetadata(still, { skipAnimated: true }).parserState, 'unsupported-format');
+
+    // ストリーム経路も同じ判定で、かつ complete=true（再取得しない）。
+    const scanner = context.createWebpMetadataStreamScanner({ skipAnimated: true });
+    scanner.push(new Uint8Array(riff));
+    const streamed = scanner.finish({ inputComplete: true });
+    assert.equal(streamed.state, 'unsupported-format');
+    assert.equal(streamed.complete, true);
+});

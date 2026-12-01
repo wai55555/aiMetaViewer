@@ -1558,7 +1558,7 @@ async function readHeadBytes(response, limit) {
 }
 
 function requestImageMetadata(imageUrl, { tabId = null, priority = ANALYSIS_PRIORITY_BATCH,
-    order = ANALYSIS_ORDER_FIFO, forceStealth = false } = {}) {
+    order = ANALYSIS_ORDER_FIFO, forceStealth = false, skipAnimatedWebp = false } = {}) {
     const existing = inFlightAnalyses.get(imageUrl);
     if (existing && !existing.settled && existing.signal && !existing.signal.aborted) {
         if (existing.forceStealth === forceStealth) {
@@ -1571,7 +1571,7 @@ function requestImageMetadata(imageUrl, { tabId = null, priority = ANALYSIS_PRIO
         // Stealth 強制判定と通常解析は同じ結果を共有できないため、
         // 進行中の解析が終わってから要求し直す。
         return existing.promise.finally(() => requestImageMetadata(imageUrl, {
-            tabId, priority, order, forceStealth,
+            tabId, priority, order, forceStealth, skipAnimatedWebp,
         }));
     }
 
@@ -1588,6 +1588,7 @@ function requestImageMetadata(imageUrl, { tabId = null, priority = ANALYSIS_PRIO
         debugAllDetections: isDebugDetectionEnabled(),
         debugForceFullFetch: settings?.debugForceFullFetch === true,
         forceStealth,
+        skipAnimatedWebp,
         promise: null,
     };
     inFlightAnalyses.set(imageUrl, entry);
@@ -2304,6 +2305,7 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
             tabId: sender?.tab?.id ?? null,
             priority: ANALYSIS_PRIORITY_BATCH,
             order: ANALYSIS_ORDER_FIFO,
+            skipAnimatedWebp: request.skipAnimatedWebp === true,
         })
             .then(sendResponse)
             .catch(error => {
@@ -2335,6 +2337,7 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
             tabId: sender?.tab?.id ?? null,
             priority: ANALYSIS_PRIORITY_HOVER,
             forceStealth: true,
+            skipAnimatedWebp: request.skipAnimatedWebp === true,
         })
             .then(response => sendResponse({
                 success: response?.success !== false,
@@ -2392,6 +2395,7 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
             tabId: sender?.tab?.id ?? null,
             priority: ANALYSIS_PRIORITY_VIEWPORT,
             order: ANALYSIS_ORDER_LIFO,
+            skipAnimatedWebp: request.skipAnimatedWebp === true,
         })
             .then(sendResponse)
             .catch(error => {
@@ -3239,6 +3243,8 @@ async function handleFetchImageMetadata(imageUrl) {
     const debugAllDetections = debugForceFullFetch || (requestContext
         ? requestContext.debugAllDetections === true
         : isDebugDetectionEnabled());
+    // アニメーション WebP を検知したら即座に打ち切る（アダプターが宣言したサイトのみ）。
+    const skipAnimatedWebp = requestContext?.skipAnimatedWebp === true;
     const urlId = getSafeUrlId(imageUrl);
 
     debugLog('[AI Meta Viewer] Fetching metadata for:', imageUrl);
@@ -3589,7 +3595,7 @@ async function handleFetchImageMetadata(imageUrl) {
                 }
                 const format = detectImageFormat(fullBuffer);
                 if (format === 'webp' && typeof createWebpMetadataStreamScanner === 'function') {
-                    const scanner = createWebpMetadataStreamScanner({
+                    const scanner = createWebpMetadataStreamScanner({ skipAnimated: skipAnimatedWebp,
                         maxMetadataBytes: METADATA_WEBP_HEAD_BUDGET_BYTES,
                         maxContainerBytes: MAX_WEBP_RIFF_SIZE_BYTES,
                     });
@@ -3612,7 +3618,7 @@ async function handleFetchImageMetadata(imageUrl) {
                 const budget = getMetadataHeadBudget(format);
                 if (isBoundedMetadataFormat(format) && fullBuffer.byteLength > budget) {
                     const limited = fullBuffer.slice(0, budget);
-                    const boundedMetadata = extractMetadata(limited, {
+                    const boundedMetadata = extractMetadata(limited, { skipAnimated: skipAnimatedWebp,
                         format,
                         inputComplete: false,
                     });
@@ -3759,7 +3765,7 @@ async function handleFetchImageMetadata(imageUrl) {
                     }
                     if (format === 'webp' && typeof createWebpMetadataStreamScanner === 'function') {
                         if (!webpScanner) {
-                            webpScanner = createWebpMetadataStreamScanner({
+                            webpScanner = createWebpMetadataStreamScanner({ skipAnimated: skipAnimatedWebp,
                                 maxMetadataBytes: METADATA_WEBP_HEAD_BUDGET_BYTES,
                                 maxContainerBytes: MAX_WEBP_RIFF_SIZE_BYTES,
                             });
@@ -3804,7 +3810,7 @@ async function handleFetchImageMetadata(imageUrl) {
                         const shouldParse = totalLength >= nextParseAt || totalLength >= budget;
                         if (shouldParse) {
                             const partialBuffer = materialize();
-                            const partialMetadata = extractMetadata(partialBuffer, {
+                            const partialMetadata = extractMetadata(partialBuffer, { skipAnimated: skipAnimatedWebp,
                                 format,
                                 inputComplete: false,
                             });
@@ -3897,7 +3903,7 @@ async function handleFetchImageMetadata(imageUrl) {
                 return { kind: 'png-buffer', buffer };
             }
             if (format) {
-                const finalMetadata = extractMetadata(buffer, {
+                const finalMetadata = extractMetadata(buffer, { skipAnimated: skipAnimatedWebp,
                     format,
                     inputComplete: true,
                 });
@@ -4016,7 +4022,7 @@ async function handleFetchImageMetadata(imageUrl) {
                     };
                 }
                 if (format === 'webp' && typeof createWebpMetadataStreamScanner === 'function') {
-                    const scanner = createWebpMetadataStreamScanner({
+                    const scanner = createWebpMetadataStreamScanner({ skipAnimated: skipAnimatedWebp,
                         maxMetadataBytes: METADATA_WEBP_HEAD_BUDGET_BYTES,
                         maxContainerBytes: MAX_WEBP_RIFF_SIZE_BYTES,
                     });
@@ -4036,7 +4042,7 @@ async function handleFetchImageMetadata(imageUrl) {
                 if (bytes.byteLength > budget) {
                     const limited = bytes.slice(0, budget);
                     const boundedMetadata = format
-                        ? extractMetadata(limited, { format, inputComplete: false })
+                        ? extractMetadata(limited, { skipAnimated: skipAnimatedWebp, format, inputComplete: false })
                         : null;
                     if (boundedMetadata && isMetadataScanComplete(boundedMetadata)) {
                         return {
@@ -4172,7 +4178,7 @@ async function handleFetchImageMetadata(imageUrl) {
             };
             const parseHead = (inputComplete) => {
                 if (!format || format === 'png' || headLength === 0) return null;
-                const parsed = extractMetadata(materialize(headChunks, headLength).buffer, {
+                const parsed = extractMetadata(materialize(headChunks, headLength).buffer, { skipAnimated: skipAnimatedWebp,
                     format,
                     inputComplete,
                 });
@@ -4189,7 +4195,7 @@ async function handleFetchImageMetadata(imageUrl) {
                     webpBytesScanned += accepted.byteLength;
                 };
                 if (!webpScanner) {
-                    webpScanner = createWebpMetadataStreamScanner({
+                    webpScanner = createWebpMetadataStreamScanner({ skipAnimated: skipAnimatedWebp,
                         maxMetadataBytes: METADATA_WEBP_HEAD_BUDGET_BYTES,
                         maxContainerBytes: MAX_WEBP_RIFF_SIZE_BYTES,
                     });
@@ -4374,7 +4380,7 @@ async function handleFetchImageMetadata(imageUrl) {
                     // JPEG/AVIFは既存parserのSOS/meta box完了条件を優先し、
                     // SafetensorsだけはEOFをtruncated判定へ渡す。
                     const parserInputComplete = format === 'safetensors';
-                    const parsed = extractMetadata(finalBuffer.buffer, {
+                    const parsed = extractMetadata(finalBuffer.buffer, { skipAnimated: skipAnimatedWebp,
                         format,
                         inputComplete: parserInputComplete,
                     });
@@ -5057,7 +5063,7 @@ async function handleFetchImageMetadata(imageUrl) {
             totalFileSize = fullBuffer.byteLength;
             totalFileSizeKnown = true;
             rangeRepresentationComplete = true;
-            metadata = extractMetadata(fullBuffer, {
+            metadata = extractMetadata(fullBuffer, { skipAnimated: skipAnimatedWebp,
                 format: detectedFormat,
                 inputComplete: true,
                 debugAllDetections,
@@ -5065,7 +5071,7 @@ async function handleFetchImageMetadata(imageUrl) {
             return metadata;
         };
         try {
-            metadata = extractMetadata(buffer, {
+            metadata = extractMetadata(buffer, { skipAnimated: skipAnimatedWebp,
                 format: detectedFormat,
                 inputComplete: rangeRepresentationComplete,
                 debugAllDetections,
@@ -5096,7 +5102,7 @@ async function handleFetchImageMetadata(imageUrl) {
                     totalFileSize = fullInput.totalFileSize || buffer.byteLength;
                     totalFileSizeKnown = fullInput.totalFileSizeKnown !== false;
                     rangeRepresentationComplete = fullInput.inputComplete === true;
-                    metadata = extractMetadata(buffer, {
+                    metadata = extractMetadata(buffer, { skipAnimated: skipAnimatedWebp,
                         format: detectedFormat,
                         inputComplete: rangeRepresentationComplete,
                         debugAllDetections,
@@ -5191,7 +5197,7 @@ async function handleFetchImageMetadata(imageUrl) {
                                 const retryComplete = retryRange.total !== null &&
                                     retryRange.start === 0 && retryRange.end + 1 === retryRange.total &&
                                     retryRange.length === retryRange.total;
-                                const nextMetadata = extractMetadata(newBuffer, {
+                                const nextMetadata = extractMetadata(newBuffer, { skipAnimated: skipAnimatedWebp,
                                     format: detectedFormat,
                                     inputComplete: retryComplete,
                                     debugAllDetections,
@@ -5221,7 +5227,7 @@ async function handleFetchImageMetadata(imageUrl) {
                                 totalFileSize = retryInput.totalFileSize || buffer.byteLength;
                                 totalFileSizeKnown = retryInput.totalFileSizeKnown !== false;
                                 rangeRepresentationComplete = retryInput.inputComplete !== false;
-                                metadata = extractMetadata(buffer, {
+                                metadata = extractMetadata(buffer, { skipAnimated: skipAnimatedWebp,
                                     format: detectedFormat,
                                     inputComplete: rangeRepresentationComplete,
                                     debugAllDetections,

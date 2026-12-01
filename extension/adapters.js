@@ -1128,6 +1128,9 @@ window.SiteAdapters = [
         ignoreSizeLimits: true,
         // 原本解決は 1 枚につき API 1 回。連続アクセスを緩める。
         requestIntervalMs: 300,
+        // アニメーション WebP は生成メタデータを持たず、走査だけ重い。
+        // 判定できた時点で打ち切る（このサイト限定の宣言）。
+        skipAnimatedWebp: true,
         // 動画と分かっている投稿のポスターは画像として解析しない。
         isAnalysisExcluded: (element) => {
             // 投稿として認識できる要素だけが対象（広告やナビの画像はそのまま解析する）。

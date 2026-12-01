@@ -18,6 +18,7 @@ const extensionDir = path.join(REPO, 'extension');
 const adaptersSource = fs.readFileSync(path.join(extensionDir, 'adapters.js'), 'utf8');
 const contentSource = fs.readFileSync(path.join(extensionDir, 'content.js'), 'utf8');
 const uiSource = fs.readFileSync(path.join(extensionDir, 'ui.js'), 'utf8');
+const backgroundSource = fs.readFileSync(path.join(extensionDir, 'background.js'), 'utf8');
 const manifest = JSON.parse(fs.readFileSync(path.join(extensionDir, 'manifest.json'), 'utf8'));
 
 const HOSTS = [
@@ -603,4 +604,15 @@ test('a repeated 429 widens only the affected channel interval', async () => {
     await flush();
     assert.equal(state().apiPenalty, 2000, 'the interval keeps doubling');
     assert.equal(state().pagePenalty, undefined, 'the page channel is untouched');
+});
+
+test('the adapter asks the extension to stop at animated WebP', () => {
+    const { adapter } = loadAdapters(HOSTS[0]);
+    assert.equal(adapter.skipAnimatedWebp, true, 'the site opts into the early stop');
+
+    // content script がメッセージに載せ、background が解析へ引き継ぐ。
+    assert.match(contentSource, /if \(adapter\.skipAnimatedWebp === true\) adapterSkipsAnimatedWebp = true;/);
+    assert.match(contentSource, /\.\.\.\(adapterSkipsAnimatedWebp \? \{ skipAnimatedWebp: true \} : \{\}\),/);
+    assert.match(backgroundSource, /skipAnimatedWebp: request\.skipAnimatedWebp === true,/);
+    assert.match(backgroundSource, /const skipAnimatedWebp = requestContext\?\.skipAnimatedWebp === true;/);
 });
