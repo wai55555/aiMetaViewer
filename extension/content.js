@@ -274,9 +274,49 @@ function startExtensionHealthCheck() {
     }, 60000); // 60秒ごとにチェック（頻度を下げる）
 }
 
+/**
+ * アダプターの注入状況を 1 行だけ記録する（デバッグログ有効時のみ）。
+ * debugLog は既知フィールド以外を落とすため、ここはコンソールへ直接出す。
+ */
+function logAdapterDiagnostics() {
+    try {
+        if (!window.settings || window.settings.debugMode !== true) return;
+        const adapters = Array.isArray(window.SiteAdapters) ? window.SiteAdapters : [];
+        let matchedIndex = -1;
+        let matchedIntervalMs = null;
+        if (adapters.length > 0) {
+            matchedIndex = adapters.findIndex(adapter => {
+                try { return Boolean(adapter) && adapter.match() === true; } catch (error) { return false; }
+            });
+            if (matchedIndex >= 0 && Number.isFinite(adapters[matchedIndex].requestIntervalMs)) {
+                matchedIntervalMs = adapters[matchedIndex].requestIntervalMs;
+            }
+        }
+        const host = String(window.location.hostname || '');
+        const suffix = host.split('.').slice(-3).join('.');
+        let patterns = [];
+        try {
+            const declared = chrome?.runtime?.getManifest?.().content_scripts?.[0]?.matches || [];
+            patterns = declared.filter(pattern => String(pattern).includes(suffix) || String(pattern).includes(host));
+        } catch (error) {
+            patterns = [];
+        }
+        console.log('[AI Meta Viewer] adapter diagnostics', {
+            host,
+            adapterCount: adapters.length,
+            matchedAdapterIndex: matchedIndex,
+            matchedIntervalMs,
+            adapterPatternsForHost: patterns,
+        });
+    } catch (error) {
+        // 診断の失敗は初期化を妨げない。
+    }
+}
+
 // 初期化時に設定を読み込む (settings_loader.js で定義された loadSettings を使用)
 loadSettings().then(() => {
     contentSettingsReady = true;
+    logAdapterDiagnostics();
     debugLog('[AI Meta Viewer] Settings loaded:', settings);
 
     // 除外サイトチェック
