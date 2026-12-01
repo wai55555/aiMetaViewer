@@ -44,7 +44,13 @@ function apiPost(overrides = {}) {
     };
 }
 
-function loadAdapters(hostname, { posts = [apiPost()], ok = true, now = { value: 1_000_000 } } = {}) {
+function loadAdapters(hostname, {
+    posts = [apiPost()],
+    ok = true,
+    now = { value: 1_000_000 },
+    pageHtml = '',
+    pathname = '/',
+} = {}) {
     const calls = [];
     const reanalyzed = [];
     class DateStub extends Date {
@@ -68,16 +74,20 @@ function loadAdapters(hostname, { posts = [apiPost()], ok = true, now = { value:
         Date: DateStub,
         setTimeout: (callback) => { callback(); return 0; },
         clearTimeout: () => {},
-        fetch: async (url) => {
-            calls.push(url);
-            const payload = posts;
-            return {
-                ok,
-                status: ok ? 200 : 404,
-                json: async () => payload,
-            };
+        fetch: async (url, options) => {
+            calls.push({ url, credentials: options?.credentials });
+            if (String(url).includes('sankakuapi.com')) {
+                return { ok, status: ok ? 200 : 404, json: async () => posts };
+            }
+            // 投稿ページの取得（フォールバック）
+            return { ok: true, status: 200, text: async () => pageHtml };
         },
-        location: { hostname, href: `https://${hostname}/`, origin: `https://${hostname}` },
+        location: {
+            hostname,
+            pathname,
+            href: `https://${hostname}${pathname}`,
+            origin: `https://${hostname}`,
+        },
         document: {
             title: '',
             getElementById: () => null,
@@ -134,7 +144,7 @@ test('the first resolve returns null, then the signed original after the lookup 
     assert.equal(adapter.resolve(thumb), null, 'nothing is known on the first pass');
     await flush();
     assert.equal(calls.length, 1, 'exactly one API lookup is started');
-    assert.match(calls[0], /^https:\/\/sankakuapi\.com\/v2\/posts\?tags=id%3AAZrKYmJ63M5&limit=1$/);
+    assert.match(calls[0].url, /^https:\/\/sankakuapi\.com\/v2\/posts\?tags=id%3AAZrKYmJ63M5&limit=1$/);
     assert.equal(reanalyzed.length, 1, 'the extension is asked to re-analyse the element');
     assert.equal(reanalyzed[0], thumb);
 
@@ -149,7 +159,7 @@ test('the thumbnail md5 is used when the post id cannot be read', async () => {
     assert.equal(adapter.resolve(thumb), null);
     await flush();
     assert.equal(calls.length, 1);
-    assert.match(calls[0], new RegExp(`tags=md5%3A${MD5}`));
+    assert.match(calls[0].url, new RegExp(`tags=md5%3A${MD5}`));
     assert.equal(adapter.resolve(thumb), apiPost().file_url);
 });
 
@@ -247,4 +257,87 @@ test('a login-gated post (no file_url) stays unresolved and asks for no image an
     assert.equal(gated.adapter.resolve(thumb), null);
     assert.deepEqual([...gated.adapter.videoCandidates(thumb)], []);
     assert.equal(gated.adapter.isAnalysisExcluded(thumb), false, 'nothing is known, so the poster is left to the image path');
+});
+
+test('a post page resolves the signed original from the DOM with no request', () => {
+    const { adapter, calls } = loadAdapters(HOSTS[0], { pathname: '/ja/posts/AZrKYmJ63M5' });
+    const anchor = {
+        getAttribute: name => (name === 'href'
+            ? `https://s.sankakucomplex.com/data/d4/30/${MD5}.png?e=1&amp;m=page-signature`
+            : null),
+    };
+    const img = {
+        tagName: 'IMG',
+        isConnected: true,
+        currentSrc: `https://v.sankakucomplex.com/data/sample/d4/30/sample-${MD5}.webp`,
+        src: '',
+        closest: selector => (selector === '#image-link, #highres' ? anchor : null),
+    };
+    assert.equal(
+        adapter.resolve(img),
+        `https://s.sankakucomplex.com/data/d4/30/${MD5}.png?e=1&m=page-signature`,
+        'the entity-escaped href is decoded and returned'
+    );
+    assert.equal(calls.length, 0, 'no network is needed on a post page');
+});
+
+test('a video on a post page routes to the video path without a request', () => {
+    const { adapter, calls } = loadAdapters(HOSTS[0], { pathname: '/ja/posts/AZrKYmJ63M5' });
+    const anchor = {
+        getAttribute: name => (name === 'href'
+            ? `https://s.sankakucomplex.com/data/d4/30/${MD5}.mp4?e=1&m=page`
+            : null),
+    };
+    const video = {
+        tagName: 'VIDEO',
+        isConnected: true,
+        closest: selector => (selector === '#image-link, #highres' ? anchor : null),
+    };
+    assert.deepEqual([...adapter.videoCandidates(video)], [`https://s.sankakucomplex.com/data/d4/30/${MD5}.mp4?e=1&m=page`]);
+    assert.equal(adapter.resolve(video), null, 'the image path never gets a video URL');
+    assert.equal(calls.length, 0);
+});
+
+test('an API miss falls back to the post page with the page session', async () => {
+    const pageHtml = [
+        '<html><body>',
+        `<a id="highres" href="https://s.sankakucomplex.com/data/d4/30/${MD5}.gif?e=2&amp;m=page">original</a>`,
+        '</body></html>',
+    ].join('');
+    const { adapter, calls } = loadAdapters(HOSTS[0], {
+        posts: [],
+        pathname: '/ja/posts?tags=ai-created',
+        pageHtml,
+    });
+    const thumb = listThumb();
+
+    assert.equal(adapter.resolve(thumb), null, 'unknown on the first pass');
+    await flush();
+    await flush();
+    await flush();
+
+    assert.equal(
+        adapter.resolve(thumb),
+        `https://s.sankakucomplex.com/data/d4/30/${MD5}.gif?e=2&m=page`,
+        'the signed original comes from the post page'
+    );
+    const apiCall = calls.find(call => call.url.includes('sankakuapi.com'));
+    const pageCall = calls.find(call => call.url.includes('/ja/posts/'));
+    assert.ok(apiCall && pageCall, 'API then post page');
+    assert.equal(pageCall.url, `${'https://' + HOSTS[0]}/ja/posts/AZrKYmJ63M5`);
+    assert.equal(pageCall.credentials, 'same-origin', 'the page session is used');
+    assert.equal(apiCall.credentials, 'omit', 'the public API stays anonymous');
+});
+
+test('the post page fallback is skipped on hosts without the legacy locale route', async () => {
+    const { adapter, calls } = loadAdapters(HOSTS[3], {
+        posts: [],
+        pathname: '/posts/AZrKYmJ63M5',
+        pageHtml: `<a id="image-link" href="https://s.sankakucomplex.com/data/d4/30/${MD5}.png">x</a>`,
+    });
+    adapter.resolve(listThumb());
+    await flush();
+    await flush();
+    assert.equal(calls.some(call => call.url.includes('/posts/')), false, 'no legacy route is guessed');
+    assert.equal(adapter.resolve(listThumb()), null);
 });
