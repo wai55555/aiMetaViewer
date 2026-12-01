@@ -542,8 +542,11 @@ test('the listing API covers posts without any per-post lookup', async () => {
     await flush();
     await flush();
 
-    assert.equal(listing(), 1, 'the listing is fetched once');
-    assert.match(decodeURIComponent(calls.find(call => call.url.includes('limit=100')).url), /tags=animated\+ai-created/);
+    // keyset（カーソル）+ ページ指定の 2 本で 1 回分の予備取得。
+    assert.equal(listing(), 2, 'the listing prime makes two requests');
+    const listingUrls = calls.filter(call => call.url.includes('limit=100')).map(call => decodeURIComponent(call.url));
+    assert.ok(listingUrls.some(url => url.includes('/v2/posts/keyset?')), 'the cursor endpoint is used');
+    assert.ok(listingUrls.every(url => url.includes('tags=animated+ai-created')), 'the listing tags are reused');
     assert.equal(adapter.resolve(listThumb()), apiPost().file_url, 'the listing result is used');
     assert.equal(perPost(), 0, 'no per-post request was needed');
 });

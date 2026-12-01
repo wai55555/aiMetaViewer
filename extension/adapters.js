@@ -274,7 +274,7 @@ const MEDIA_BOARD_LISTING_LIMIT = 100;
 const MEDIA_BOARD_LISTING_MAX_PAGES = 3;
 const MEDIA_BOARD_LISTING_MIN_INTERVAL_MS = 15000;
 const MEDIA_BOARD_LISTING_SETTLE_MS = 2000;
-let mediaBoardListingState = { url: '', nextPage: 1, fetched: 0, running: false, lastAt: 0 };
+let mediaBoardListingState = { url: '', nextPage: 1, next: '', fetched: 0, running: false, lastAt: 0 };
 let mediaBoardListingPromise = null;
 const MEDIA_BOARD_HTTP_TOO_MANY = 429;
 
@@ -303,9 +303,40 @@ function mediaBoardBackoffRemaining(channel) {
     return Math.max(0, until - Date.now());
 }
 
-function mediaBoardApplyBackoff(channel, ms) {
+/**
+ * 429 応答から待ち時間を読む。gallery-dl と同じく X-RateLimit-Reset を優先し、
+ * 無ければ既定値を使う。`_tags-explicit-limit` は恒久（待っても解けない）。
+ * @param {Response} response
+ * @returns {{until: number|null, permanent: boolean}}
+ */
+async function mediaBoardReadRateLimit(response) {
+    let until = null;
+    let permanent = false;
+    try {
+        const reset = response?.headers?.get?.('X-RateLimit-Reset');
+        if (reset != null && String(reset).trim() !== '') {
+            const value = Number(String(reset).trim());
+            if (Number.isFinite(value) && value > 0) {
+                // 1e9 以上は epoch 秒、それ未満は「残り秒」とみなす。
+                until = value > 1e9 ? value * 1000 : Date.now() + value * 1000;
+            }
+        }
+    } catch (error) {
+        until = null;
+    }
+    try {
+        const body = typeof response?.clone === 'function' ? await response.clone().text() : '';
+        if (body && body.includes('_tags-explicit-limit')) permanent = true;
+    } catch (error) {
+        // 本文が読めなくても待ち時間の判定は続行する。
+    }
+    return { until, permanent };
+}
+
+function mediaBoardApplyBackoff(channel, ms, untilOverride = null) {
     const state = mediaBoardReadBackoff();
-    const until = Math.max(Number(state[channel]) || 0, Date.now() + ms);
+    const requested = Number(untilOverride) > Date.now() ? Number(untilOverride) : Date.now() + ms;
+    const until = Math.max(Number(state[channel]) || 0, requested);
     state[channel] = until;
     // 429 が再発するたびに、その経路の間隔を倍々で広げる（最大 8 秒）。
     const penaltyKey = `${channel}Penalty`;
@@ -465,7 +496,8 @@ async function mediaBoardPageFallback(id, md5) {
         return null;
     }
     if (response && response.status === MEDIA_BOARD_HTTP_TOO_MANY) {
-        mediaBoardApplyBackoff('page', MEDIA_BOARD_PAGE_BACKOFF_MS);
+        const limit = await mediaBoardReadRateLimit(response);
+        mediaBoardApplyBackoff('page', MEDIA_BOARD_PAGE_BACKOFF_MS, limit.until);
         return null;
     }
     mediaBoardDebug('page fetch', {
@@ -608,7 +640,7 @@ function mediaBoardPrimeListing() {
     if (!tags || !locale) return null;
     const currentUrl = String(window.location.href || '');
     if (mediaBoardListingState.url !== currentUrl) {
-        mediaBoardListingState = { url: currentUrl, nextPage: 1, fetched: 0, running: false, lastAt: 0 };
+        mediaBoardListingState = { url: currentUrl, nextPage: 1, next: '', fetched: 0, running: false, lastAt: 0 };
     }
     if (mediaBoardListingState.running || mediaBoardListingPromise) return mediaBoardListingPromise;
     if (mediaBoardListingState.fetched >= MEDIA_BOARD_LISTING_MAX_PAGES) return null;
@@ -619,35 +651,53 @@ function mediaBoardPrimeListing() {
     mediaBoardListingState.lastAt = Date.now();
     const page = mediaBoardListingState.nextPage;
     mediaBoardListingPromise = (async () => {
-        await mediaBoardThrottle();
-        const query = new URLSearchParams({ tags, page: String(page), limit: String(MEDIA_BOARD_LISTING_LIMIT) });
-        let response = null;
-        try {
-            response = await fetch(`${MEDIA_BOARD_API}?${query.toString()}`, { credentials: 'omit' });
-        } catch (error) {
-            mediaBoardDebug('listing fetch failed', { error: String(error && error.message || error) });
-            return;
-        }
-        if (response && response.status === MEDIA_BOARD_HTTP_TOO_MANY) {
-            mediaBoardApplyBackoff('api', MEDIA_BOARD_API_BACKOFF_MS);
-            return;
-        }
-        if (!response || !response.ok) return;
-        let posts = [];
-        try {
-            const payload = await response.json();
-            posts = Array.isArray(payload) ? payload : (payload?.data || []);
-        } catch (error) {
-            return;
-        }
-        let added = 0;
-        for (const post of posts) {
-            const record = mediaBoardRecordFromPost(post);
-            if (record && mediaBoardStoreRecord(`id:${record.id}`, record)) added += 1;
+        // keyset（カーソル）は新しい順に 100 件ずつ返る。ページ指定より広く取れる。
+        const requests = [];
+        const cursor = mediaBoardListingState.next;
+        const keyset = new URLSearchParams({ tags, limit: String(MEDIA_BOARD_LISTING_LIMIT) });
+        if (cursor) keyset.set('next', cursor);
+        requests.push({ kind: 'keyset', url: `${MEDIA_BOARD_API}/keyset?${keyset.toString()}` });
+        const paged = new URLSearchParams({ tags, page: String(page), limit: String(MEDIA_BOARD_LISTING_LIMIT) });
+        requests.push({ kind: 'page', url: `${MEDIA_BOARD_API}?${paged.toString()}` });
+
+        for (const request of requests) {
+            await mediaBoardThrottle();
+            let response = null;
+            try {
+                response = await fetch(request.url, { credentials: 'omit' });
+            } catch (error) {
+                mediaBoardDebug('listing fetch failed', { kind: request.kind, error: String(error && error.message || error) });
+                continue;
+            }
+            if (response && response.status === MEDIA_BOARD_HTTP_TOO_MANY) {
+                const limit = await mediaBoardReadRateLimit(response);
+                if (limit.permanent) {
+                    mediaBoardListingState.fetched = MEDIA_BOARD_LISTING_MAX_PAGES;
+                    return;
+                }
+                mediaBoardApplyBackoff('api', MEDIA_BOARD_API_BACKOFF_MS, limit.until);
+                return;
+            }
+            if (!response || !response.ok) continue;
+            let payload = null;
+            try {
+                payload = await response.json();
+            } catch (error) {
+                continue;
+            }
+            const posts = Array.isArray(payload) ? payload : (payload?.data || []);
+            let added = 0;
+            for (const post of posts) {
+                const record = mediaBoardRecordFromPost(post);
+                if (record && mediaBoardStoreRecord(`id:${record.id}`, record)) added += 1;
+            }
+            if (request.kind === 'keyset' && payload?.meta?.next) {
+                mediaBoardListingState.next = String(payload.meta.next);
+            }
+            mediaBoardDebug('listing primed', { kind: request.kind, page, posts: posts.length, added });
         }
         mediaBoardListingState.fetched += 1;
         mediaBoardListingState.nextPage = page + 1;
-        mediaBoardDebug('listing primed', { page, posts: posts.length, added });
     })().catch(() => {}).finally(() => {
         mediaBoardListingState.running = false;
         mediaBoardListingPromise = null;
@@ -704,7 +754,13 @@ function mediaBoardLookup(key, element, md5Hint = '') {
             mediaBoardDebug('api fetch failed', { key, error: String(error && error.message || error) });
         }
         if (response && response.status === MEDIA_BOARD_HTTP_TOO_MANY) {
-            mediaBoardApplyBackoff('api', MEDIA_BOARD_API_BACKOFF_MS);
+            const limit = await mediaBoardReadRateLimit(response);
+            if (limit.permanent) {
+                mediaBoardDebug('search limit reached', { key });
+                mediaBoardCache.set(key, { fileUrl: '', ext: '', at: Date.now(), failed: true });
+                return null;
+            }
+            mediaBoardApplyBackoff('api', MEDIA_BOARD_API_BACKOFF_MS, limit.until);
             return null;
         }
         mediaBoardDebug('api result', { key, ok: Boolean(response && response.ok), status: response && response.status });
