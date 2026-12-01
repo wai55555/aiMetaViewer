@@ -114,19 +114,23 @@ function loadAdapters(hostname, {
     };
     context.window = context;
     context.__aiMetaViewerReanalyze = element => { reanalyzed.push(element); };
+    const sessionStore = context.sessionStorage;
     vm.createContext(context);
     vm.runInContext(adaptersSource, context, { filename: 'adapters.js' });
     const adapter = context.SiteAdapters.find(candidate => {
         try { return candidate.match() === true; } catch (error) { return false; }
     }) || null;
-    return { context, adapter, calls, reanalyzed, now };
+    return { context, adapter, calls, reanalyzed, now, sessionStore };
 }
 
 /** 一覧の投稿（article[data-id] の中のサムネイル） */
-function listThumb({ src = `https://v.sankakucomplex.com/data/preview/d4/30/${MD5}.avif?e=1&token=x`, id = 'AZrKYmJ63M5' } = {}) {
+function listThumb({ src = `https://v.sankakucomplex.com/data/preview/d4/30/${MD5}.avif?e=1&token=x`, id = 'AZrKYmJ63M5', tags = null } = {}) {
     const article = id
         ? { getAttribute: name => (name === 'data-id' ? id : null) }
         : null;
+    const tagged = tags == null
+        ? null
+        : { getAttribute: name => (name === 'data-tags' ? tags : null) };
     return {
         tagName: 'IMG',
         isConnected: true,
@@ -134,6 +138,7 @@ function listThumb({ src = `https://v.sankakucomplex.com/data/preview/d4/30/${MD
         src,
         closest: selector => {
             if (selector === 'article[data-id]') return article;
+            if (selector === 'article[data-tags]') return tagged;
             if (selector === 'a[href*="/posts/"]') return null;
             return null;
         },
@@ -559,4 +564,37 @@ test('a 429 on the listing pauses the API before any per-post lookup', async () 
     await flush();
     assert.equal(apiCalls(), 1, 'per-post lookups stay paused');
     assert.equal(adapter.resolve(listThumb()), null);
+});
+
+test('a video-tagged post never costs a post-page fetch', async () => {
+    const { adapter, calls } = loadAdapters(HOSTS[0], {
+        posts: [],
+        pathname: '/ja/posts?tags=animated',
+        pageHtml: '',
+    });
+    const videoPost = listThumb({ id: 'VideoPost001', tags: '1girl animated video solo' });
+    adapter.resolve(videoPost);
+    await flush();
+    await flush();
+    await flush();
+    assert.equal(calls.some(call => call.url.includes('/ja/posts/')), false, 'no page fetch for a video post');
+    assert.equal(adapter.resolve(videoPost), null);
+});
+
+test('a repeated 429 widens only the affected channel interval', async () => {
+    const { adapter, sessionStore } = loadAdapters(HOSTS[0], { apiStatus: 429, posts: [] });
+    const state = () => JSON.parse(sessionStore.getItem('aiMetaViewerMediaBoardBackoff') || '{}');
+
+    adapter.resolve(listThumb({ id: 'RateLimited01' }));
+    await flush();
+    await flush();
+    assert.equal(state().apiPenalty, 1000, 'the first 429 sets a 1s interval');
+
+    // 休止が明けてから再度 429 を受けると倍になる。
+    sessionStore.setItem('aiMetaViewerMediaBoardBackoff', JSON.stringify({ api: 0, apiPenalty: 1000 }));
+    adapter.resolve(listThumb({ id: 'RateLimited02' }));
+    await flush();
+    await flush();
+    assert.equal(state().apiPenalty, 2000, 'the interval keeps doubling');
+    assert.equal(state().pagePenalty, undefined, 'the page channel is untouched');
 });

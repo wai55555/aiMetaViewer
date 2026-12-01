@@ -267,7 +267,7 @@ const MEDIA_BOARD_ORIGINAL_TTL_MS = 45 * 60 * 1000; // 署名の失効（約 60 
 // 通常時は 250ms 間隔（2ec6652 と同じ）で回し、429 を受けたときだけ止める。
 const MEDIA_BOARD_MIN_INTERVAL_MS = 250;
 const MEDIA_BOARD_API_BACKOFF_MS = 60 * 1000;
-const MEDIA_BOARD_PAGE_BACKOFF_MS = 10 * 60 * 1000;
+const MEDIA_BOARD_PAGE_BACKOFF_MS = 2 * 60 * 1000;
 const MEDIA_BOARD_BACKOFF_KEY = 'aiMetaViewerMediaBoardBackoff';
 // 一覧 API を 1 回だけ引いて投稿表を作る（個別照会を大幅に減らす）。
 const MEDIA_BOARD_LISTING_LIMIT = 100;
@@ -307,8 +307,21 @@ function mediaBoardApplyBackoff(channel, ms) {
     const state = mediaBoardReadBackoff();
     const until = Math.max(Number(state[channel]) || 0, Date.now() + ms);
     state[channel] = until;
+    // 429 が再発するたびに、その経路の間隔を倍々で広げる（最大 8 秒）。
+    const penaltyKey = `${channel}Penalty`;
+    const nextPenalty = Math.min(Math.max((Number(state[penaltyKey]) || 0) * 2, 1000), 8000);
+    state[penaltyKey] = nextPenalty;
     mediaBoardWriteBackoff(state);
-    mediaBoardDebug('rate limited', { channel, waitSeconds: Math.round((until - Date.now()) / 1000) });
+    mediaBoardDebug('rate limited', {
+        channel,
+        waitSeconds: Math.round((until - Date.now()) / 1000),
+        nextIntervalMs: nextPenalty,
+    });
+}
+
+/** 429 を経験した経路の追加間隔（0 なら通常） */
+function mediaBoardPenalty(channel) {
+    return Number(mediaBoardReadBackoff()[`${channel}Penalty`]) || 0;
 }
 const MEDIA_BOARD_VIDEO_EXT = /\.(?:mp4|m4v|mov|webm|mkv)$/i;
 // API が知らない投稿（ログインでしか見えない等）は投稿ページから原本を拾う。
@@ -331,12 +344,12 @@ function mediaBoardDebug(message, detail) {
         if (typeof window === 'undefined' || !window.settings || window.settings.debugMode !== true) return;
         const payload = { label: `mediaBoard ${message}`, ...(detail || {}) };
         // Service Worker 側のコンソール（background.js の行）へ送る。
-        if (mediaBoardDebugSent < 60 && typeof window.__aiMetaViewerAdapterDiagnostics === 'function') {
+        if (mediaBoardDebugSent < 400 && typeof window.__aiMetaViewerAdapterDiagnostics === 'function') {
             mediaBoardDebugSent += 1;
             window.__aiMetaViewerAdapterDiagnostics(payload);
         }
         // ページ側のコンソールにも出す（isolated world）。
-        if (mediaBoardDebugSent <= 60) console.log(`[AI Meta Viewer] ${payload.label}`, detail || {});
+        if (mediaBoardDebugSent <= 400) console.log(`[AI Meta Viewer] ${payload.label}`, detail || {});
     } catch (error) {
         // ログ失敗は本処理に影響させない。
     }
@@ -434,6 +447,8 @@ async function mediaBoardPageFallback(id, md5) {
     mediaBoardPageFallbackCount += 1;
     const url = `${window.location.origin}/${locale}/posts/${encodeURIComponent(id)}`;
     if (mediaBoardGate('page') > 0) return null;
+    const penalty = mediaBoardPenalty('page');
+    if (penalty > 0) await new Promise(resolve => setTimeout(resolve, penalty));
     let response = null;
     try {
         response = await fetch(url, { credentials: 'same-origin' });
@@ -652,6 +667,17 @@ function mediaBoardLookup(key, element, md5Hint = '') {
     if (mediaBoardPending.has(key)) return mediaBoardPending.get(key);
     const tag = key.startsWith('md5:') ? `md5:${key.slice(4)}` : `id:${key.slice(3)}`;
     const postId = key.startsWith('id:') ? key.slice(3) : '';
+    // 一覧のタグで動画と分かる投稿は、投稿ページ取得（重い）を省く。
+    const videoTagged = (() => {
+        try {
+            if (!element || typeof element.closest !== 'function') return false;
+            const article = element.closest('article[data-tags]');
+            const tags = article ? String(article.getAttribute('data-tags') || '') : '';
+            return /(?:^|\s)video(?:\s|$)/i.test(tags);
+        } catch (error) {
+            return false;
+        }
+    })();
     const md5 = (key.startsWith('md5:') ? key.slice(4) : md5Hint) || '';
     mediaBoardDebug('lookup start', { key, host: String(window.location.hostname || '') });
     const promise = (async () => {
@@ -681,6 +707,11 @@ function mediaBoardLookup(key, element, md5Hint = '') {
                 const record = mediaBoardRecordFromPost(post, { id: postId, md5 });
                 if (record && mediaBoardStoreRecord(key, record)) return record;
             }
+        }
+        if (videoTagged) {
+            mediaBoardDebug('page fallback skipped', { key, reason: 'video-tag' });
+            mediaBoardCache.set(key, { fileUrl: '', ext: '', at: Date.now(), failed: true });
+            return null;
         }
         // API が知らない投稿は投稿ページから拾う（ログイン済みのセッションで取得）。
         await mediaBoardThrottle();
