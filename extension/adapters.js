@@ -244,6 +244,15 @@ const MEDIA_BOARD_PAGE_FALLBACK_MAX = 40;
 let mediaBoardPageFallbackCount = 0;
 
 const mediaBoardCache = new Map();
+
+/** 調査用ログ（デバッグログ有効時のみ。コンソールで mediaBoard で絞れる） */
+function mediaBoardDebug(message, detail) {
+    try {
+        if (typeof debugLog === 'function') debugLog(`[AI Meta Viewer] mediaBoard ${message}`, detail);
+    } catch (error) {
+        // ログ失敗は本処理に影響させない。
+    }
+}
 const mediaBoardPending = new Map();
 let mediaBoardLastRequestAt = 0;
 let mediaBoardChain = Promise.resolve();
@@ -315,7 +324,19 @@ async function mediaBoardPageFallback(id, md5) {
     if (mediaBoardPageFallbackCount >= MEDIA_BOARD_PAGE_FALLBACK_MAX) return null;
     mediaBoardPageFallbackCount += 1;
     const url = `${window.location.origin}/${locale}/posts/${encodeURIComponent(id)}`;
-    const response = await fetch(url, { credentials: 'same-origin' });
+    let response = null;
+    try {
+        response = await fetch(url, { credentials: 'same-origin' });
+    } catch (error) {
+        mediaBoardDebug('page fetch failed', { id, error: String(error && error.message || error) });
+        return null;
+    }
+    mediaBoardDebug('page fetch', {
+        id,
+        ok: Boolean(response && response.ok),
+        status: response && response.status,
+        redirected: Boolean(response && response.redirected),
+    });
     // ログイン切れ等で別ページへ飛んだ場合は、その HTML を原本として扱わない。
     if (!response || !response.ok || response.redirected === true) return null;
     const html = await response.text();
@@ -355,9 +376,13 @@ function mediaBoardThrottle() {
 function mediaBoardRequestReanalysis(element) {
     if (!element || !element.isConnected) return;
     try {
-        if (typeof window.__aiMetaViewerReanalyze === 'function') {
-            window.__aiMetaViewerReanalyze(element);
-        }
+        const hasHook = typeof window.__aiMetaViewerReanalyze === 'function';
+        mediaBoardDebug('reanalysis requested', {
+            hasHook,
+            tag: element.tagName,
+            connected: element.isConnected,
+        });
+        if (hasHook) window.__aiMetaViewerReanalyze(element);
     } catch (error) {
         // 再解析の要求失敗は取得結果を壊さない。
     }
@@ -371,11 +396,18 @@ function mediaBoardLookup(key, element) {
     const tag = key.startsWith('md5:') ? `md5:${key.slice(4)}` : `id:${key.slice(3)}`;
     const postId = key.startsWith('id:') ? key.slice(3) : '';
     const md5 = key.startsWith('md5:') ? key.slice(4) : '';
+    mediaBoardDebug('lookup start', { key, host: String(window.location.hostname || '') });
     const promise = (async () => {
         await mediaBoardThrottle();
-        const response = await fetch(`${MEDIA_BOARD_API}?tags=${encodeURIComponent(tag)}&limit=1`, {
-            credentials: 'omit',
-        });
+        let response = null;
+        try {
+            response = await fetch(`${MEDIA_BOARD_API}?tags=${encodeURIComponent(tag)}&limit=1`, {
+                credentials: 'omit',
+            });
+        } catch (error) {
+            mediaBoardDebug('api fetch failed', { key, error: String(error && error.message || error) });
+        }
+        mediaBoardDebug('api result', { key, ok: Boolean(response && response.ok), status: response && response.status });
         if (response && response.ok) {
             const payload = await response.json();
             const post = Array.isArray(payload) ? payload[0] : payload?.data?.[0];
@@ -396,6 +428,11 @@ function mediaBoardLookup(key, element) {
         // API が知らない投稿は投稿ページから拾う（ログイン済みのセッションで取得）。
         await mediaBoardThrottle();
         const fromPage = await mediaBoardPageFallback(postId || '', md5);
+        mediaBoardDebug('page fallback result', {
+            key,
+            locale: mediaBoardLegacyLocale(),
+            found: Boolean(fromPage),
+        });
         if (fromPage) {
             mediaBoardCache.set(key, fromPage);
             if (fromPage.id) mediaBoardCache.set(`id:${fromPage.id}`, fromPage);
@@ -684,8 +721,15 @@ window.SiteAdapters = [
         resolve: (element) => {
             // 投稿ページは原本リンクが DOM にあるので通信しない。
             const fromDom = mediaBoardSignedFromDom(element);
+            if (fromDom) mediaBoardDebug('resolve from dom', { ext: fromDom.ext });
             if (fromDom) return MEDIA_BOARD_VIDEO_EXT.test(`.${fromDom.ext}`) ? null : fromDom.fileUrl;
             const record = mediaBoardResolveElement(element);
+            mediaBoardDebug('resolve cache', {
+                key: mediaBoardKey(element),
+                hasRecord: Boolean(record),
+                hasUrl: Boolean(record && record.fileUrl),
+                ext: record && record.ext,
+            });
             if (!record || !record.fileUrl) return null;
             // 動画は動画経路（videoCandidates）が担当する。
             if (MEDIA_BOARD_VIDEO_EXT.test(`.${record.ext}`)) return null;

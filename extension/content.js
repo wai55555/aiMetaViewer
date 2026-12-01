@@ -1239,6 +1239,8 @@ const viewportAnalysisQueue = {
     sequence: 0,
     observer: null,
     drainScheduled: false,
+    /** 解析中の要素に届いた「終わったらもう一度」要求 */
+    afterRunCallbacks: new Map(),
     lastStartAt: 0,
     pacingTimer: null,
 
@@ -1436,6 +1438,13 @@ const viewportAnalysisQueue = {
                     running: false,
                 });
                 clearActiveAnalysis(img);
+                const afterRun = this.afterRunCallbacks.get(img);
+                if (afterRun) {
+                    this.afterRunCallbacks.delete(img);
+                    for (const callback of afterRun) {
+                        try { callback(); } catch (error) { /* ignore */ }
+                    }
+                }
                 // 解析が確定した画像だけ監視を解除する。
                 // 未確定(サイズ未定などで processedImages から外れた)ものは
                 // 再度 viewport 判定を受けられるように監視を維持する。
@@ -1500,14 +1509,22 @@ function reanalyzeElement(element) {
         try { window.observeVideoCandidate(element); } catch (error) { /* ignore */ }
     }
     if (element.tagName !== 'IMG') return;
-    try {
-        processedImages.delete(element);
-        imageAnalyzedSources.delete(element);
-        viewportAnalysisQueue.cancel(element, 'adapter-ready');
-        viewportAnalysisQueue.enqueue(element);
-    } catch (error) {
-        // 再解析の失敗は表示済みの結果を壊さない。
+    const run = () => {
+        try {
+            processedImages.delete(element);
+            imageAnalyzedSources.delete(element);
+            viewportAnalysisQueue.enqueue(element);
+        } catch (error) {
+            // 再解析の失敗は表示済みの結果を壊さない。
+        }
+    };
+    // 解析中に原本が確定した場合、いま enqueue しても already-running で捨てられる。
+    // その場合は現在の解析が終わってから 1 回だけ回す。
+    if (viewportAnalysisQueue.running.has(element)) {
+        viewportAnalysisQueue.afterRunCallbacks.set(element, [run]);
+        return;
     }
+    run();
 }
 window.__aiMetaViewerReanalyze = reanalyzeElement;
 
