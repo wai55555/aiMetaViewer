@@ -221,3 +221,30 @@ test('the content script is declared for every supported host', () => {
     }
     assert.deepEqual(conditional.js, ['adapters.js']);
 });
+
+test('the media-board host table does not overlap the other engine families', () => {
+    // ホスト表が重なると先勝ちで別のアダプターが動くため、境界を固定する。
+    const { context } = loadAdapters(HOSTS[0]);
+    const overlaps = [
+        'danbooru.donmai.us', 'safebooru.donmai.us', 'gelbooru.com', 'rule34.xxx',
+        'civitai.com', 'civitai.red', 'pixiv.net', 'discord.com',
+        'sankakucomplex.com', 'chan.sankakucomplex.com.evil.test', 'sankaku.app.evil.test',
+    ];
+    for (const host of overlaps) {
+        assert.equal(
+            vm.runInContext(`MEDIA_BOARD_HOSTS.test(${JSON.stringify(host)})`, context),
+            false,
+            `${host} must not be claimed by the media-board adapter`
+        );
+    }
+});
+
+test('a login-gated post (no file_url) stays unresolved and asks for no image analysis', async () => {
+    const gated = loadAdapters(HOSTS[0], { posts: [{ id: 'AZrKYmJ63M5', md5: MD5, file_ext: 'mp4', redirect_to_signup: true }] });
+    const thumb = listThumb();
+    assert.equal(gated.adapter.resolve(thumb), null);
+    await flush();
+    assert.equal(gated.adapter.resolve(thumb), null);
+    assert.deepEqual([...gated.adapter.videoCandidates(thumb)], []);
+    assert.equal(gated.adapter.isAnalysisExcluded(thumb), false, 'nothing is known, so the poster is left to the image path');
+});
