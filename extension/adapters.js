@@ -270,6 +270,13 @@ const MEDIA_BOARD_PAGE_INTERVAL_MS = 1200;
 const MEDIA_BOARD_API_BACKOFF_MS = 60 * 1000;
 const MEDIA_BOARD_PAGE_BACKOFF_MS = 10 * 60 * 1000;
 const MEDIA_BOARD_BACKOFF_KEY = 'aiMetaViewerMediaBoardBackoff';
+// 一覧 API を 1 回だけ引いて投稿表を作る（個別照会を大幅に減らす）。
+const MEDIA_BOARD_LISTING_LIMIT = 100;
+const MEDIA_BOARD_LISTING_MAX_PAGES = 3;
+const MEDIA_BOARD_LISTING_MIN_INTERVAL_MS = 15000;
+const MEDIA_BOARD_LISTING_SETTLE_MS = 2000;
+let mediaBoardListingState = { url: '', nextPage: 1, fetched: 0, running: false, lastAt: 0 };
+let mediaBoardListingPromise = null;
 const MEDIA_BOARD_HTTP_TOO_MANY = 429;
 
 /** 429 の記憶（F5 でリセットされないようタブ単位で保持する） */
@@ -549,6 +556,110 @@ function mediaBoardRequestReanalysis(element) {
     }
 }
 
+/** API の 1 投稿からキャッシュ用レコードを作る（作れなければ null） */
+function mediaBoardRecordFromPost(post, fallback = {}) {
+    if (!post || typeof post !== 'object') return null;
+    const fileUrl = typeof post.file_url === 'string' && post.file_url ? post.file_url : '';
+    if (!fileUrl) return null;
+    return {
+        id: typeof post.id === 'string' ? post.id : (fallback.id || ''),
+        md5: typeof post.md5 === 'string' ? post.md5 : (fallback.md5 || ''),
+        fileUrl,
+        ext: String(post.file_ext || '').toLowerCase(),
+        at: Date.now(),
+    };
+}
+
+/** レコードを ID / MD5 の両方で引けるように保存する */
+function mediaBoardStoreRecord(key, record) {
+    if (!record) return false;
+    if (key) mediaBoardCache.set(key, record);
+    if (record.id) mediaBoardCache.set(`id:${record.id}`, record);
+    if (record.md5) mediaBoardCache.set(`md5:${record.md5}`, record);
+    return true;
+}
+
+/** 一覧ページの tags（サイトのクエリをそのまま使う） */
+function mediaBoardListingTags() {
+    try {
+        const params = new URLSearchParams(String(window.location.search || ''));
+        const tags = params.get('tags');
+        return typeof tags === 'string' ? tags.trim() : '';
+    } catch (error) {
+        return '';
+    }
+}
+
+/**
+ * 一覧 API を 1 回引いて投稿表を作る。
+ * 個別の ?tags=id: 照会を減らすのが目的で、失敗しても個別経路が動く。
+ */
+function mediaBoardPrimeListing() {
+    const tags = mediaBoardListingTags();
+    const locale = mediaBoardLegacyLocale();
+    if (!tags || !locale) return null;
+    const currentUrl = String(window.location.href || '');
+    if (mediaBoardListingState.url !== currentUrl) {
+        mediaBoardListingState = { url: currentUrl, nextPage: 1, fetched: 0, running: false, lastAt: 0 };
+    }
+    if (mediaBoardListingState.running || mediaBoardListingPromise) return mediaBoardListingPromise;
+    if (mediaBoardListingState.fetched >= MEDIA_BOARD_LISTING_MAX_PAGES) return null;
+    if (mediaBoardGate('api') > 0) return null;
+    if (Date.now() - mediaBoardListingState.lastAt < MEDIA_BOARD_LISTING_MIN_INTERVAL_MS) return null;
+
+    mediaBoardListingState.running = true;
+    mediaBoardListingState.lastAt = Date.now();
+    const page = mediaBoardListingState.nextPage;
+    mediaBoardListingPromise = (async () => {
+        await mediaBoardApiThrottle();
+        const query = new URLSearchParams({ tags, page: String(page), limit: String(MEDIA_BOARD_LISTING_LIMIT) });
+        let response = null;
+        try {
+            response = await fetch(`${MEDIA_BOARD_API}?${query.toString()}`, { credentials: 'omit' });
+        } catch (error) {
+            mediaBoardDebug('listing fetch failed', { error: String(error && error.message || error) });
+            return;
+        }
+        if (response && response.status === MEDIA_BOARD_HTTP_TOO_MANY) {
+            mediaBoardApplyBackoff('api', MEDIA_BOARD_API_BACKOFF_MS);
+            return;
+        }
+        if (!response || !response.ok) return;
+        let posts = [];
+        try {
+            const payload = await response.json();
+            posts = Array.isArray(payload) ? payload : (payload?.data || []);
+        } catch (error) {
+            return;
+        }
+        let added = 0;
+        for (const post of posts) {
+            const record = mediaBoardRecordFromPost(post);
+            if (record && mediaBoardStoreRecord(`id:${record.id}`, record)) added += 1;
+        }
+        mediaBoardListingState.fetched += 1;
+        mediaBoardListingState.nextPage = page + 1;
+        mediaBoardDebug('listing primed', { page, posts: posts.length, added });
+    })().catch(() => {}).finally(() => {
+        mediaBoardListingState.running = false;
+        mediaBoardListingPromise = null;
+    });
+    return mediaBoardListingPromise;
+}
+
+/**
+ * 一覧の取り込みが終わるまで少し待つ（終われば個別照会を省ける）。
+ * @returns {Promise<void>}
+ */
+function mediaBoardSettleListing() {
+    const promise = mediaBoardListingPromise || mediaBoardPrimeListing();
+    if (!promise) return Promise.resolve();
+    return Promise.race([
+        promise.then(() => undefined).catch(() => undefined),
+        new Promise(resolve => setTimeout(resolve, MEDIA_BOARD_LISTING_SETTLE_MS)),
+    ]);
+}
+
 /** 投稿 ID / MD5 から署名付き原本を取得する（同時実行と結果を共有） */
 function mediaBoardLookup(key, element, md5Hint = '') {
     const cached = mediaBoardCache.get(key);
@@ -559,6 +670,10 @@ function mediaBoardLookup(key, element, md5Hint = '') {
     const md5 = (key.startsWith('md5:') ? key.slice(4) : md5Hint) || '';
     mediaBoardDebug('lookup start', { key, host: String(window.location.hostname || '') });
     const promise = (async () => {
+        // 一覧 API の結果で足りるならここで終わる（個別照会を 1 回節約）。
+        await mediaBoardSettleListing();
+        const primed = mediaBoardCache.get(key);
+        if (mediaBoardCachedFresh(primed)) return primed;
         if (mediaBoardGate('api') > 0) return null;
         await mediaBoardApiThrottle();
         let response = null;
@@ -577,18 +692,9 @@ function mediaBoardLookup(key, element, md5Hint = '') {
         if (response && response.ok) {
             const payload = await response.json();
             const post = Array.isArray(payload) ? payload[0] : payload?.data?.[0];
-            if (post && typeof post.file_url === 'string' && post.file_url) {
-                const record = {
-                    id: typeof post.id === 'string' ? post.id : '',
-                    md5: typeof post.md5 === 'string' ? post.md5 : '',
-                    fileUrl: post.file_url,
-                    ext: String(post.file_ext || '').toLowerCase(),
-                    at: Date.now(),
-                };
-                mediaBoardCache.set(key, record);
-                if (record.id) mediaBoardCache.set(`id:${record.id}`, record);
-                if (record.md5) mediaBoardCache.set(`md5:${record.md5}`, record);
-                return record;
+            if (post) {
+                const record = mediaBoardRecordFromPost(post, { id: postId, md5 });
+                if (record && mediaBoardStoreRecord(key, record)) return record;
             }
         }
         // API が知らない投稿は投稿ページから拾う（ログイン済みのセッションで取得）。
@@ -600,9 +706,7 @@ function mediaBoardLookup(key, element, md5Hint = '') {
             found: Boolean(fromPage),
         });
         if (fromPage) {
-            mediaBoardCache.set(key, fromPage);
-            if (fromPage.id) mediaBoardCache.set(`id:${fromPage.id}`, fromPage);
-            if (fromPage.md5) mediaBoardCache.set(`md5:${fromPage.md5}`, fromPage);
+            mediaBoardStoreRecord(key, fromPage);
             return fromPage;
         }
         // 取得できない結果も一定時間は保持し、同じ投稿を何度も叩かない。
@@ -877,6 +981,7 @@ window.SiteAdapters = [
         match: () => {
             const host = String(window.location.hostname || '');
             const matched = MEDIA_BOARD_HOSTS.test(host);
+            if (matched) mediaBoardPrimeListing();
             if (!mediaBoardMatchLogged && window.settings) {
                 mediaBoardMatchLogged = true;
                 mediaBoardDebug('match evaluated', { host, matched });

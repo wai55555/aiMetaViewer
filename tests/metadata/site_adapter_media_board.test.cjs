@@ -52,6 +52,7 @@ function loadAdapters(hostname, {
     now = { value: 1_000_000 },
     pageHtml = '',
     pathname = '/',
+    search = '',
 } = {}) {
     const calls = [];
     const reanalyzed = [];
@@ -74,7 +75,8 @@ function loadAdapters(hostname, {
         Error,
         Math,
         Date: DateStub,
-        setTimeout: (callback) => { callback(); return 0; },
+        // 遅延は捨てるが、マイクロタスクより後に流す（同期実行だと待ち合わせの競合が再現しない）。
+        setTimeout: (callback) => setTimeout(callback, 0),
         clearTimeout: () => {},
         fetch: async (url, options) => {
             calls.push({ url, credentials: options?.credentials });
@@ -97,9 +99,11 @@ function loadAdapters(hostname, {
         location: {
             hostname,
             pathname,
-            href: `https://${hostname}${pathname}`,
+            search,
+            href: `https://${hostname}${pathname}${search}`,
             origin: `https://${hostname}`,
         },
+        URLSearchParams,
         document: {
             title: '',
             getElementById: () => null,
@@ -517,4 +521,42 @@ test('a 429 on the post page pauses only that path', async () => {
     await flush();
     await flush();
     assert.equal(pageCalls(), 2, 'resumes after the pause');
+});
+
+test('the listing API covers posts without any per-post lookup', async () => {
+    const { adapter, calls } = loadAdapters(HOSTS[0], {
+        posts: [apiPost()],
+        pathname: '/ja/posts',
+        search: '?tags=animated+ai-created',
+    });
+    const perPost = () => calls.filter(call => decodeURIComponent(call.url).includes('tags=id:')).length;
+    const listing = () => calls.filter(call => call.url.includes('limit=100')).length;
+
+    adapter.resolve(listThumb());
+    await flush();
+    await flush();
+    await flush();
+
+    assert.equal(listing(), 1, 'the listing is fetched once');
+    assert.match(decodeURIComponent(calls.find(call => call.url.includes('limit=100')).url), /tags=animated\+ai-created/);
+    assert.equal(adapter.resolve(listThumb()), apiPost().file_url, 'the listing result is used');
+    assert.equal(perPost(), 0, 'no per-post request was needed');
+});
+
+test('a 429 on the listing pauses the API before any per-post lookup', async () => {
+    const { adapter, calls } = loadAdapters(HOSTS[0], {
+        posts: [apiPost()],
+        apiStatus: 429,
+        pathname: '/ja/posts',
+        search: '?tags=animated+ai-created',
+    });
+    const apiCalls = () => calls.filter(call => call.url.includes('sankakuapi.com')).length;
+    await flush();
+    await flush();
+    assert.equal(apiCalls(), 1, 'the listing was attempted once');
+    adapter.resolve(listThumb());
+    await flush();
+    await flush();
+    assert.equal(apiCalls(), 1, 'per-post lookups stay paused');
+    assert.equal(adapter.resolve(listThumb()), null);
 });
