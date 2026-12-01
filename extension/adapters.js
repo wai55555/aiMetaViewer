@@ -9,6 +9,10 @@
 // 設定は後から読み込まれるため、準備できるまで少し待つ。
 (function announceAdaptersLoaded(attempt) {
     try {
+        if (window.settings && window.settings.debugMode !== true) {
+            // デバッグログが無効なら何も出さず、待ち続けもしない。
+            return;
+        }
         if (window.settings && window.settings.debugMode === true) {
             let patternCount = 0;
             let hostPattern = false;
@@ -387,9 +391,14 @@ let mediaBoardMatchLogged = false;
  * ここはデバッグログ有効時にコンソールへ直接出す（コンソールで mediaBoard で絞れる）。
  */
 let mediaBoardDebugSent = 0;
+/** デバッグログが有効か（すべての出力はこれ 1 か所で判定する） */
+function mediaBoardDebugEnabled() {
+    return typeof window !== 'undefined' && Boolean(window.settings) && window.settings.debugMode === true;
+}
+
 function mediaBoardDebug(message, detail) {
     try {
-        if (typeof window === 'undefined' || !window.settings || window.settings.debugMode !== true) return;
+        if (!mediaBoardDebugEnabled()) return;
         const payload = { label: `mediaBoard ${message}`, ...(detail || {}) };
         // Service Worker 側のコンソール（background.js の行）へ送る。
         if (mediaBoardDebugSent < 400 && typeof window.__aiMetaViewerAdapterDiagnostics === 'function') {

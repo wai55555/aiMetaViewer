@@ -1580,18 +1580,15 @@ function extractMetadata(buffer, options = {}) {
     // 診断ログ: 最初の16バイトをヘキサ表示
     const view = new Uint8Array(buffer.slice(0, 16));
     const hex = Array.from(view).map(b => b.toString(16).padStart(2, '0')).join(' ');
+    // デバッグログが無効な環境では何も出さない（コンソールを汚さない）。
     if (typeof debugLog === 'function') {
       debugLog(`[AI Meta Viewer] extractMetadata: format not detected. Buffer size: ${buffer.byteLength}, header hex: ${hex}`);
-    } else {
-      console.log(`[AI Meta Viewer] extractMetadata: format not detected. Buffer size: ${buffer.byteLength}, header hex: ${hex}`);
     }
     return setParserState({}, PARSER_STATE_UNSUPPORTED_FORMAT);
   }
 
   if (typeof debugLog === 'function') {
     debugLog(`[AI Meta Viewer] extractMetadata: format detected: ${detectedFormat}, buffer size: ${buffer.byteLength}`);
-  } else {
-    console.log(`[AI Meta Viewer] extractMetadata: format detected: ${detectedFormat}, buffer size: ${buffer.byteLength}`);
   }
 
   let result;

@@ -2356,6 +2356,10 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
     // content script の console.log はページ側のコンソールに出るため、
     // ここで受け取って background.js の行として表示する。
     if (request.action === 'adapterDiagnostics') {
+        if (settings?.debugMode !== true) {
+            sendResponse({ success: false, error: 'debug-disabled' });
+            return false;
+        }
         try {
             const payload = request.payload && typeof request.payload === 'object' ? request.payload : {};
             const safe = {};
