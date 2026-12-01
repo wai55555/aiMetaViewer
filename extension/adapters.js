@@ -5,6 +5,33 @@
  * @param {string} value - URL文字列
  * @returns {boolean} - GIFならtrue
  */
+// アダプター群がこのページに注入されたかを 1 行だけ残す（サポート用）。
+// 設定は後から読み込まれるため、準備できるまで少し待つ。
+(function announceAdaptersLoaded(attempt) {
+    try {
+        if (window.settings && window.settings.debugMode === true) {
+            let patternCount = 0;
+            let hostPattern = false;
+            try {
+                const matches = (chrome?.runtime?.getManifest?.().content_scripts?.[0]?.matches) || [];
+                patternCount = matches.length;
+                hostPattern = matches.some(pattern => String(pattern).includes(String(location.hostname || '').split('.').slice(-2).join('.')));
+            } catch (error) {
+                // manifest が読めない場合は 0 のまま。
+            }
+            console.log('[AI Meta Viewer] adapters.js loaded', {
+                host: String(location.hostname || ''),
+                patternCount,
+                hostPattern,
+            });
+            return;
+        }
+    } catch (error) {
+        return;
+    }
+    if (attempt < 30) setTimeout(() => announceAdaptersLoaded(attempt + 1), 100);
+})(0);
+
 function isPixivGifUrl(value) {
     return /\.gif(?:[?#]|$)/i.test(String(value || ''));
 }
@@ -716,7 +743,7 @@ window.SiteAdapters = [
         match: () => {
             const host = String(window.location.hostname || '');
             const matched = MEDIA_BOARD_HOSTS.test(host);
-            if (!mediaBoardMatchLogged) {
+            if (!mediaBoardMatchLogged && window.settings) {
                 mediaBoardMatchLogged = true;
                 mediaBoardDebug('match evaluated', { host, matched });
             }
