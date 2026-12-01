@@ -323,6 +323,15 @@ function mediaBoardKey(element) {
     return md5 ? `md5:${md5}` : '';
 }
 
+/** 相対 / プロトコル相対の URL を絶対 URL にする */
+function mediaBoardAbsoluteUrl(value) {
+    const text = mediaBoardDecode(value).trim();
+    if (/^https?:\/\//i.test(text)) return text;
+    if (text.startsWith('//')) return `https:${text}`;
+    if (text.startsWith('/')) return `${window.location.origin}${text}`;
+    return '';
+}
+
 function mediaBoardDecode(value) {
     return String(value || '').replace(/&amp;/g, '&').replace(/&#38;/g, '&');
 }
@@ -383,29 +392,41 @@ async function mediaBoardPageFallback(id, md5) {
     if (typeof html !== 'string' || html.length === 0) return null;
 
     // 1) 原本リンク（#image-link / #highres）。属性順に依存しないようタグ単位で見る。
-    const hrefs = [];
+    const anchorHrefs = [];
     for (const tag of html.match(/<a\b[^>]*>/gi) || []) {
         if (!/id="(?:image-link|highres)"/i.test(tag)) continue;
         const href = tag.match(/href="([^"]+)"/i);
-        if (href) hrefs.push(mediaBoardDecode(href[1]));
+        if (href) anchorHrefs.push(mediaBoardAbsoluteUrl(href[1]));
     }
     // 2) それ以外は HTML 全体から原本らしい URL を拾う（プレビュー/サンプルを除く）。
-    const anyOriginal = (html.match(/https?:\/\/[^\s"'<>]*\/(?:data|o)\/[^\s"'<>]+/gi) || [])
-        .map(mediaBoardDecode)
-        // preview / sample は再生成画像なので除外する（原本が webp のこともあるため拡張子では弾かない）。
-        .filter(url => !/\/(?:preview|sample)\//i.test(url));
-    const candidates = hrefs.filter(href => /^https?:\/\//i.test(href)).concat(anyOriginal);
-    const chosen = candidates.find(href => (!md5 || href.toLowerCase().includes(md5)) &&
-        /\.(?:png|jpe?g|gif|webp|mp4|webm|m4v|mov|mkv)(?:[?#]|$)/i.test(href)) ||
-        candidates.find(href => /^https?:\/\/[^/]+\/(?:data|o)\//i.test(href));
-    mediaBoardDebug('page parse', {
-        id,
-        htmlLength: html.length,
-        hasImageLink: /id="image-link"/i.test(html),
-        hasHighres: /id="highres"/i.test(html),
-        hasOriginalHost: /s\.sankakucomplex\.com/i.test(html),
-        candidateCount: candidates.length,
-    });
+    const htmlUrls = [];
+    const urlPattern = /(?:https?:)?\/\/[^\s"'<>]*\/(?:data|o)\/[^\s"'<>]+|\/(?:data|o)\/[^\s"'<>]+/gi;
+    for (const raw of html.match(urlPattern) || []) {
+        const absolute = mediaBoardAbsoluteUrl(raw);
+        if (absolute) htmlUrls.push(absolute);
+    }
+    const isOriginalLike = url => /\.(?:png|jpe?g|gif|webp|mp4|webm|m4v|mov|mkv)(?:[?#]|$)/i.test(url) &&
+        !/\/(?:preview|sample)\//i.test(url);
+    const candidates = anchorHrefs.filter(Boolean).concat(htmlUrls.filter(isOriginalLike));
+    const chosen = candidates.find(href => (!md5 || href.toLowerCase().includes(md5)) && isOriginalLike(href)) ||
+        candidates.find(isOriginalLike) || null;
+    if (typeof mediaBoardDebug === 'function') {
+        const hosts = [...new Set(candidates.map(url => {
+            const match = url.match(/^https?:\/\/([^/]+)/i);
+            return match ? match[1] : '?';
+        }))];
+        mediaBoardDebug('page parse', {
+            id,
+            htmlLength: html.length,
+            hasImageLink: /id="image-link"/i.test(html),
+            hasHighres: /id="highres"/i.test(html),
+            hasOriginalHost: /s\.sankakucomplex\.com/i.test(html),
+            anchorCount: anchorHrefs.length,
+            candidateCount: candidates.length,
+            candidateHosts: hosts.slice(0, 3),
+            chosen: Boolean(chosen),
+        });
+    }
     if (!chosen) return null;
     const ext = (chosen.match(/\.([a-z0-9]+)(?:[?#]|$)/i) || [])[1];
     return {
@@ -448,13 +469,13 @@ function mediaBoardRequestReanalysis(element) {
 }
 
 /** 投稿 ID / MD5 から署名付き原本を取得する（同時実行と結果を共有） */
-function mediaBoardLookup(key, element) {
+function mediaBoardLookup(key, element, md5Hint = '') {
     const cached = mediaBoardCache.get(key);
     if (mediaBoardCachedFresh(cached)) return Promise.resolve(cached);
     if (mediaBoardPending.has(key)) return mediaBoardPending.get(key);
     const tag = key.startsWith('md5:') ? `md5:${key.slice(4)}` : `id:${key.slice(3)}`;
     const postId = key.startsWith('id:') ? key.slice(3) : '';
-    const md5 = key.startsWith('md5:') ? key.slice(4) : '';
+    const md5 = (key.startsWith('md5:') ? key.slice(4) : md5Hint) || '';
     mediaBoardDebug('lookup start', { key, host: String(window.location.hostname || '') });
     const promise = (async () => {
         await mediaBoardThrottle();
@@ -517,7 +538,7 @@ function mediaBoardResolveElement(element) {
     if (!key) return null;
     const cached = mediaBoardCache.get(key);
     if (mediaBoardCachedFresh(cached)) return cached;
-    mediaBoardLookup(key, element);
+    mediaBoardLookup(key, element, mediaBoardMd5(element));
     return null;
 }
 

@@ -396,3 +396,24 @@ test('a page with only preview URLs leaves the post unresolved', async () => {
     await flush();
     assert.equal(adapter.resolve(listThumb()), null);
 });
+
+test('protocol-relative and relative original links are resolved', async () => {
+    for (const href of [
+        `//s.example-cdn.test/data/d4/30/${MD5}.png?e=4&m=sig`,
+        `/data/d4/30/${MD5}.png?e=4&m=sig`,
+    ]) {
+        const pageHtml = `<a id="highres" href="${href}">original</a>`;
+        const { adapter } = loadAdapters(HOSTS[0], {
+            posts: [],
+            pathname: '/ja/posts?tags=x',
+            pageHtml,
+        });
+        adapter.resolve(listThumb());
+        await flush();
+        await flush();
+        await flush();
+        const resolved = String(adapter.resolve(listThumb()));
+        assert.ok(resolved.includes(`${MD5}.png`), `${href} must resolve (got ${resolved})`);
+        assert.match(resolved, /^https:\/\//, 'the result is absolute');
+    }
+});
