@@ -342,6 +342,14 @@ function attachBadgeClickHandler(badge) {
         if (!currentMetadata || !document.body) return;
 
         badge._modalCreationInFlight = true;
+        // 生成が返ってこない（拡張のコンテキスト無効化など）場合でも、
+        // 次のクリックを永久に塞がないよう必ず解除する。
+        const watchdogMs = Number(window.__aiMetaViewerModalWatchdogMs) > 0
+            ? Number(window.__aiMetaViewerModalWatchdogMs)
+            : 8000;
+        const creationWatchdog = setTimeout(() => {
+            badge._modalCreationInFlight = false;
+        }, watchdogMs);
         try {
             await ensureLazyUiModule();
             applyRichBadgePresentation(badge);
@@ -355,6 +363,7 @@ function attachBadgeClickHandler(badge) {
                 debugLog('[AI Meta Viewer] Failed to create metadata modal.');
             }
         } finally {
+            clearTimeout(creationWatchdog);
             badge._modalCreationInFlight = false;
         }
     });

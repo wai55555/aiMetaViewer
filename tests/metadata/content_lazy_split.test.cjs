@@ -226,7 +226,7 @@ test('lazy module client stops retrying a permanently failing page until the URL
     const context = loadRuntime();
     assert.deepEqual(
         { ...context.LAZY_MODULE_RETRY_DEFAULTS },
-        { maxConsecutiveFailures: 3, failureCooldownMs: 30000 }
+        { maxConsecutiveFailures: 3, failureCooldownMs: 30000, requestTimeoutMs: 8000 }
     );
 
     let url = 'https://example.test/product';

@@ -1610,13 +1610,22 @@ const sectionStateStore = (() => {
         }
     };
 
+    // 拡張のコンテキストが無効化されると chrome.storage のコールバックが
+    // 永遠に来ないことがある。その場合モーダル生成が止まり、バッジが
+    // 無反応のまま残るため、必ず上限で打ち切って既定値で続行する。
+    const STORAGE_CALL_TIMEOUT_MS = Number(window.__aiMetaViewerStorageTimeoutMs) > 0
+        ? Number(window.__aiMetaViewerStorageTimeoutMs)
+        : 1200;
     const callStorageMethod = (method, args) => new Promise((resolve, reject) => {
         let settled = false;
+        let timer = null;
         const finish = (callback, value) => {
             if (settled) return;
             settled = true;
+            if (timer !== null) clearTimeout(timer);
             callback(value);
         };
+        timer = setTimeout(() => finish(reject, new Error('Chrome storage operation timed out')), STORAGE_CALL_TIMEOUT_MS);
         const callback = value => {
             try {
                 if (typeof chrome !== 'undefined' && chrome.runtime && chrome.runtime.lastError) {
@@ -2023,8 +2032,19 @@ async function createModal(metadata, imageUrl = null, options = {}) {
     const existingOverlay = document.getElementById('ai-meta-modal-overlay');
     if (existingOverlay) {
         const existingClose = existingOverlay.closeModal;
-        if (typeof existingClose === 'function') await existingClose();
-        else existingOverlay.remove();
+        if (typeof existingClose === 'function') {
+            // 前のモーダルの後始末（storage 保存）が詰まっていても、新しいモーダルは
+            // 必ず開く。0.5 秒で見切って先へ進む。
+            try {
+                await Promise.race([
+                    existingClose(),
+                    new Promise(resolve => setTimeout(resolve, 500)),
+                ]);
+            } catch (error) {
+                // 失敗しても続行する。
+            }
+        }
+        if (existingOverlay.isConnected) existingOverlay.remove();
     }
 
     const overlay = document.createElement('div');

@@ -13,6 +13,8 @@
     const LAZY_MODULE_RETRY_DEFAULTS = Object.freeze({
         maxConsecutiveFailures: 3,
         failureCooldownMs: 30000,
+        // Service Worker が応答しない場合に永久待ちしないための上限。
+        requestTimeoutMs: 8000,
     });
 
     function getHashlessUrl(value) {
@@ -113,6 +115,9 @@
         const failureCooldownMs = Number.isFinite(options.failureCooldownMs)
             ? Math.max(0, options.failureCooldownMs)
             : LAZY_MODULE_RETRY_DEFAULTS.failureCooldownMs;
+        const requestTimeoutMs = Number.isFinite(options.requestTimeoutMs)
+            ? Math.max(0, options.requestTimeoutMs)
+            : LAZY_MODULE_RETRY_DEFAULTS.requestTimeoutMs;
         let loaded = false;
         let inFlight = null;
         let failures = 0;
@@ -150,7 +155,13 @@
                 return Promise.reject(suppressed);
             }
             inFlight = Promise.resolve()
-                .then(() => sendMessage({ action: 'ensureModule', module: moduleName }))
+                .then(() => Promise.race([
+                    sendMessage({ action: 'ensureModule', module: moduleName }),
+                    new Promise((resolve, reject) => setTimeout(
+                        () => reject(injectionFailedError()),
+                        requestTimeoutMs
+                    )),
+                ]))
                 .then((response) => {
                     if (!response || response.success !== true) {
                         failures += 1;
