@@ -264,9 +264,8 @@ const MEDIA_BOARD_HOSTS =
 const MEDIA_BOARD_API = 'https://sankakuapi.com/v2/posts';
 const MEDIA_BOARD_ORIGINAL_TTL_MS = 45 * 60 * 1000; // 署名の失効（約 60 分）より短く
 // サイトはレート制限が厳しい（実測: 20 req/秒で 429 が返る）。
-// 間隔は控えめにし、429 を受けたらしばらく該当経路を止める。
-const MEDIA_BOARD_API_INTERVAL_MS = 400;
-const MEDIA_BOARD_PAGE_INTERVAL_MS = 1200;
+// 通常時は 250ms 間隔（2ec6652 と同じ）で回し、429 を受けたときだけ止める。
+const MEDIA_BOARD_MIN_INTERVAL_MS = 250;
 const MEDIA_BOARD_API_BACKOFF_MS = 60 * 1000;
 const MEDIA_BOARD_PAGE_BACKOFF_MS = 10 * 60 * 1000;
 const MEDIA_BOARD_BACKOFF_KEY = 'aiMetaViewerMediaBoardBackoff';
@@ -343,10 +342,8 @@ function mediaBoardDebug(message, detail) {
     }
 }
 const mediaBoardPending = new Map();
-const mediaBoardApiLast = { value: 0 };
-let mediaBoardApiChain = Promise.resolve();
-const mediaBoardPageLast = { value: 0 };
-let mediaBoardPageChain = Promise.resolve();
+let mediaBoardLastRequestAt = 0;
+let mediaBoardChain = Promise.resolve();
 
 /** 投稿 ID（article の data-id）を読む */
 function mediaBoardPostId(element) {
@@ -518,26 +515,14 @@ function mediaBoardGate(channel) {
     return remaining;
 }
 
-/** 開始時刻を最小間隔で間引く（待つだけで、取得自体は並行してよい） */
-function mediaBoardPacedChain(chain, lastAt, interval) {
-    const next = chain.then(async () => {
-        const wait = lastAt.value + interval - Date.now();
+/** 連続アクセスを直列化し、最小間隔を空ける（API と投稿ページで共有） */
+function mediaBoardThrottle() {
+    mediaBoardChain = mediaBoardChain.then(async () => {
+        const wait = mediaBoardLastRequestAt + MEDIA_BOARD_MIN_INTERVAL_MS - Date.now();
         if (wait > 0) await new Promise(resolve => setTimeout(resolve, wait));
-        lastAt.value = Date.now();
+        mediaBoardLastRequestAt = Date.now();
     });
-    return next;
-}
-
-/** API 用（軽い JSON） */
-function mediaBoardApiThrottle() {
-    mediaBoardApiChain = mediaBoardPacedChain(mediaBoardApiChain, mediaBoardApiLast, MEDIA_BOARD_API_INTERVAL_MS);
-    return mediaBoardApiChain;
-}
-
-/** 投稿ページ用（HTML が重い） */
-function mediaBoardPageThrottle() {
-    mediaBoardPageChain = mediaBoardPacedChain(mediaBoardPageChain, mediaBoardPageLast, MEDIA_BOARD_PAGE_INTERVAL_MS);
-    return mediaBoardPageChain;
+    return mediaBoardChain;
 }
 
 /** 取得完了後に拡張へ再解析を要求する */
@@ -611,7 +596,7 @@ function mediaBoardPrimeListing() {
     mediaBoardListingState.lastAt = Date.now();
     const page = mediaBoardListingState.nextPage;
     mediaBoardListingPromise = (async () => {
-        await mediaBoardApiThrottle();
+        await mediaBoardThrottle();
         const query = new URLSearchParams({ tags, page: String(page), limit: String(MEDIA_BOARD_LISTING_LIMIT) });
         let response = null;
         try {
@@ -675,7 +660,7 @@ function mediaBoardLookup(key, element, md5Hint = '') {
         const primed = mediaBoardCache.get(key);
         if (mediaBoardCachedFresh(primed)) return primed;
         if (mediaBoardGate('api') > 0) return null;
-        await mediaBoardApiThrottle();
+        await mediaBoardThrottle();
         let response = null;
         try {
             response = await fetch(`${MEDIA_BOARD_API}?tags=${encodeURIComponent(tag)}&limit=1`, {
@@ -698,7 +683,7 @@ function mediaBoardLookup(key, element, md5Hint = '') {
             }
         }
         // API が知らない投稿は投稿ページから拾う（ログイン済みのセッションで取得）。
-        await mediaBoardPageThrottle();
+        await mediaBoardThrottle();
         const fromPage = await mediaBoardPageFallback(postId || '', md5);
         mediaBoardDebug('page fallback result', {
             key,
