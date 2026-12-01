@@ -244,11 +244,16 @@ const MEDIA_BOARD_PAGE_FALLBACK_MAX = 40;
 let mediaBoardPageFallbackCount = 0;
 
 const mediaBoardCache = new Map();
+let mediaBoardMatchLogged = false;
 
-/** 調査用ログ（デバッグログ有効時のみ。コンソールで mediaBoard で絞れる） */
+/**
+ * 調査用ログ。既存の debugLog は既知フィールド以外を落とすため、
+ * ここはデバッグログ有効時にコンソールへ直接出す（コンソールで mediaBoard で絞れる）。
+ */
 function mediaBoardDebug(message, detail) {
     try {
-        if (typeof debugLog === 'function') debugLog(`[AI Meta Viewer] mediaBoard ${message}`, detail);
+        if (typeof window === 'undefined' || !window.settings || window.settings.debugMode !== true) return;
+        console.log(`[AI Meta Viewer] mediaBoard ${message}`, detail || {});
     } catch (error) {
         // ログ失敗は本処理に影響させない。
     }
@@ -708,7 +713,15 @@ window.SiteAdapters = [
     },
     // 署名付き原本を API で解決する画像ボード
     {
-        match: () => MEDIA_BOARD_HOSTS.test(String(window.location.hostname || '')),
+        match: () => {
+            const host = String(window.location.hostname || '');
+            const matched = MEDIA_BOARD_HOSTS.test(host);
+            if (!mediaBoardMatchLogged) {
+                mediaBoardMatchLogged = true;
+                mediaBoardDebug('match evaluated', { host, matched });
+            }
+            return matched;
+        },
         // 一覧のサムネイルが入口なのでサイズ下限は適用しない。
         ignoreSizeLimits: true,
         // 原本解決は 1 枚につき API 1 回。連続アクセスを緩める。
