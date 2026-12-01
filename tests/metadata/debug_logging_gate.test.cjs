@@ -92,3 +92,11 @@ test('adapter logging is decided in one place', () => {
     // ローカルページの DOM ログも debugMode のみで出す（従来どおり）。
     assert.match(uiSource, /__aiMetaViewerStorageTimeoutMs/);
 });
+
+test('the video analysis path reports what it found, behind the same gate', () => {
+    assert.match(uiSource, /function videoDebug\(message, detail\)/);
+    assert.match(uiSource, /if \(!window\.settings \|\| window\.settings\.debugMode !== true\) return;/);
+    assert.match(uiSource, /videoDebug\('analysis start'/);
+    assert.match(uiSource, /videoDebug\('analysis resolved'/);
+    assert.match(uiSource, /videoDebug\('analysis empty'/);
+});

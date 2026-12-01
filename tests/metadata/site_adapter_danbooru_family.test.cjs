@@ -229,7 +229,7 @@ test('content.js routes adapter-reported video originals into the video path', (
     // 存在するが空（confirmed-empty）のときは次の候補へ進まない。
     assert.match(
         uiSource,
-        /if \(response\?\.analysisState === 'confirmed-empty' && response\.success === true\) \{[\s\S]{0,240}return;/
+        /if \(response\?\.analysisState === 'confirmed-empty' && response\.success === true\) \{[\s\S]{0,400}return;/
     );
     // 画像経路はアダプターの除外判定を resolve より先に見る。
     const excludeIndex = contentSource.indexOf('adapter.isAnalysisExcluded?.(img)');

@@ -3281,12 +3281,28 @@ function videoAnalysisCandidates(element, url) {
     return candidates.slice(0, 3);
 }
 
+/**
+ * 動画解析の診断ログ（デバッグログ有効時のみ。既存の debugLog は既知フィールドしか
+ * 通さないため、コンソールへ直接出す）。
+ * @param {string} message
+ * @param {Object} detail
+ */
+function videoDebug(message, detail) {
+    try {
+        if (!window.settings || window.settings.debugMode !== true) return;
+        console.log(`[AI Meta Viewer] video ${message}`, detail || {});
+    } catch (error) {
+        // ログ失敗は解析に影響させない。
+    }
+}
+
 async function runVideoAnalysis(element, url) {
     if (!isExtensionContextValid()) return;
     const state = { url, cancelled: false };
     activeVideoAnalysisStates.set(element, state);
     runningVideoAnalyses.add(element);
     const candidates = videoAnalysisCandidates(element, url);
+    videoDebug('analysis start', { tag: element.tagName, candidates: candidates.length });
     try {
         for (const [candidateIndex, candidate] of candidates.entries()) {
             const response = await sendMessageToBrave({ action: 'fetchVideoMetadata', videoUrl: candidate });
@@ -3296,6 +3312,7 @@ async function runVideoAnalysis(element, url) {
             const hasMetadata = response?.success === true && response.metadata &&
                 typeof response.metadata === 'object' && Object.keys(response.metadata).length > 0;
             if (response?.analysisState === 'resolved' && hasMetadata) {
+                videoDebug('analysis resolved', { keys: Object.keys(response.metadata).length });
                 if (addBadgeToElement(element, response.metadata, candidate, { mediaType: 'video' })) {
                     videoAnalyzedSources.set(element, url);
                 }
@@ -3303,6 +3320,7 @@ async function runVideoAnalysis(element, url) {
             }
             if (response?.analysisState === 'confirmed-empty' && response.success === true) {
                 // ファイルは存在する（メタデータが無いだけ）。別候補は試さない。
+                videoDebug('analysis empty', { attempt: candidateIndex + 1 });
                 videoAnalyzedSources.set(element, url);
                 if (processedImages.get(element)?.badge?._mediaType === 'video') removeBadge(element);
                 return;
