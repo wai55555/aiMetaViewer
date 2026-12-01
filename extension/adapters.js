@@ -227,6 +227,121 @@ function gelbooruOriginalCandidates(src) {
     return extensions.map(ext => `https://${host}/images/${directories}${hash}.${ext}`);
 }
 
+// --- 署名付き原本を API で解決する画像ボード系列 ---
+// サムネイルから原本 URL を組み立てることはできない（署名がパス依存で、失効も約 1 時間）。
+// そこで投稿 ID（または MD5）から公開 API を引いて署名付き原本を取得し、短い TTL で
+// メモリに持つ。取得は非同期なので resolve() は 1 回目に null を返し、取得完了後に
+// 拡張側へ再解析を要求する。
+const MEDIA_BOARD_HOSTS =
+    /(^|\.)(?:chan\.sankakucomplex\.com|beta\.sankakucomplex\.com|www\.sankakucomplex\.com|sankaku\.app)$/i;
+const MEDIA_BOARD_API = 'https://sankakuapi.com/v2/posts';
+const MEDIA_BOARD_ORIGINAL_TTL_MS = 45 * 60 * 1000; // 署名の失効（約 60 分）より短く
+const MEDIA_BOARD_MIN_INTERVAL_MS = 250;
+const MEDIA_BOARD_VIDEO_EXT = /\.(?:mp4|m4v|mov|webm|mkv)$/i;
+
+const mediaBoardCache = new Map();
+const mediaBoardPending = new Map();
+let mediaBoardLastRequestAt = 0;
+let mediaBoardChain = Promise.resolve();
+
+/** 投稿 ID（article の data-id）を読む */
+function mediaBoardPostId(element) {
+    if (!element || typeof element.closest !== 'function') return '';
+    const article = element.closest('article[data-id]');
+    if (article) return String(article.getAttribute('data-id') || '');
+    const link = element.closest('a[href*="/posts/"]');
+    const href = link ? String(link.getAttribute('href') || '') : '';
+    const match = href.match(/\/posts\/([A-Za-z0-9]{6,})\/?(?:[?#]|$)/);
+    return match ? match[1] : '';
+}
+
+/** サムネイル URL から MD5 を読む */
+function mediaBoardMd5(element) {
+    const value = String(element?.currentSrc || element?.src || '');
+    const match = value.match(/\/data\/(?:preview|sample)\/(?:[0-9a-f]{2}\/){2}(?:sample-)?([0-9a-f]{32})/i);
+    return match ? match[1] : '';
+}
+
+/** 探索キー（投稿 ID 優先、無ければ MD5） */
+function mediaBoardKey(element) {
+    const id = mediaBoardPostId(element);
+    if (id) return `id:${id}`;
+    const md5 = mediaBoardMd5(element);
+    return md5 ? `md5:${md5}` : '';
+}
+
+function mediaBoardCachedFresh(record) {
+    return Boolean(record) && (Date.now() - record.at) < MEDIA_BOARD_ORIGINAL_TTL_MS;
+}
+
+/** 連続アクセスを直列化し、最小間隔を空ける */
+function mediaBoardThrottle() {
+    mediaBoardChain = mediaBoardChain.then(async () => {
+        const wait = mediaBoardLastRequestAt + MEDIA_BOARD_MIN_INTERVAL_MS - Date.now();
+        if (wait > 0) await new Promise(resolve => setTimeout(resolve, wait));
+        mediaBoardLastRequestAt = Date.now();
+    });
+    return mediaBoardChain;
+}
+
+/** 取得完了後に拡張へ再解析を要求する */
+function mediaBoardRequestReanalysis(element) {
+    if (!element || !element.isConnected) return;
+    try {
+        if (typeof window.__aiMetaViewerReanalyze === 'function') {
+            window.__aiMetaViewerReanalyze(element);
+        }
+    } catch (error) {
+        // 再解析の要求失敗は取得結果を壊さない。
+    }
+}
+
+/** 投稿 ID / MD5 から署名付き原本を取得する（同時実行と結果を共有） */
+function mediaBoardLookup(key, element) {
+    const cached = mediaBoardCache.get(key);
+    if (mediaBoardCachedFresh(cached)) return Promise.resolve(cached);
+    if (mediaBoardPending.has(key)) return mediaBoardPending.get(key);
+    const tag = key.startsWith('md5:') ? `md5:${key.slice(4)}` : `id:${key.slice(3)}`;
+    const promise = (async () => {
+        await mediaBoardThrottle();
+        const response = await fetch(`${MEDIA_BOARD_API}?tags=${encodeURIComponent(tag)}&limit=1`, {
+            credentials: 'omit',
+        });
+        if (!response || !response.ok) return null;
+        const payload = await response.json();
+        const post = Array.isArray(payload) ? payload[0] : payload?.data?.[0];
+        if (!post || typeof post.file_url !== 'string' || !post.file_url) return null;
+        const record = {
+            id: typeof post.id === 'string' ? post.id : '',
+            md5: typeof post.md5 === 'string' ? post.md5 : '',
+            fileUrl: post.file_url,
+            ext: String(post.file_ext || '').toLowerCase(),
+            at: Date.now(),
+        };
+        mediaBoardCache.set(key, record);
+        if (record.id) mediaBoardCache.set(`id:${record.id}`, record);
+        if (record.md5) mediaBoardCache.set(`md5:${record.md5}`, record);
+        return record;
+    })().catch(() => null).finally(() => {
+        mediaBoardPending.delete(key);
+    });
+    mediaBoardPending.set(key, promise);
+    promise.then(record => {
+        if (record) mediaBoardRequestReanalysis(element);
+    });
+    return promise;
+}
+
+/** キャッシュ（未取得なら取得を開始） */
+function mediaBoardResolveElement(element) {
+    const key = mediaBoardKey(element);
+    if (!key) return null;
+    const cached = mediaBoardCache.get(key);
+    if (mediaBoardCachedFresh(cached)) return cached;
+    mediaBoardLookup(key, element);
+    return null;
+}
+
 // --- サイト別アダプター ---
 window.SiteAdapters = [
     // Discord
@@ -470,6 +585,34 @@ window.SiteAdapters = [
         requestIntervalMs: 300,
         // 投稿ページの <img id="image"> は既に原本なので null を返し、そのまま解析させる。
         resolve: (img) => gelbooruOriginalCandidates(img?.currentSrc || img?.src),
+    },
+    // 署名付き原本を API で解決する画像ボード
+    {
+        match: () => MEDIA_BOARD_HOSTS.test(String(window.location.hostname || '')),
+        // 一覧のサムネイルが入口なのでサイズ下限は適用しない。
+        ignoreSizeLimits: true,
+        // 原本解決は 1 枚につき API 1 回。連続アクセスを緩める。
+        requestIntervalMs: 300,
+        // 動画と分かっている投稿のポスターは画像として解析しない。
+        isAnalysisExcluded: (element) => {
+            const record = mediaBoardResolveElement(element);
+            return Boolean(record && MEDIA_BOARD_VIDEO_EXT.test(`.${record.ext}`));
+        },
+        resolve: (element) => {
+            const record = mediaBoardResolveElement(element);
+            if (!record) return null;
+            // 動画は動画経路（videoCandidates）が担当する。
+            if (MEDIA_BOARD_VIDEO_EXT.test(`.${record.ext}`)) return null;
+            return record.fileUrl;
+        },
+        videoCandidates: (element) => {
+            const record = mediaBoardResolveElement(element);
+            return record && MEDIA_BOARD_VIDEO_EXT.test(`.${record.ext}`) ? [record.fileUrl] : [];
+        },
+        videoOriginal: (element) => {
+            const record = mediaBoardResolveElement(element);
+            return record && MEDIA_BOARD_VIDEO_EXT.test(`.${record.ext}`) ? record.fileUrl : '';
+        },
     },
     // Civitai
     {

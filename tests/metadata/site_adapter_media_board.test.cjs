@@ -1,0 +1,223 @@
+/*
+ * 署名付き原本を公開 API で解決する画像ボード系列のアダプター。
+ *
+ * サムネイルから原本 URL を組み立てることはできない（署名がパス依存で、失効も約 1 時間）。
+ * そのため resolve() は同期のまま「取得済みなら返す／未取得なら取得を開始して null」とし、
+ * 取得完了後に拡張へ再解析を要求する。
+ */
+'use strict';
+
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const vm = require('node:vm');
+
+const REPO = path.resolve(__dirname, '../..');
+const extensionDir = path.join(REPO, 'extension');
+const adaptersSource = fs.readFileSync(path.join(extensionDir, 'adapters.js'), 'utf8');
+const contentSource = fs.readFileSync(path.join(extensionDir, 'content.js'), 'utf8');
+const uiSource = fs.readFileSync(path.join(extensionDir, 'ui.js'), 'utf8');
+const manifest = JSON.parse(fs.readFileSync(path.join(extensionDir, 'manifest.json'), 'utf8'));
+
+const HOSTS = [
+    'chan.sankakucomplex.com',
+    'beta.sankakucomplex.com',
+    'www.sankakucomplex.com',
+    'sankaku.app',
+];
+const MD5 = 'd4308efcd331eb032d2b36b83e48fced';
+
+function flush() {
+    return new Promise(resolve => setTimeout(resolve, 5));
+}
+
+/** API 応答（実データの形） */
+function apiPost(overrides = {}) {
+    return {
+        id: 'AZrKYmJ63M5',
+        md5: MD5,
+        file_ext: 'png',
+        file_type: 'image/png',
+        file_url: `https://s.sankakucomplex.com/o/d4/30/${MD5}.png?e=1796087410&m=signature`,
+        ...overrides,
+    };
+}
+
+function loadAdapters(hostname, { posts = [apiPost()], ok = true, now = { value: 1_000_000 } } = {}) {
+    const calls = [];
+    const reanalyzed = [];
+    class DateStub extends Date {
+        static now() { return now.value; }
+    }
+    const context = {
+        console,
+        URL,
+        WeakMap,
+        Map,
+        Set,
+        Object,
+        Array,
+        String,
+        Number,
+        Boolean,
+        JSON,
+        RegExp,
+        Error,
+        Math,
+        Date: DateStub,
+        setTimeout: (callback) => { callback(); return 0; },
+        clearTimeout: () => {},
+        fetch: async (url) => {
+            calls.push(url);
+            const payload = posts;
+            return {
+                ok,
+                status: ok ? 200 : 404,
+                json: async () => payload,
+            };
+        },
+        location: { hostname, href: `https://${hostname}/`, origin: `https://${hostname}` },
+        document: {
+            title: '',
+            getElementById: () => null,
+            querySelectorAll: () => [],
+            querySelector: () => null,
+            addEventListener: () => {},
+        },
+    };
+    context.window = context;
+    context.__aiMetaViewerReanalyze = element => { reanalyzed.push(element); };
+    vm.createContext(context);
+    vm.runInContext(adaptersSource, context, { filename: 'adapters.js' });
+    const adapter = context.SiteAdapters.find(candidate => {
+        try { return candidate.match() === true; } catch (error) { return false; }
+    }) || null;
+    return { context, adapter, calls, reanalyzed, now };
+}
+
+/** 一覧の投稿（article[data-id] の中のサムネイル） */
+function listThumb({ src = `https://v.sankakucomplex.com/data/preview/d4/30/${MD5}.avif?e=1&token=x`, id = 'AZrKYmJ63M5' } = {}) {
+    const article = id
+        ? { getAttribute: name => (name === 'data-id' ? id : null) }
+        : null;
+    return {
+        tagName: 'IMG',
+        isConnected: true,
+        currentSrc: src,
+        src,
+        closest: selector => {
+            if (selector === 'article[data-id]') return article;
+            if (selector === 'a[href*="/posts/"]') return null;
+            return null;
+        },
+    };
+}
+
+test('the adapter matches the supported hosts only', () => {
+    for (const host of HOSTS) {
+        const { adapter } = loadAdapters(host);
+        assert.ok(adapter, `${host} must match`);
+        assert.equal(adapter.ignoreSizeLimits, true, 'list thumbnails are the entry point');
+        assert.equal(adapter.requestIntervalMs, 300, 'original lookups are paced');
+    }
+    for (const host of ['example.test', 'sankakucomplex.com', 'notsankaku.app', 'chan.sankakucomplex.com.evil.test']) {
+        const { adapter } = loadAdapters(host);
+        assert.equal(adapter, null, `${host} must not match`);
+    }
+});
+
+test('the first resolve returns null, then the signed original after the lookup lands', async () => {
+    const { adapter, calls, reanalyzed } = loadAdapters(HOSTS[0]);
+    const thumb = listThumb();
+
+    assert.equal(adapter.resolve(thumb), null, 'nothing is known on the first pass');
+    await flush();
+    assert.equal(calls.length, 1, 'exactly one API lookup is started');
+    assert.match(calls[0], /^https:\/\/sankakuapi\.com\/v2\/posts\?tags=id%3AAZrKYmJ63M5&limit=1$/);
+    assert.equal(reanalyzed.length, 1, 'the extension is asked to re-analyse the element');
+    assert.equal(reanalyzed[0], thumb);
+
+    const resolved = adapter.resolve(thumb);
+    assert.equal(resolved, apiPost().file_url, 'the signed original is returned from memory');
+    assert.equal(calls.length, 1, 'the cached entry is reused');
+});
+
+test('the thumbnail md5 is used when the post id cannot be read', async () => {
+    const { adapter, calls } = loadAdapters(HOSTS[3]);
+    const thumb = listThumb({ id: null });
+    assert.equal(adapter.resolve(thumb), null);
+    await flush();
+    assert.equal(calls.length, 1);
+    assert.match(calls[0], new RegExp(`tags=md5%3A${MD5}`));
+    assert.equal(adapter.resolve(thumb), apiPost().file_url);
+});
+
+test('video posts route to the video path instead of the image path', async () => {
+    const video = apiPost({
+        file_ext: 'mp4',
+        file_type: 'video/mp4',
+        file_url: `https://v.sankakucomplex.com/data/d4/30/${MD5}.mp4?e=1&m=signature`,
+    });
+    const { adapter } = loadAdapters(HOSTS[0], { posts: [video] });
+    const thumb = listThumb();
+
+    assert.equal(adapter.resolve(thumb), null, 'unknown yet');
+    assert.deepEqual([...adapter.videoCandidates(thumb)], [], 'unknown yet');
+    await flush();
+
+    assert.equal(adapter.resolve(thumb), null, 'the image path never gets a video URL');
+    assert.deepEqual([...adapter.videoCandidates(thumb)], [video.file_url]);
+    assert.equal(adapter.videoOriginal(thumb), video.file_url);
+    assert.equal(adapter.isAnalysisExcluded(thumb), true, 'the poster is not analysed as an image');
+});
+
+test('the cached original expires with the signature lifetime', async () => {
+    const { adapter, calls, now } = loadAdapters(HOSTS[0]);
+    const thumb = listThumb();
+    adapter.resolve(thumb);
+    await flush();
+    assert.equal(adapter.resolve(thumb), apiPost().file_url);
+
+    now.value += 46 * 60 * 1000; // TTL (45 分) を超える
+    assert.equal(adapter.resolve(thumb), null, 'an expired URL is never reused');
+    await flush();
+    assert.equal(calls.length, 2, 'the original is looked up again');
+    assert.equal(adapter.resolve(thumb), apiPost().file_url);
+});
+
+test('a failed or empty lookup leaves the element unresolved', async () => {
+    const notFound = loadAdapters(HOSTS[0], { ok: false });
+    const thumb = listThumb();
+    assert.equal(notFound.adapter.resolve(thumb), null);
+    await flush();
+    assert.equal(notFound.adapter.resolve(thumb), null);
+
+    // file_url が返らない投稿（ログイン必須扱い）も同様。
+    const gated = loadAdapters(HOSTS[0], { posts: [{ id: 'AZrKYmJ63M5', md5: MD5, file_ext: 'mp4' }] });
+    assert.equal(gated.adapter.resolve(thumb), null);
+    await flush();
+    assert.equal(gated.adapter.resolve(thumb), null);
+    assert.deepEqual([...gated.adapter.videoCandidates(thumb)], []);
+});
+
+test('the extension exposes and wires the re-analysis hook', () => {
+    assert.match(contentSource, /function reanalyzeElement\(element\)/);
+    assert.match(contentSource, /window\.__aiMetaViewerReanalyze = reanalyzeElement;/);
+    assert.match(contentSource, /viewportAnalysisQueue\.enqueue\(element\);/);
+    assert.match(contentSource, /window\.observeVideoCandidate\(element\)/);
+    assert.match(uiSource, /window\.observeVideoCandidate = observeVideoCandidate;/);
+    assert.match(uiSource, /window\.enqueueVideoAnalysis = enqueueVideoAnalysis;/);
+});
+
+test('the content script is declared for every supported host', () => {
+    const always = manifest.content_scripts.find(entry => entry.matches.includes('<all_urls>'));
+    const conditional = manifest.content_scripts.find(entry => entry !== always);
+    for (const host of HOSTS) {
+        assert.ok(
+            conditional.matches.includes(`*://${host}/*`),
+            `${host} must be declared`
+        );
+    }
+    assert.deepEqual(conditional.js, ['adapters.js']);
+});

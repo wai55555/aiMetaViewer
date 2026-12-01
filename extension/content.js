@@ -1489,6 +1489,28 @@ function cleanupRemovedImage(img) {
     cleanupVideoElement(img);
 }
 
+/**
+ * アダプターが非同期で原本を解決したあと、その要素をもう一度解析させる。
+ * （署名付き URL を API で取る系列では、1 回目の解析時点では原本が未確定）
+ * @param {Element} element
+ */
+function reanalyzeElement(element) {
+    if (!element || !element.isConnected) return;
+    if (typeof window.observeVideoCandidate === 'function') {
+        try { window.observeVideoCandidate(element); } catch (error) { /* ignore */ }
+    }
+    if (element.tagName !== 'IMG') return;
+    try {
+        processedImages.delete(element);
+        imageAnalyzedSources.delete(element);
+        viewportAnalysisQueue.cancel(element, 'adapter-ready');
+        viewportAnalysisQueue.enqueue(element);
+    } catch (error) {
+        // 再解析の失敗は表示済みの結果を壊さない。
+    }
+}
+window.__aiMetaViewerReanalyze = reanalyzeElement;
+
 function isVideoMetadataUrl(value) {
     if (typeof value !== 'string' || !value) return false;
     try {
