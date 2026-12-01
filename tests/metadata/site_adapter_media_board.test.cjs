@@ -260,7 +260,18 @@ test('a login-gated post (no file_url) stays unresolved and asks for no image an
     await flush();
     assert.equal(gated.adapter.resolve(thumb), null);
     assert.deepEqual([...gated.adapter.videoCandidates(thumb)], []);
-    assert.equal(gated.adapter.isAnalysisExcluded(thumb), false, 'nothing is known, so the poster is left to the image path');
+    // 原本が未確定のうちはプレビューを解析しない（1 往復の無駄を避ける）。
+    assert.equal(gated.adapter.isAnalysisExcluded(thumb), true, 'unknown posts skip the preview analysis');
+
+    // 投稿として認識できない画像（広告・ナビ）は除外しない。
+    const notAPost = {
+        tagName: 'IMG',
+        isConnected: true,
+        currentSrc: 'https://example.test/banner.png',
+        src: '',
+        closest: () => null,
+    };
+    assert.equal(gated.adapter.isAnalysisExcluded(notAPost), false);
 });
 
 test('a post page resolves the signed original from the DOM with no request', () => {

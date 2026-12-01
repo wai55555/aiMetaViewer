@@ -263,7 +263,9 @@ const MEDIA_BOARD_HOSTS =
     /(^|\.)(?:chan\.sankakucomplex\.com|beta\.sankakucomplex\.com|www\.sankakucomplex\.com|sankaku\.app)$/i;
 const MEDIA_BOARD_API = 'https://sankakuapi.com/v2/posts';
 const MEDIA_BOARD_ORIGINAL_TTL_MS = 45 * 60 * 1000; // 署名の失効（約 60 分）より短く
-const MEDIA_BOARD_MIN_INTERVAL_MS = 250;
+// 取得の間隔は用途で分ける。API は軽い JSON なので短く、投稿ページは重いので長め。
+const MEDIA_BOARD_API_INTERVAL_MS = 50;
+const MEDIA_BOARD_PAGE_INTERVAL_MS = 200;
 const MEDIA_BOARD_VIDEO_EXT = /\.(?:mp4|m4v|mov|webm|mkv)$/i;
 // API が知らない投稿（ログインでしか見えない等）は投稿ページから原本を拾う。
 // 投稿ページは HTML が重いので 1 ページあたりの回数を絞るが、自動ページ送りで
@@ -296,8 +298,10 @@ function mediaBoardDebug(message, detail) {
     }
 }
 const mediaBoardPending = new Map();
-let mediaBoardLastRequestAt = 0;
-let mediaBoardChain = Promise.resolve();
+const mediaBoardApiLast = { value: 0 };
+let mediaBoardApiChain = Promise.resolve();
+const mediaBoardPageLast = { value: 0 };
+let mediaBoardPageChain = Promise.resolve();
 
 /** 投稿 ID（article の data-id）を読む */
 function mediaBoardPostId(element) {
@@ -456,14 +460,26 @@ function mediaBoardCachedFresh(record) {
     return Boolean(record) && (Date.now() - record.at) < MEDIA_BOARD_ORIGINAL_TTL_MS;
 }
 
-/** 連続アクセスを直列化し、最小間隔を空ける */
-function mediaBoardThrottle() {
-    mediaBoardChain = mediaBoardChain.then(async () => {
-        const wait = mediaBoardLastRequestAt + MEDIA_BOARD_MIN_INTERVAL_MS - Date.now();
+/** 開始時刻を最小間隔で間引く（待つだけで、取得自体は並行してよい） */
+function mediaBoardPacedChain(chain, lastAt, interval) {
+    const next = chain.then(async () => {
+        const wait = lastAt.value + interval - Date.now();
         if (wait > 0) await new Promise(resolve => setTimeout(resolve, wait));
-        mediaBoardLastRequestAt = Date.now();
+        lastAt.value = Date.now();
     });
-    return mediaBoardChain;
+    return next;
+}
+
+/** API 用（軽い JSON） */
+function mediaBoardApiThrottle() {
+    mediaBoardApiChain = mediaBoardPacedChain(mediaBoardApiChain, mediaBoardApiLast, MEDIA_BOARD_API_INTERVAL_MS);
+    return mediaBoardApiChain;
+}
+
+/** 投稿ページ用（HTML が重い） */
+function mediaBoardPageThrottle() {
+    mediaBoardPageChain = mediaBoardPacedChain(mediaBoardPageChain, mediaBoardPageLast, MEDIA_BOARD_PAGE_INTERVAL_MS);
+    return mediaBoardPageChain;
 }
 
 /** 取得完了後に拡張へ再解析を要求する */
@@ -492,7 +508,7 @@ function mediaBoardLookup(key, element, md5Hint = '') {
     const md5 = (key.startsWith('md5:') ? key.slice(4) : md5Hint) || '';
     mediaBoardDebug('lookup start', { key, host: String(window.location.hostname || '') });
     const promise = (async () => {
-        await mediaBoardThrottle();
+        await mediaBoardApiThrottle();
         let response = null;
         try {
             response = await fetch(`${MEDIA_BOARD_API}?tags=${encodeURIComponent(tag)}&limit=1`, {
@@ -520,7 +536,7 @@ function mediaBoardLookup(key, element, md5Hint = '') {
             }
         }
         // API が知らない投稿は投稿ページから拾う（ログイン済みのセッションで取得）。
-        await mediaBoardThrottle();
+        await mediaBoardPageThrottle();
         const fromPage = await mediaBoardPageFallback(postId || '', md5);
         mediaBoardDebug('page fallback result', {
             key,
@@ -817,8 +833,13 @@ window.SiteAdapters = [
         requestIntervalMs: 300,
         // 動画と分かっている投稿のポスターは画像として解析しない。
         isAnalysisExcluded: (element) => {
+            // 投稿として認識できる要素だけが対象（広告やナビの画像はそのまま解析する）。
+            if (!mediaBoardKey(element)) return false;
             const record = mediaBoardResolveElement(element);
-            return Boolean(record && record.fileUrl && MEDIA_BOARD_VIDEO_EXT.test(`.${record.ext}`));
+            // 原本が未確定のうちはプレビューを解析しない。1 往復の無駄と
+            // 「中身が無い」結果を避け、原本が確定したら再解析で拾う。
+            if (!record || !record.fileUrl) return true;
+            return MEDIA_BOARD_VIDEO_EXT.test(`.${record.ext}`);
         },
         resolve: (element) => {
             // 投稿ページは原本リンクが DOM にあるので通信しない。
