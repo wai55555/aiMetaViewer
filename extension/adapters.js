@@ -263,6 +263,9 @@ const MEDIA_BOARD_HOSTS =
     /(^|\.)(?:chan\.sankakucomplex\.com|beta\.sankakucomplex\.com|www\.sankakucomplex\.com|sankaku\.app)$/i;
 const MEDIA_BOARD_API = 'https://sankakuapi.com/v2/posts';
 const MEDIA_BOARD_ORIGINAL_TTL_MS = 45 * 60 * 1000; // 署名の失効（約 60 分）より短く
+// 取得できなかった結果の保持時間。429 や一時的な失敗を 45 分引きずると、
+// 制限が解けたあとも「表示されない」ままになるため短くする。
+const MEDIA_BOARD_FAILED_TTL_MS = 60 * 1000;
 // 外部実測との突き合わせで決めた値。すべて直列（同時 1）で回す。
 //  - API: 約 3 req/秒（Zerex の BASE_RPS=3、gallery-dl の現行実装は待ちなし直列）
 //  - 投稿ページ HTML: 3〜6 秒のランダム待ち（gallery-dl の HTML 時代の wait-min/max）
@@ -394,7 +397,12 @@ function mediaBoardDebug(message, detail) {
             window.__aiMetaViewerAdapterDiagnostics(payload);
         }
         // ページ側のコンソールにも出す（isolated world）。
-        if (mediaBoardDebugSent <= 400) console.log(`[AI Meta Viewer] ${payload.label}`, detail || {});
+        // DevTools でオブジェクトを展開しなくても読めるよう、JSON 文字列でも出す。
+        if (mediaBoardDebugSent <= 400) {
+            let text = '';
+            try { text = JSON.stringify(payload).slice(0, 800); } catch (e) { text = ''; }
+            console.log(`[AI Meta Viewer] ${payload.label}`, text || detail || {});
+        }
     } catch (error) {
         // ログ失敗は本処理に影響させない。
     }
@@ -568,7 +576,9 @@ async function mediaBoardPageFallback(id, md5) {
 }
 
 function mediaBoardCachedFresh(record) {
-    return Boolean(record) && (Date.now() - record.at) < MEDIA_BOARD_ORIGINAL_TTL_MS;
+    if (!record) return false;
+    const ttl = record.failed ? MEDIA_BOARD_FAILED_TTL_MS : MEDIA_BOARD_ORIGINAL_TTL_MS;
+    return (Date.now() - record.at) < ttl;
 }
 
 /** 429 を受けたらその経路を止める。止まっている間は問い合わせない */

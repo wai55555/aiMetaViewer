@@ -616,3 +616,24 @@ test('the adapter asks the extension to stop at animated WebP', () => {
     assert.match(backgroundSource, /skipAnimatedWebp: request\.skipAnimatedWebp === true,/);
     assert.match(backgroundSource, /const skipAnimatedWebp = requestContext\?\.skipAnimatedWebp === true;/);
 });
+
+test('a failed lookup is retried after a minute instead of being stuck for the TTL', async () => {
+    const { adapter, calls, now } = loadAdapters(HOSTS[0], { apiStatus: 500, posts: [] });
+    adapter.resolve(listThumb());
+    await flush();
+    await flush();
+    const afterFirst = calls.length;
+    assert.ok(afterFirst >= 1, 'the lookup was attempted');
+
+    // 失敗直後は再試行しない（同じページで連打しない）。
+    adapter.resolve(listThumb());
+    await flush();
+    assert.equal(calls.length, afterFirst, 'no immediate retry');
+
+    // 60 秒を過ぎたら再試行する（45 分引きずらない）。
+    now.value += 61 * 1000;
+    adapter.resolve(listThumb());
+    await flush();
+    await flush();
+    assert.ok(calls.length > afterFirst, 'retried after the failed-record TTL');
+});

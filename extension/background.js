@@ -2366,7 +2366,9 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
                     safe[key] = value.slice(0, 8).map(item => (typeof item === 'string' ? item.slice(0, 120) : item));
                 }
             }
-            console.log(`[AI Meta Viewer] ${safe.label || 'adapter diagnostics'}`, safe);
+            let text = '';
+            try { text = JSON.stringify(safe).slice(0, 800); } catch (err) { text = ''; }
+            console.log(`[AI Meta Viewer] ${safe.label || 'adapter diagnostics'}`, text || safe);
         } catch (error) {
             // 診断失敗は無視する。
         }
