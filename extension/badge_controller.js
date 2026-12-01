@@ -284,8 +284,25 @@ function hideSiteStatus() {
     }
 }
 
+/**
+ * 待機以外の短い状態（解決中など）を出す。カウントダウンはしない。
+ * 429 の待機表示が出ている間は上書きしない。
+ */
+function showSiteStatusBusy(message) {
+    if (!message) {
+        hideSiteStatus();
+        return;
+    }
+    const element = ensureSiteStatusElement();
+    if (!element) return;
+    clearSiteStatusTimer();
+    element.textContent = message;
+    element.style.opacity = '0.6';
+}
+
 window.__aiMetaViewerSiteStatus = {
     waiting: showSiteStatusWait,
+    busy: showSiteStatusBusy,
     clear: hideSiteStatus,
 };
 

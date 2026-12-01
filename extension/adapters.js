@@ -263,9 +263,15 @@ const MEDIA_BOARD_HOSTS =
     /(^|\.)(?:chan\.sankakucomplex\.com|beta\.sankakucomplex\.com|www\.sankakucomplex\.com|sankaku\.app)$/i;
 const MEDIA_BOARD_API = 'https://sankakuapi.com/v2/posts';
 const MEDIA_BOARD_ORIGINAL_TTL_MS = 45 * 60 * 1000; // 署名の失効（約 60 分）より短く
-// サイトはレート制限が厳しい（実測: 20 req/秒で 429 が返る）。
-// 通常時は 250ms 間隔（2ec6652 と同じ）で回し、429 を受けたときだけ止める。
-const MEDIA_BOARD_MIN_INTERVAL_MS = 250;
+// 外部実測との突き合わせで決めた値。すべて直列（同時 1）で回す。
+//  - API: 約 3 req/秒（Zerex の BASE_RPS=3、gallery-dl の現行実装は待ちなし直列）
+//  - 投稿ページ HTML: 3〜6 秒のランダム待ち（gallery-dl の HTML 時代の wait-min/max）
+//  - ページ側は 5 分で 100 回まで（Hydrus のバースト上限）
+const MEDIA_BOARD_API_INTERVAL_MS = 350;
+const MEDIA_BOARD_PAGE_MIN_DELAY_MS = 3000;
+const MEDIA_BOARD_PAGE_MAX_DELAY_MS = 6000;
+const MEDIA_BOARD_PAGE_BUDGET_MAX = 100;
+const MEDIA_BOARD_PAGE_BUDGET_WINDOW_MS = 5 * 60 * 1000;
 const MEDIA_BOARD_API_BACKOFF_MS = 60 * 1000;
 const MEDIA_BOARD_PAGE_BACKOFF_MS = 2 * 60 * 1000;
 const MEDIA_BOARD_BACKOFF_KEY = 'aiMetaViewerMediaBoardBackoff';
@@ -340,7 +346,7 @@ function mediaBoardApplyBackoff(channel, ms, untilOverride = null) {
     state[channel] = until;
     // 429 が再発するたびに、その経路の間隔を倍々で広げる（最大 8 秒）。
     const penaltyKey = `${channel}Penalty`;
-    const nextPenalty = Math.min(Math.max((Number(state[penaltyKey]) || 0) * 2, 1000), 8000);
+    const nextPenalty = Math.min(Math.max((Number(state[penaltyKey]) || 0) * 2, 1000), 12000);
     state[penaltyKey] = nextPenalty;
     mediaBoardWriteBackoff(state);
     mediaBoardDebug('rate limited', {
@@ -394,8 +400,8 @@ function mediaBoardDebug(message, detail) {
     }
 }
 const mediaBoardPending = new Map();
-let mediaBoardLastRequestAt = 0;
-let mediaBoardChain = Promise.resolve();
+const mediaBoardQueue = { chain: Promise.resolve(), pending: 0 };
+let mediaBoardPageTimestamps = [];
 
 /** 投稿 ID（article の data-id）を読む */
 function mediaBoardPostId(element) {
@@ -486,11 +492,14 @@ async function mediaBoardPageFallback(id, md5) {
     mediaBoardPageFallbackCount += 1;
     const url = `${window.location.origin}/${locale}/posts/${encodeURIComponent(id)}`;
     if (mediaBoardGate('page') > 0) return null;
-    const penalty = mediaBoardPenalty('page');
-    if (penalty > 0) await new Promise(resolve => setTimeout(resolve, penalty));
+    if (!mediaBoardPageBudgetAllows()) {
+        mediaBoardDebug('page budget exhausted', { id, max: MEDIA_BOARD_PAGE_BUDGET_MAX });
+        mediaBoardApplyBackoff('page', MEDIA_BOARD_PAGE_BACKOFF_MS);
+        return null;
+    }
     let response = null;
     try {
-        response = await fetch(url, { credentials: 'same-origin' });
+        response = await mediaBoardRunSerial(() => fetch(url, { credentials: 'same-origin' }), 'page');
     } catch (error) {
         mediaBoardDebug('page fetch failed', { id, error: String(error && error.message || error) });
         return null;
@@ -570,14 +579,56 @@ function mediaBoardGate(channel) {
     return remaining;
 }
 
-/** 連続アクセスを直列化し、最小間隔を空ける（API と投稿ページで共有） */
-function mediaBoardThrottle() {
-    mediaBoardChain = mediaBoardChain.then(async () => {
-        const wait = mediaBoardLastRequestAt + MEDIA_BOARD_MIN_INTERVAL_MS - Date.now();
-        if (wait > 0) await new Promise(resolve => setTimeout(resolve, wait));
-        mediaBoardLastRequestAt = Date.now();
+function mediaBoardSleep(ms) {
+    return new Promise(resolve => setTimeout(resolve, Math.max(0, Math.min(ms, 15000))));
+}
+
+/** 投稿ページの取得量が 5 分で上限に達していないか（Hydrus のバースト上限に倣う） */
+function mediaBoardPageBudgetAllows() {
+    const now = Date.now();
+    mediaBoardPageTimestamps = mediaBoardPageTimestamps.filter(at => now - at < MEDIA_BOARD_PAGE_BUDGET_WINDOW_MS);
+    return mediaBoardPageTimestamps.length < MEDIA_BOARD_PAGE_BUDGET_MAX;
+}
+
+/** 解決待ちの件数を右上に出す（429 の待機表示中は触らない） */
+function mediaBoardUpdateBusyPill() {
+    try {
+        const status = window.__aiMetaViewerSiteStatus;
+        if (!status || typeof status.busy !== 'function') return;
+        if (mediaBoardBackoffRemaining('page') > 0 || mediaBoardBackoffRemaining('api') > 0) return;
+        status.busy(mediaBoardQueue.pending > 0 ? `AI Meta Viewer · resolving originals… (${mediaBoardQueue.pending})` : '');
+    } catch (error) {
+        // 表示の失敗は取得処理に影響させない。
+    }
+}
+
+/**
+ * すべての取得を直列に流す（同時アクセス 1）。
+ * @param {Function} task
+ * @param {'api'|'page'} kind
+ * @returns {Promise<any>}
+ */
+async function mediaBoardRunSerial(task, kind) {
+    mediaBoardQueue.pending += 1;
+    mediaBoardUpdateBusyPill();
+    const run = mediaBoardQueue.chain.then(async () => {
+        let delay = MEDIA_BOARD_API_INTERVAL_MS;
+        if (kind === 'page') {
+            delay = MEDIA_BOARD_PAGE_MIN_DELAY_MS +
+                Math.random() * (MEDIA_BOARD_PAGE_MAX_DELAY_MS - MEDIA_BOARD_PAGE_MIN_DELAY_MS) +
+                mediaBoardPenalty('page');
+            mediaBoardPageTimestamps.push(Date.now());
+        }
+        await mediaBoardSleep(delay);
+        return task();
     });
-    return mediaBoardChain;
+    mediaBoardQueue.chain = run.then(() => undefined, () => undefined);
+    try {
+        return await run;
+    } finally {
+        mediaBoardQueue.pending -= 1;
+        mediaBoardUpdateBusyPill();
+    }
 }
 
 /** 取得完了後に拡張へ再解析を要求する */
@@ -657,14 +708,15 @@ function mediaBoardPrimeListing() {
         const keyset = new URLSearchParams({ tags, limit: String(MEDIA_BOARD_LISTING_LIMIT) });
         if (cursor) keyset.set('next', cursor);
         requests.push({ kind: 'keyset', url: `${MEDIA_BOARD_API}/keyset?${keyset.toString()}` });
+        // page 指定は空配列を返すことがある（実測）ので、keyset が空だったときだけ補助に使う。
         const paged = new URLSearchParams({ tags, page: String(page), limit: String(MEDIA_BOARD_LISTING_LIMIT) });
         requests.push({ kind: 'page', url: `${MEDIA_BOARD_API}?${paged.toString()}` });
 
         for (const request of requests) {
-            await mediaBoardThrottle();
+            if (mediaBoardGate('api') > 0) return;
             let response = null;
             try {
-                response = await fetch(request.url, { credentials: 'omit' });
+                response = await mediaBoardRunSerial(() => fetch(request.url, { credentials: 'omit' }), 'api');
             } catch (error) {
                 mediaBoardDebug('listing fetch failed', { kind: request.kind, error: String(error && error.message || error) });
                 continue;
@@ -686,6 +738,10 @@ function mediaBoardPrimeListing() {
                 continue;
             }
             const posts = Array.isArray(payload) ? payload : (payload?.data || []);
+            if (request.kind === 'page' && posts.length === 0) {
+                mediaBoardDebug('listing page empty', { page });
+                continue;
+            }
             let added = 0;
             for (const post of posts) {
                 const record = mediaBoardRecordFromPost(post);
@@ -744,12 +800,12 @@ function mediaBoardLookup(key, element, md5Hint = '') {
         const primed = mediaBoardCache.get(key);
         if (mediaBoardCachedFresh(primed)) return primed;
         if (mediaBoardGate('api') > 0) return null;
-        await mediaBoardThrottle();
         let response = null;
         try {
-            response = await fetch(`${MEDIA_BOARD_API}?tags=${encodeURIComponent(tag)}&limit=1`, {
-                credentials: 'omit',
-            });
+            response = await mediaBoardRunSerial(
+                () => fetch(`${MEDIA_BOARD_API}?tags=${encodeURIComponent(tag)}&limit=1`, { credentials: 'omit' }),
+                'api'
+            );
         } catch (error) {
             mediaBoardDebug('api fetch failed', { key, error: String(error && error.message || error) });
         }
@@ -778,7 +834,7 @@ function mediaBoardLookup(key, element, md5Hint = '') {
             return null;
         }
         // API が知らない投稿は投稿ページから拾う（ログイン済みのセッションで取得）。
-        await mediaBoardThrottle();
+        // 待ち合わせは mediaBoardPageFallback 内の直列ランナーが行う。
         const fromPage = await mediaBoardPageFallback(postId || '', md5);
         mediaBoardDebug('page fallback result', {
             key,

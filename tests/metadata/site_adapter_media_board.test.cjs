@@ -29,7 +29,12 @@ const HOSTS = [
 const MD5 = 'd4308efcd331eb032d2b36b83e48fced';
 
 function flush() {
-    return new Promise(resolve => setTimeout(resolve, 5));
+    // 直列キュー（待ち → fetch → 後処理）が何段か挟まるので、複数回まわす。
+    let chain = Promise.resolve();
+    for (let i = 0; i < 10; i++) {
+        chain = chain.then(() => new Promise(resolve => setTimeout(resolve, 2)));
+    }
+    return chain;
 }
 
 /** API 応答（実データの形） */
@@ -537,9 +542,7 @@ test('the listing API covers posts without any per-post lookup', async () => {
     const perPost = () => calls.filter(call => decodeURIComponent(call.url).includes('tags=id:')).length;
     const listing = () => calls.filter(call => call.url.includes('limit=100')).length;
 
-    adapter.resolve(listThumb());
-    await flush();
-    await flush();
+    // match() が予備取得を開始するので、先に終わらせる（実機でも数百 ms で終わる）。
     await flush();
 
     // keyset（カーソル）+ ページ指定の 2 本で 1 回分の予備取得。
