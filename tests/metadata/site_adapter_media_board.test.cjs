@@ -417,3 +417,30 @@ test('protocol-relative and relative original links are resolved', async () => {
         assert.match(resolved, /^https:\/\//, 'the result is absolute');
     }
 });
+
+test('the post page budget is per URL, so paged-in listings get their own allowance', async () => {
+    const { adapter, context } = loadAdapters(HOSTS[0], {
+        posts: [],
+        pathname: '/ja/posts?tags=x',
+        pageHtml: '',
+    });
+    // 1 回目で URL が記録される。
+    adapter.resolve(listThumb({ id: 'WarmUpPost01' }));
+    await flush();
+    await flush();
+    assert.equal(vm.runInContext('mediaBoardPageFallbackCount', context), 1);
+
+    // 同じ URL では積み上がる。
+    vm.runInContext('mediaBoardPageFallbackCount = 5', context);
+    adapter.resolve(listThumb({ id: 'SecondPost0001' }));
+    await flush();
+    await flush();
+    assert.equal(vm.runInContext('mediaBoardPageFallbackCount', context), 6);
+
+    // 自動ページ送りで URL が変わったら回数は戻る。
+    context.location.href = 'https://chan.sankakucomplex.com/ja/posts?tags=x&page=2';
+    adapter.resolve(listThumb({ id: 'PagedInPost01' }));
+    await flush();
+    await flush();
+    assert.equal(vm.runInContext('mediaBoardPageFallbackCount', context), 1);
+});

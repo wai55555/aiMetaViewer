@@ -266,9 +266,11 @@ const MEDIA_BOARD_ORIGINAL_TTL_MS = 45 * 60 * 1000; // 署名の失効（約 60 
 const MEDIA_BOARD_MIN_INTERVAL_MS = 250;
 const MEDIA_BOARD_VIDEO_EXT = /\.(?:mp4|m4v|mov|webm|mkv)$/i;
 // API が知らない投稿（ログインでしか見えない等）は投稿ページから原本を拾う。
-// 1 ページあたりの回数を絞り（投稿ページは HTML が重い）、署名付き URL はキャッシュする。
-const MEDIA_BOARD_PAGE_FALLBACK_MAX = 40;
+// 投稿ページは HTML が重いので 1 ページあたりの回数を絞るが、自動ページ送りで
+// 同じ URL のまま項目が増えるサイトがあるため、URL が変わったら回数を戻す。
+const MEDIA_BOARD_PAGE_FALLBACK_MAX = 120;
 let mediaBoardPageFallbackCount = 0;
+let mediaBoardPageFallbackUrl = '';
 
 const mediaBoardCache = new Map();
 let mediaBoardMatchLogged = false;
@@ -370,7 +372,19 @@ function mediaBoardLegacyLocale() {
 async function mediaBoardPageFallback(id, md5) {
     const locale = mediaBoardLegacyLocale();
     if (!id || !locale) return null;
-    if (mediaBoardPageFallbackCount >= MEDIA_BOARD_PAGE_FALLBACK_MAX) return null;
+    const currentUrl = String(window.location.href || '');
+    if (currentUrl !== mediaBoardPageFallbackUrl) {
+        mediaBoardPageFallbackUrl = currentUrl;
+        mediaBoardPageFallbackCount = 0;
+    }
+    if (mediaBoardPageFallbackCount >= MEDIA_BOARD_PAGE_FALLBACK_MAX) {
+        mediaBoardDebug('page fallback budget exhausted', {
+            id,
+            used: mediaBoardPageFallbackCount,
+            max: MEDIA_BOARD_PAGE_FALLBACK_MAX,
+        });
+        return null;
+    }
     mediaBoardPageFallbackCount += 1;
     const url = `${window.location.origin}/${locale}/posts/${encodeURIComponent(id)}`;
     let response = null;
