@@ -547,13 +547,17 @@ function attachBadgeToDirectImage(img, badge) {
         parent.style.position = 'relative';
     }
 
+    // 直接表示では画像が画面より大きいことがあり、画像基準の座標だと
+    // バッジが画面外（負の top）に出てしまう。ビューポート固定の左上に置く。
     const updateBadgeOnDirectImage = () => {
-        badge.style.left = `${img.offsetLeft}px`;
-        badge.style.top = `${img.offsetTop}px`;
+        badge.style.left = '12px';
+        badge.style.top = '12px';
     };
 
+    badge.style.position = 'fixed';
+    badge.classList.add('visible');
     updateBadgeOnDirectImage();
-    parent.appendChild(badge);
+    document.body.appendChild(badge);
 
     if (!img.complete) {
         img.addEventListener('load', updateBadgeOnDirectImage);

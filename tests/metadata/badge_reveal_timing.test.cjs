@@ -174,3 +174,41 @@ test('the site status shows a countdown and clears itself', async () => {
     assert.equal(body.children.length, 0, 'it disappears when the wait ends');
     void timers;
 });
+
+test('a direct-image badge is pinned to the viewport corner and visible', () => {
+    const { context } = loadBadgeController();
+    const body = {
+        children: [],
+        style: {},
+        appendChild(node) { this.children.push(node); node.parentNode = this; node.isConnected = true; return node; },
+        removeChild(node) { const i = this.children.indexOf(node); if (i >= 0) this.children.splice(i, 1); node.parentNode = null; return node; },
+    };
+    context.document.body = body;
+    context.getComputedStyle = () => ({ position: 'static' });
+    context.addEventListener = () => {};
+    context.removeEventListener = () => {};
+
+    const img = {
+        parentElement: body,
+        complete: true,
+        offsetLeft: 320,
+        offsetTop: -120, // 画面より高い画像では画像基準の座標が負になる
+        addEventListener() {},
+        removeEventListener() {},
+    };
+    const badge = {
+        style: {},
+        dataset: {},
+        classList: fakeClassList(),
+        addEventListener() {},
+        setAttribute() {},
+        appendChild() {},
+    };
+    context.attachBadgeToDirectImage(img, badge);
+
+    assert.equal(badge.style.position, 'fixed');
+    assert.equal(badge.style.left, '12px');
+    assert.equal(badge.style.top, '12px');
+    assert.equal(badge.classList.contains('visible'), true, 'the badge must not wait for a hover');
+    assert.equal(body.children.includes(badge), true);
+});
