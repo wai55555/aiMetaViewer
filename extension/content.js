@@ -336,6 +336,11 @@ function logAdapterDiagnostics() {
 loadSettings().then(() => {
     contentSettingsReady = true;
     logAdapterDiagnostics();
+    try {
+        if (window.settings?.debugMode === true) {
+            console.log('[AI Meta Viewer] diagnostics build', 'diag-v2');
+        }
+    } catch (error) { /* ignore */ }
     debugLog('[AI Meta Viewer] Settings loaded:', settings);
 
     // 除外サイトチェック
@@ -833,10 +838,20 @@ async function checkImageMetadata(img, requestOptions = {}) {
                 });
                 const response = await sendMessageToBrave(message);
                 activeImageRequests.delete(img);
-                // 解析が unresolved になった理由を、ページ側のコンソールで読める形で出す。
-                if (response && response.debugUnresolved && window.settings?.debugMode === true) {
+                // file:// は失敗理由が見えにくいので、応答の中身をそのまま出す。
+                if (window.settings?.debugMode === true && url.startsWith('file://')) {
                     try {
-                        console.log('[AI Meta Viewer] file unresolved', JSON.stringify(response.debugUnresolved));
+                        console.log('[AI Meta Viewer] file response', JSON.stringify({
+                            build: 'diag-v2',
+                            success: response?.success === true,
+                            analysisState: response?.analysisState || null,
+                            format: response?.format || null,
+                            parserState: response?.parserState || null,
+                            parserReason: response?.parserReason || null,
+                            reason: response?.reason || null,
+                            diagnostics: response?.diagnostics || null,
+                            debugUnresolved: response?.debugUnresolved || null,
+                        }));
                     } catch (error) { /* 診断の失敗は無視 */ }
                 }
 
@@ -984,6 +999,15 @@ async function checkImageMetadata(img, requestOptions = {}) {
 
     } catch (error) {
         analysisOutcome = 'failure';
+        try {
+            if (window.settings?.debugMode === true && String(src || '').startsWith('file://')) {
+                console.log('[AI Meta Viewer] file analysis threw', JSON.stringify({
+                    build: 'diag-v2',
+                    name: error?.name || null,
+                    message: String(error?.message || error || '').slice(0, 200),
+                }));
+            }
+        } catch (loggingError) { /* ignore */ }
         logContentAnalysisFailure({
             success: false,
             diagnostics: {
