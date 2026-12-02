@@ -373,7 +373,10 @@ function extractExifMetadata(dataValue, options = {}) {
     visited.add(relativeIfdOffset);
 
     const ifdStart = tiffStart + relativeIfdOffset;
-    if (relativeIfdOffset + 2 > declaredLength) return invalid('ifd-count-outside-exif-data');
+    // 範囲外を指すディレクトリポインタは「これ以上無い」と解釈する。
+    // 一部の書き出し実装は next-IFD 欄を省略し、値をその位置に置くため
+    // （その場合ここに来るのは値のバイト列であり、辿る先は存在しない）。
+    if (relativeIfdOffset + 2 > declaredLength) continue;
     if (ifdStart + 2 > data.length) {
       return incomplete('ifd-count-truncated', relativeIfdOffset + 2);
     }
@@ -444,7 +447,8 @@ function extractExifMetadata(dataValue, options = {}) {
 
     const nextIfdOffset = readTiffUint32(data, ifdStart + 2 + entryCount * 12, isLittleEndian);
     if (nextIfdOffset === null) return incomplete('next-ifd-pointer-truncated');
-    if (nextIfdOffset !== 0) queue.push(nextIfdOffset);
+    // 範囲外の次ポインタは壊れた値（値データの重なり）なので辿らない。
+    if (nextIfdOffset !== 0 && nextIfdOffset + 2 <= declaredLength) queue.push(nextIfdOffset);
   }
 
   if (foundIncompleteValue) {

@@ -37,3 +37,37 @@ test('EXIF Software supports both TIFF byte orders', () => {
         assert.equal(metadata.Software, 'ComfyUI');
     }
 });
+
+/*
+ * next-IFD 欄が省略され、値データがその位置に置かれている EXIF（実在する書き出し例）。
+ * 範囲外を指すディレクトリポインタは「終端」として扱い、metadataPartial にしない。
+ */
+test('an EXIF with a missing next-IFD pointer still resolves completely', () => {
+    const { loadParserContext } = require('./phase3_helpers.cjs');
+    const context = loadParserContext();
+
+    // TIFF(BE) / IFD0(1 entry: ExifIFD ptr=26) / ExifIFD(1 entry: UserComment @40)
+    // UserComment の値が next-IFD 欄（offset 40）に重なっている。
+    const comment = Buffer.concat([
+        Buffer.from('UNICODE\u0000', 'latin1'),
+        Buffer.from('Steps: 8, Seed: 1', 'utf16le').swap16(),
+    ]);
+    const valueOffset = 40;
+    const header = Buffer.from([0x4d, 0x4d, 0x00, 0x2a, 0x00, 0x00, 0x00, 0x08]);
+    const ifd0 = Buffer.from([0x00, 0x01, 0x87, 0x69, 0x00, 0x04, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x1a, 0x00, 0x00, 0x00, 0x00]);
+    const exifIfd = Buffer.alloc(2 + 12);
+    exifIfd.writeUInt16BE(1, 0);
+    exifIfd.writeUInt16BE(0x9286, 2);            // UserComment
+    exifIfd.writeUInt16BE(7, 4);                 // UNDEFINED
+    exifIfd.writeUInt32BE(comment.length, 6);
+    exifIfd.writeUInt32BE(valueOffset, 10);
+    const payload = Buffer.concat([header, ifd0, exifIfd, comment]);
+
+    const result = context.extractExifPayload(new Uint8Array(payload), {
+        allowExifPrefix: true,
+        declaredLength: payload.length,
+    });
+    assert.equal(result.parserState, 'resolved');
+    assert.equal(result.metadataPartial, undefined, 'a bogus next-IFD pointer is not truncation');
+    assert.match(String(result.parameters || ''), /Steps: 8/);
+});
