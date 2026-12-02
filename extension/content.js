@@ -772,6 +772,9 @@ async function checkImageMetadata(img, requestOptions = {}) {
                 if (response?.metadataPartial === true || response?.metadata?.metadataPartial === true) {
                     return 'unresolved';
                 }
+                // 追補5 A': 画素 LSB の署名だけを確認できた PNG は、通常メタデータが
+                // 無くてもバッジを出す（全文抽出はモーダルでオンデマンド）。
+                if (response?.stealthCandidate === true) return 'resolved';
                 return hasMetadata ? 'resolved' : 'failure';
             }
             if (explicitState === 'confirmed-empty') {
@@ -786,6 +789,7 @@ async function checkImageMetadata(img, requestOptions = {}) {
         // analysisState をまだ返さない既存 HTTP 応答との後方互換分類。
         if (response?.success === true && response.metadata && typeof response.metadata === 'object') {
             if (response.metadataPartial === true || response.metadata.metadataPartial === true) return 'unresolved';
+            if (response.stealthCandidate === true) return 'resolved';
             return Object.keys(response.metadata).length > 0 ? 'resolved' : 'confirmed-empty';
         }
         return 'failure';

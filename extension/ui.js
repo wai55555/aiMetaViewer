@@ -14,6 +14,15 @@ if (window.__aiMetaViewerAbortUiModule === true) {
 }
 
 /**
+ * 表示ゲートの分類器（metadata_classifier.js）。原則2 の3層分類はここが唯一の正。
+ * 読み込まれていない場合だけ null を返し、呼び出し側は従来判定へ退避する。
+ * @returns {Object|null}
+ */
+function metadataClassifier() {
+    return (typeof window !== 'undefined' && window.MetadataClassifier) || null;
+}
+
+/**
  * バッジ要素を作成
  * @param {boolean} isLoading - 初期状態がローディングかどうか
  * @returns {HTMLElement} - バッジ要素
@@ -177,6 +186,12 @@ function detectGenerator(metadata) {
     // InvokeAI / SwarmUI JSON carriers
     if (source.invokeai_metadata || source['sd-metadata']) return 'InvokeAI';
     if (source.sui_image_params) return 'SwarmUI';
+    // 追補2: 担体（Comment／Description）に入った記録形 JSON からも帰属する。
+    for (const carrier of [source.Comment, source.Description]) {
+        if (typeof carrier !== 'string' || carrier.indexOf('"') < 0) continue;
+        if (/"(?:sui_image_params|comfyui)"\s*:/i.test(carrier)) return 'SwarmUI';
+        if (/"(?:invokeai_metadata|sd-metadata)"\s*:/i.test(carrier)) return 'InvokeAI';
+    }
     // SwarmUI writes its JSON to the PNG tEXt `parameters` chunk in real
     // exports. Keep the generic carrier intact, but interpret the nested
     // record when no dedicated key was produced by the parser.
@@ -197,8 +212,14 @@ function detectGenerator(metadata) {
         }
     }
 
-    // Stable Diffusion WebUI (デフォルト)
-    return 'Stable Diffusion WebUI';
+    // Stable Diffusion WebUI 系。ここは「根拠がある場合だけ帰属を名乗る」
+    // （REQ-G5）。A1111 の本文（Negative prompt: / Steps:）を持つ parameters が
+    // あるときだけ名乗り、根拠が無ければ空文字を返す（既定帰属をしない）。
+    if (typeof source.parameters === 'string' &&
+        /(?:Negative prompt:|(?:^|\n)\s*Steps:\s*\d)/.test(source.parameters)) {
+        return 'Stable Diffusion WebUI';
+    }
+    return '';
 }
 
 /**
@@ -700,6 +721,59 @@ function buildSwarmUiGrid(source) {
 }
 
 /**
+ * 値が ComfyUI のグラフ形か（形だけの軽い判定。パースはしない）。
+ * 経路判定は毎回の表示で走るため、巨大な workflow を抱えたまま
+ * normalizeGraph を呼ばない。実際の解釈は summarize() が行う。
+ * @param {*} value
+ * @returns {boolean}
+ */
+function looksLikeGraphPayload(value) {
+    if (value && typeof value === 'object') {
+        if (Array.isArray(value.nodes)) return true;
+        for (const key of Object.keys(value)) {
+            const node = value[key];
+            if (node && typeof node === 'object' && !Array.isArray(node) &&
+                (node.class_type || node.inputs)) return true;
+        }
+        return false;
+    }
+    if (typeof value !== 'string') return false;
+    if (value.trimStart()[0] !== '{') return false;
+    return /"(?:class_type|nodes|links)"\s*:/.test(value);
+}
+
+/**
+ * 解釈経路を決める（REQ-L1）。
+ *
+ * 生成元ラベル（Tensor.art、SwarmUI 等）で経路を決めない。値の形で
+ * 「グラフとして解釈できるか」「プラットフォーム記録か」を先に判定し、
+ * ラベルは帰属表示にだけ使う。
+ * @param {Object} source - 生のメタデータ
+ * @param {string} generatorName - detectGenerator の結果
+ * @returns {string} - 'comfyui' | 'invokeai' | 'swarmui' | 'other'
+ */
+function metadataRoute(source, generatorName) {
+    const parametersText = typeof source.parameters === 'string' ? source.parameters.trim() : '';
+    const structuredParameters = parametersText !== '' && /^[{[]/.test(parametersText);
+    if (looksLikeGraphPayload(source.prompt)) return 'comfyui';
+    if (Boolean(source.workflow)) return 'comfyui';
+    // `parameters` に入ったグラフも同じ解釈段へ合流させる（REQ-C1）。
+    if (structuredParameters && looksLikeGraphPayload(parametersText)) return 'comfyui';
+    // プラットフォーム記録（形で判定する。REQ-C3）。
+    if (typeof window.ComfyUIParser?.parsePlatformRecord === 'function') {
+        // 追補2: 動画の Comment／Description 担体にも形解釈を適用する。
+        for (const value of [source.generation_data, source.extraMetadata, source.Comment, source.Description]) {
+            if (window.ComfyUIParser.parsePlatformRecord(value)) return 'comfyui';
+        }
+    } else if (source.generation_data || source.extraMetadata) {
+        return 'comfyui';
+    }
+    if (generatorName === 'InvokeAI') return 'invokeai';
+    if (generatorName === 'SwarmUI') return 'swarmui';
+    return 'other';
+}
+
+/**
  * parseMetadataToTabs() を置き換える純粋なセクションモデル構築関数。
  * @param {Object|null} metadata - 生のメタデータ
  * @returns {Array<Object>} - 表示セクション
@@ -710,25 +784,31 @@ function buildSectionsInternal(metadata) {
     const hasNovelAIComment = Boolean(source.Comment);
     const generatorName = hasNovelAIComment ? 'NovelAI' : detectGenerator(source);
     const sections = [];
-
-    const isA1111Family = ['A1111', 'Civitai', 'Forge', 'Stable Diffusion WebUI']
-        .includes(generatorName);
-    if (isA1111Family && (typeof source.parameters === 'string' || source.parameters_settings)) {
+    const parametersText = typeof source.parameters === 'string' ? source.parameters.trim() : '';
+    const structuredParameters = parametersText !== '' && /^[{[]/.test(parametersText);
+    // `parameters` は A1111 の担体。本文がグラフ／JSON でなければ従来どおり
+    // A1111 経路で読む（設定行の有無は問わない）。構造を持つ値はグラフ解釈段へ
+    // 回す（REQ-C1）。
+    const route = metadataRoute(source, generatorName);
+    if (route === 'other' && !structuredParameters &&
+        (parametersText !== '' || source.parameters_settings)) {
         return buildA1111Sections(source);
     }
 
-    if (generatorName === 'InvokeAI') {
+    if (route === 'invokeai') {
         return buildInvokeAiSections(source);
     }
-    if (generatorName === 'SwarmUI') {
+    if (route === 'swarmui') {
         return buildSwarmUiSections(source);
     }
 
-    const isComfyMetadata = generatorName === 'ComfyUI';
-    const isDescriptionFallback = generatorName.startsWith('Midjourney') ||
-        generatorName === 'Tensor.art' ||
-        (!source.Comment && !isComfyMetadata &&
-            (source.Description || source.prompt) && !generatorName.startsWith('NovelAI'));
+    const isComfyMetadata = route === 'comfyui';
+    // 説明文フォールバックは、グラフもプラットフォーム記録も無い場合だけ。
+    const isDescriptionFallback = !isComfyMetadata && (
+        generatorName.startsWith('Midjourney') ||
+        (!source.Comment && (source.Description || source.prompt) &&
+            !generatorName.startsWith('NovelAI'))
+    );
     if (isDescriptionFallback) {
         return buildDescriptionSections(source, generatorName);
     }
@@ -754,6 +834,15 @@ function buildSectionsInternal(metadata) {
             dataFields: []
         }));
 
+        // (B) プラットフォーム記録が正になった場合は、由来を明示する（REQ-C2）。
+        if (summary.platform) {
+            sections.push(createSectionModel(
+                'comfyRecordOrigin', 'Prompt Source', 'settings', true,
+                `The prompts below come from the ${summary.platform.source} record, `
+                + 'not from the graph. The graph itself is kept in the raw sections below.',
+                { editable: false, highlight: true }
+            ));
+        }
         if (summary.positive.length > 0) {
             sections.push(createSectionModel(
                 'comfySummaryPositive', 'Positive Prompt Summary', 'positive', true, '',
@@ -1119,7 +1208,14 @@ function buildGridInternal(metadata) {
     const source = metadata && typeof metadata === 'object' ? { ...metadata } : {};
     delete source.__debugDetection;
     const generatorName = source.Comment ? 'NovelAI' : detectGenerator(source);
-    if (['A1111', 'Civitai', 'Forge', 'Stable Diffusion WebUI'].includes(generatorName)) {
+    const route = metadataRoute(source, generatorName);
+    // A1111 の担体（グラフでも JSON でもない parameters／parameters_settings）は
+    // 生成元が名乗れなくても A1111 として読む。
+    const parametersText = typeof source.parameters === 'string' ? source.parameters.trim() : '';
+    const a1111Carrier = route === 'other' && !/^[{[]/.test(parametersText) &&
+        (parametersText !== '' || Boolean(source.parameters_settings));
+    if (route === 'other' &&
+        (['A1111', 'Civitai', 'Forge', 'Stable Diffusion WebUI'].includes(generatorName) || a1111Carrier)) {
         const parameters = typeof source.parameters === 'string' && source.parameters.includes('Steps:')
             ? source.parameters
             : source.parameters_settings;
@@ -1134,13 +1230,13 @@ function buildGridInternal(metadata) {
             : source.parameters_settings;
         return parseA1111Grid(parameters);
     }
-    if (generatorName === 'InvokeAI') {
+    if (route === 'invokeai') {
         return buildInvokeAiGrid(source);
     }
-    if (generatorName === 'SwarmUI') {
+    if (route === 'swarmui') {
         return buildSwarmUiGrid(source);
     }
-    if (generatorName === 'ComfyUI' || source.prompt || source.workflow || source.generation_data) {
+    if (route === 'comfyui') {
         const normalized = window.ComfyUIParser?.summarize(source);
         if (normalized?.grid?.length) return normalized.grid;
         return buildComfyGrid(source.prompt);
@@ -1974,8 +2070,16 @@ function createStealthSection(imageUrl, metadata) {
             return;
         }
         showSection();
-        setStatus('This image already has metadata, so the pixel LSBs were not scanned. '
-            + 'Scanning reads the image again and can take a moment for large PNGs.');
+        // REQ-G6: 「既にメタデータがあるので走査しなかった」と言えるのは、
+        // 生成系キーを持つ場合だけ。来歴・日時だけなら空の画像と同じ導線にする。
+        const classifier = metadataClassifier();
+        const hasGenerationCarrier = classifier && typeof classifier.hasStealthGenerationCarrier === 'function'
+            ? classifier.hasStealthGenerationCarrier(metadata)
+            : true;
+        setStatus(hasGenerationCarrier
+            ? 'This image already has metadata, so the pixel LSBs were not scanned. '
+                + 'Scanning reads the image again and can take a moment for large PNGs.'
+            : 'Scanning reads the image again and can take a moment for large PNGs.');
         const button = createTrigger('Check stealth metadata');
         button.setAttribute('data-tooltip', 'Scan pixel LSBs for stealth_pnginfo (extra read, no cache write)');
         button.onclick = async event => {
@@ -2014,6 +2118,87 @@ function createStealthSection(imageUrl, metadata) {
     startProbe();
 
     return { section, mount };
+}
+
+// ---------------------------------------------------------------------------
+// 表示描画の上限（文書2）
+//
+// 巨大なメタデータ（Base64 の埋め込み画像を含む ComfyUI workflow 等）を
+// 「全文・折り返しあり」で DOM に入れるとレイアウトが破綻する。データは捨てず、
+// **描画する量にだけ上限を設ける**。完全なデータはコピー／保存の経路
+// （元文字列）で担保する。
+//
+// 対象は raw 系だけではなく、すべてのセクションが通る共通の描画経路
+// （createTextArea → buildSectionDisplayText）。
+// ---------------------------------------------------------------------------
+
+/** 1セクションあたりに DOM へ入れる最大文字数。 */
+const SECTION_TEXT_RENDER_LIMIT = 65536;
+
+/** 空白なしの連続トークンを表示上省略する閾値。 */
+const LONG_TOKEN_RENDER_LIMIT = 2000;
+
+/** 省略時に残す先頭と末尾の文字数。 */
+const LONG_TOKEN_HEAD = 128;
+const LONG_TOKEN_TAIL = 64;
+
+/**
+ * 上限を超える本文を切り詰め、理由と全文の入手方法を末尾に付ける。
+ * @param {string} text - 元の本文
+ * @returns {{text:string, truncated:boolean, originalLength:number}}
+ */
+function limitSectionText(text) {
+    const source = typeof text === 'string' ? text : '';
+    if (source.length <= SECTION_TEXT_RENDER_LIMIT) {
+        return { text: source, truncated: false, originalLength: source.length };
+    }
+    return {
+        text: source.slice(0, SECTION_TEXT_RENDER_LIMIT),
+        truncated: true,
+        originalLength: source.length,
+    };
+}
+
+/**
+ * 空白なしの長大トークン（Base64 の埋め込み画像等）を先頭・末尾＋長さの
+ * 注記へ置き換える。表示専用の変換で、保持している元データは変えない。
+ * @param {string} text
+ * @returns {{text:string, elided:number}}
+ */
+function elideLongTokens(text) {
+    const source = typeof text === 'string' ? text : '';
+    if (source.length <= LONG_TOKEN_RENDER_LIMIT) return { text: source, elided: 0 };
+    let elided = 0;
+    const elidedText = source.replace(/\S{2001,}/g, token => {
+        elided += 1;
+        const head = token.slice(0, LONG_TOKEN_HEAD);
+        const tail = token.slice(token.length - LONG_TOKEN_TAIL);
+        return `${head}…[${token.length} characters]…${tail}`;
+    });
+    return { text: elidedText, elided };
+}
+
+/**
+ * セクション本文を DOM へ入れる形に整える（共通の描画経路）。
+ * 負例コストを増やさないため、行うのは文字列長の判定とトークン走査だけ。
+ * @param {*} text - 元の本文（文字列以外は表示用文字列へ変換）
+ * @returns {string} - 描画用テキスト
+ */
+function buildSectionDisplayText(text) {
+    const source = typeof text === 'string' ? text : toDisplayText(text);
+    if (!source) return '';
+    const limited = limitSectionText(source);
+    const elided = elideLongTokens(limited.text);
+    const notes = [];
+    if (limited.truncated) {
+        notes.push(`[display limited: showing the first ${SECTION_TEXT_RENDER_LIMIT} of `
+            + `${limited.originalLength} characters — use Copy or Save to get the full text]`);
+    }
+    if (elided.elided > 0) {
+        notes.push(`[display shortened: ${elided.elided} long token(s) over ${LONG_TOKEN_RENDER_LIMIT} `
+            + 'characters — use Copy or Save to get the full text]');
+    }
+    return notes.length > 0 ? `${elided.text}\n\n${notes.join('\n')}` : elided.text;
 }
 
 async function createModal(metadata, imageUrl = null, options = {}) {
@@ -2071,7 +2256,9 @@ async function createModal(metadata, imageUrl = null, options = {}) {
     const header = document.createElement('div');
     header.className = 'ai-meta-modal-header';
     const title = document.createElement('h2');
-    title.textContent = `${mediaType === 'video' ? 'Video' : 'Image'} Metadata - ${generatorName}`;
+    // 帰属は根拠がある場合だけ名乗る（REQ-G5）。空なら種別だけを出す。
+    const titleSuffix = generatorName ? ` - ${generatorName}` : '';
+    title.textContent = `${mediaType === 'video' ? 'Video' : 'Image'} Metadata${titleSuffix}`;
     const closeBtn = document.createElement('button');
     closeBtn.className = 'ai-meta-close-btn';
     closeBtn.textContent = '×';
@@ -2176,18 +2363,38 @@ async function createModal(metadata, imageUrl = null, options = {}) {
         if (cursor < text.length) target.appendChild(document.createTextNode(text.substring(cursor)));
     };
 
-    const createTextArea = (text, dataFields, highlight = false, sectionEditable = true) => {
+    const createTextArea = (text, dataFields, highlight = false, sectionEditable = true, isRaw = false) => {
         const area = document.createElement('div');
         area.className = 'ai-meta-text-area';
-        const displayText = toDisplayText(text);
+        // 元データはそのまま保持し、描画だけを上限つきの形に整える。
+        const sourceText = toDisplayText(text);
+        const displayText = buildSectionDisplayText(sourceText);
+        area.aiMetaSourceText = sourceText;
+        if (isRaw) area.classList.add('ai-meta-text-area-raw');
         if (highlight && displayText) appendHighlightedText(area, displayText);
         else area.textContent = displayText || 'None';
         if (!displayText) area.classList.add('empty');
         if (Array.isArray(dataFields) && dataFields.length > 0) {
             area.setAttribute('data-field', dataFields.join(','));
         }
-        if (editingEnabled && sectionEditable) area.contentEditable = 'true';
+        if (editingEnabled && sectionEditable) {
+            area.contentEditable = 'true';
+            // 利用者が本文を書き換えた場合だけ、コピーも編集後の本文に従う。
+            area.addEventListener('input', () => { area.aiMetaEdited = true; });
+        }
         return area;
+    };
+
+    /**
+     * コピー用の本文。描画用に切り詰めた DOM ではなく、保持している元文字列を返す
+     * （文書2 3.3）。編集された場合だけ編集後の本文を使う。
+     * @param {HTMLElement} area
+     * @returns {string}
+     */
+    const readCopyText = area => {
+        if (!area) return '';
+        if (area.aiMetaEdited === true) return readAreaText(area);
+        return typeof area.aiMetaSourceText === 'string' ? area.aiMetaSourceText : readAreaText(area);
     };
 
     const renderSection = sectionModelItem => {
@@ -2243,7 +2450,7 @@ async function createModal(metadata, imageUrl = null, options = {}) {
         copyBtn.addEventListener('click', event => {
             event.stopPropagation();
             const areas = Array.from(section.querySelectorAll('.ai-meta-text-area'));
-            copyToClipboard(areas.map(readAreaText).join('\n'), copyBtn);
+            copyToClipboard(areas.map(readCopyText).join('\n'), copyBtn);
         });
         sectionHeader.appendChild(copyBtn);
 
@@ -2257,7 +2464,13 @@ async function createModal(metadata, imageUrl = null, options = {}) {
                 childLabel.className = 'ai-meta-char-label';
                 childLabel.textContent = child.label;
                 block.appendChild(childLabel);
-                block.appendChild(createTextArea(child.text, child.dataFields, false, sectionModelItem.editable !== false));
+                block.appendChild(createTextArea(
+                    child.text,
+                    child.dataFields,
+                    false,
+                    sectionModelItem.editable !== false,
+                    sectionModelItem.kind === 'raw'
+                ));
                 body.appendChild(block);
             });
         } else {
@@ -2265,7 +2478,8 @@ async function createModal(metadata, imageUrl = null, options = {}) {
                 sectionModelItem.text,
                 sectionModelItem.dataFields,
                 sectionModelItem.highlight,
-                sectionModelItem.editable !== false
+                sectionModelItem.editable !== false,
+                sectionModelItem.kind === 'raw'
             ));
         }
         section.appendChild(sectionHeader);
@@ -2436,7 +2650,7 @@ async function createModal(metadata, imageUrl = null, options = {}) {
         const text = Array.from(content.querySelectorAll('.ai-meta-section:not(.ai-meta-grid)')).map(section => {
             const label = section.querySelector('.ai-meta-section-label');
             const areas = Array.from(section.querySelectorAll('.ai-meta-text-area'));
-            return `${label ? label.textContent : ''}:\n${areas.map(readAreaText).join('\n')}`;
+            return `${label ? label.textContent : ''}:\n${areas.map(readCopyText).join('\n')}`;
         }).join('\n\n');
         copyToClipboard(text.trim(), copyAllBtn);
     };
@@ -3109,6 +3323,9 @@ async function checkMetadataForElement(el) {
                 if (response?.metadataPartial === true || response?.metadata?.metadataPartial === true) {
                     return 'unresolved';
                 }
+                // 追補5 A': 画素 LSB の署名だけを確認できた PNG は、通常メタデータが
+                // 無くてもバッジを出す（全文抽出はモーダルでオンデマンド）。
+                if (response?.stealthCandidate === true) return 'resolved';
                 return hasMetadata ? 'resolved' : 'failure';
             }
             if (explicitState === 'confirmed-empty') {
@@ -3122,6 +3339,7 @@ async function checkMetadataForElement(el) {
         }
         if (response?.success === true && response.metadata && typeof response.metadata === 'object') {
             if (response.metadataPartial === true || response.metadata.metadataPartial === true) return 'unresolved';
+            if (response.stealthCandidate === true) return 'resolved';
             return Object.keys(response.metadata).length > 0 ? 'resolved' : 'confirmed-empty';
         }
         return 'failure';
@@ -3506,6 +3724,16 @@ window.createDownloaderModal = createDownloaderModal;
 window.detectGenerator = detectGenerator;
 window.buildSections = buildSections;
 window.buildGrid = buildGrid;
+// 文書2 の描画上限。値を1か所に定義し、テストから参照できる形にする。
+window.AI_META_RENDER_LIMITS = Object.freeze({
+    sectionText: SECTION_TEXT_RENDER_LIMIT,
+    longToken: LONG_TOKEN_RENDER_LIMIT,
+    longTokenHead: LONG_TOKEN_HEAD,
+    longTokenTail: LONG_TOKEN_TAIL,
+});
+window.buildSectionDisplayText = buildSectionDisplayText;
+window.limitSectionText = limitSectionText;
+window.elideLongTokens = elideLongTokens;
 window.buildComfyJsonExports = buildComfyJsonExports;
 window.exportFileStem = exportFileStem;
 window.describeExportSite = describeExportSite;

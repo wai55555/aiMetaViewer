@@ -505,6 +505,10 @@
     }
 
     const STEALTH_INFLATE_CHUNK_SIZE = 16 * 1024;
+    // 署名プローブ（追補5 A'）。ヘッド範囲にある IDAT の先頭だけを対象にする。
+    const PROBE_MAX_COMPRESSED_BYTES = 512 * 1024;
+    const PROBE_INFLATE_CHUNK_SIZE = 8 * 1024;
+    const PROBE_MAX_CHUNKS = 4096;
 
     function inflateStealthPayload(bytes, offset) {
         if (!hasPako()) throw new PngScannerDependencyError('PNG scanner requires pako.Inflate for gzip Stealth payload.');
@@ -537,6 +541,183 @@
             cursor += part.length;
         }
         return output;
+    }
+
+    /**
+     * ヘッド範囲にある IDAT の先頭だけを集める（追加取得はしない）。
+     * @param {Uint8Array} bytes
+     * @returns {Array<Uint8Array>}
+     */
+    function collectIdatPrefixParts(bytes) {
+        const parts = [];
+        let collected = 0;
+        let offset = PNG_SIGNATURE_LENGTH;
+        let chunks = 0;
+        while (offset + 8 <= bytes.length) {
+            if (++chunks > PROBE_MAX_CHUNKS) break;
+            const size = readUint32(bytes, offset);
+            const type = ascii(bytes.subarray(offset + 4, offset + 8));
+            const payloadStart = offset + 8;
+            if (type === CHUNK_IDAT) {
+                const available = Math.min(size, Math.max(0, bytes.length - payloadStart));
+                if (available > 0) {
+                    parts.push(bytes.subarray(payloadStart, payloadStart + available));
+                    collected += available;
+                }
+                // ヘッドが IDAT の途中で切れている場合は、そこまでで判定する。
+                if (available < size) break;
+                if (collected >= PROBE_MAX_COMPRESSED_BYTES) break;
+            } else if (type === CHUNK_IEND) {
+                break;
+            }
+            const next = payloadStart + size + CHUNK_CRC_BYTES;
+            if (!Number.isSafeInteger(next) || next <= offset) break;
+            offset = next;
+        }
+        return parts;
+    }
+
+    /**
+     * IDAT の先頭を、必要な行数分だけ展開する。
+     * @param {Array<Uint8Array>} parts
+     * @param {number} targetBytes
+     * @returns {Uint8Array|null} - 足りなければ null（判定不能）
+     */
+    function inflatePrefixRows(parts, targetBytes) {
+        if (!hasPako() || targetBytes <= 0) return null;
+        const output = new Uint8Array(targetBytes);
+        let written = 0;
+        const inflator = new globalObject.pako.Inflate({ chunkSize: PROBE_INFLATE_CHUNK_SIZE });
+        inflator.onData = (chunk) => {
+            if (written >= targetBytes) return;
+            const part = chunk instanceof Uint8Array ? chunk : new Uint8Array(chunk);
+            const take = Math.min(part.length, targetBytes - written);
+            output.set(part.subarray(0, take), written);
+            written += take;
+        };
+        for (const part of parts) {
+            try {
+                inflator.push(part, false);
+            } catch (_) {
+                break;
+            }
+            if (inflator.err) break;
+            if (written >= targetBytes) break;
+        }
+        return written >= targetBytes ? output : null;
+    }
+
+    /**
+     * 展開済みの先頭行をフィルタ解除する。
+     * @param {Uint8Array} decoded
+     * @param {Object} layout
+     * @param {number} rows
+     * @returns {Array<Uint8Array>|null}
+     */
+    function unfilterPrefixRows(decoded, layout, rows) {
+        const rowBytes = layout.rowBytes;
+        const bpp = layout.bytesPerPixel;
+        const scanlineLength = rowBytes + 1;
+        if (decoded.length < rows * scanlineLength) return null;
+        const result = [];
+        let previous = new Uint8Array(rowBytes);
+        for (let y = 0; y < rows; y += 1) {
+            const start = y * scanlineLength;
+            const filterType = decoded[start];
+            if (!PNG_FILTER_TYPES.includes(filterType)) return null;
+            const current = new Uint8Array(rowBytes);
+            for (let index = 0; index < rowBytes; index += 1) {
+                const raw = decoded[start + 1 + index];
+                const left = index >= bpp ? current[index - bpp] : 0;
+                const above = previous[index];
+                const upperLeft = index >= bpp ? previous[index - bpp] : 0;
+                let value = raw;
+                if (filterType === 1) value = (raw + left) & 0xFF;
+                else if (filterType === 2) value = (raw + above) & 0xFF;
+                else if (filterType === 3) value = (raw + Math.floor((left + above) / 2)) & 0xFF;
+                else if (filterType === 4) value = (raw + paeth(left, above, upperLeft)) & 0xFF;
+                current[index] = value;
+            }
+            result.push(current);
+            previous = current;
+        }
+        return result;
+    }
+
+    /**
+     * 画素 LSB の stealth 署名だけを、既に取得済みのバイトから確認する（追補5 A'）。
+     *
+     * 全文抽出はしない。IDAT の先頭を署名＋長さフィールドのビットが揃う行数まで
+     * 部分展開し、署名（stealth_pnginfo／stealth_pngcomp）と長さフィールドの
+     * 妥当性だけを見る。判定できない場合は null を返し、呼び出し側は何もしない
+     * （UI に痕跡を残さない）。
+     *
+     * 対象は alpha を持つ非インターレース PNG に限る（抽出側の対応範囲に合わせる）。
+     *
+     * @param {ArrayBuffer|Uint8Array} input - 取得済みのヘッド範囲
+     * @returns {{matched:boolean, signature:string, compressed:boolean, bitLength:number}|null}
+     */
+    function probeStealthSignature(input) {
+        let bytes;
+        try {
+            bytes = toUint8Array(input);
+        } catch (error) {
+            return null;
+        }
+        if (bytes.length < PNG_SIGNATURE_LENGTH + 8 + IHDR_DATA_LENGTH) return null;
+        for (let index = 0; index < PNG_SIGNATURE_LENGTH; index += 1) {
+            if (bytes[index] !== PNG_SIGNATURE[index]) return null;
+        }
+        if (ascii(bytes.subarray(PNG_SIGNATURE_LENGTH + 4, PNG_SIGNATURE_LENGTH + 8)) !== CHUNK_IHDR) return null;
+        const ihdr = PNG_SIGNATURE_LENGTH + 8;
+        const width = readUint32(bytes, ihdr);
+        const height = readUint32(bytes, ihdr + 4);
+        const bitDepth = bytes[ihdr + 8];
+        const colorType = bytes[ihdr + 9];
+        const interlace = bytes[ihdr + 12];
+        if (interlace !== 0) return null;
+        if (colorType !== 4 && colorType !== 6) return null;
+        if (width === 0 || height === 0 || width > MAX_PNG_DIMENSION || height > MAX_PNG_DIMENSION) return null;
+        const layoutBase = LAYOUTS[`${colorType}:${bitDepth}`];
+        if (!layoutBase) return null;
+        const rowBytes = width * layoutBase.bytesPerPixel;
+        if (!Number.isSafeInteger(rowBytes) || rowBytes > MAX_ROW_BYTES) return null;
+        if (width * height > MAX_STEALTH_PIXELS) return null;
+        const layout = { ...layoutBase, width, height, rowBytes };
+
+        const parts = collectIdatPrefixParts(bytes);
+        if (parts.length === 0) return null;
+        const rowsNeeded = Math.min(height, MAX_STEALTH_HEADER_ROWS, STEALTH_HEADER_BITS);
+        const decoded = inflatePrefixRows(parts, rowsNeeded * (rowBytes + 1));
+        if (!decoded) return null;
+        const rows = unfilterPrefixRows(decoded, layout, rowsNeeded);
+        if (!rows) return null;
+
+        const header = new Uint8Array(Math.ceil(STEALTH_HEADER_BITS / 8));
+        const alphaOffset = layout.offsets[layout.offsets.length - 1];
+        const stride = layout.pixelStride;
+        for (let bit = 0; bit < STEALTH_HEADER_BITS; bit += 1) {
+            const y = bit % height;
+            const x = Math.floor(bit / height);
+            if (y >= rows.length || x >= width) return null;
+            const value = rows[y][x * stride + alphaOffset] & 1;
+            if (value) header[bit >>> 3] |= 1 << (7 - (bit & 7));
+        }
+        const signature = ascii(header.subarray(0, STEALTH_SIGNATURE_BITS / 8));
+        const signatureInfo = STEALTH_SIGNATURES[signature];
+        if (!signatureInfo || signatureInfo.mode !== 'Alpha') return null;
+        const bitLength = readUint32(header, STEALTH_SIGNATURE_BITS / 8);
+        // 長さフィールドの妥当性（バイト境界・上限・画素範囲）。
+        if ((bitLength & 7) !== 0) return null;
+        const byteLimit = signatureInfo.compressed ? MAX_STEALTH_COMPRESSED_BYTES : MAX_STEALTH_METADATA_BYTES;
+        if (bitLength > byteLimit * 8) return null;
+        if (STEALTH_HEADER_BITS + bitLength > width * height) return null;
+        return {
+            matched: true,
+            signature,
+            compressed: signatureInfo.compressed,
+            bitLength,
+        };
     }
 
     function decodeStealthCandidate(candidate, collector, offset) {
@@ -1447,8 +1628,16 @@
         }
 
         hasStealthSuppressingMetadata() {
-            return !this.debugEnabled && !this.forceStealth &&
-                Object.keys(this.metadata).some(key => key !== 'Software');
+            if (this.debugEnabled || this.forceStealth) return false;
+            const keys = Object.keys(this.metadata);
+            if (keys.length === 0) return false;
+            // U-5 / REQ-G6: 抑制は生成系キーに限る。Software・来歴・日時の
+            // 存在では抑制しない（分類は metadata_classifier.js が正）。
+            const classifier = globalObject.MetadataClassifier;
+            if (classifier && typeof classifier.hasStealthGenerationCarrier === 'function') {
+                return classifier.hasStealthGenerationCarrier(this.metadata);
+            }
+            return keys.some(key => key !== 'Software');
         }
 
         suppressStealthForNormalMetadata() {
@@ -1766,8 +1955,14 @@
             }
             if (!this.iendSeen) return { status: STATUS_INVALID, reason: 'truncated', diagnostics };
             const metadataKeys = Object.keys(this.metadata);
-            const hasNonSoftwareMetadata = metadataKeys.some(key => key !== 'Software');
-            if (hasNonSoftwareMetadata) {
+            // U-5 / REQ-G6 と同じ述語で優先を決める。来歴・日時だけの画像では
+            // 通常メタデータを優先せず、画素から回収した Stealth を返す。
+            const hasGenerationCarrier = metadataKeys.length > 0 && (
+                globalObject.MetadataClassifier
+                    ? globalObject.MetadataClassifier.hasStealthGenerationCarrier(this.metadata)
+                    : metadataKeys.some(key => key !== 'Software')
+            );
+            if (hasGenerationCarrier) {
                 let metadata = this.metadata;
                 if (this.debugEnabled && this.stealthResult) {
                     metadata = Object.assign(Object.create(null), this.metadata);
@@ -1960,6 +2155,8 @@
 
     globalObject.scanPngMetadataBuffer = scanPngMetadataBuffer;
     globalObject.scanPngMetadataStream = scanPngMetadataStream;
+    // 追補5 A': 署名だけを見る軽量プローブ（background から使う）。
+    globalObject.probeStealthSignature = probeStealthSignature;
     globalObject.PNG_METADATA_SCANNER_CONSTANTS = Object.freeze({
         MAX_PNG_DIMENSION,
         MAX_ROW_BYTES,
@@ -1979,5 +2176,6 @@
             END_INTENTIONAL_STOP,
         ]),
         STEALTH_SIGNATURES,
+        probeStealthSignature,
     });
 })(typeof globalThis !== 'undefined' ? globalThis : self);

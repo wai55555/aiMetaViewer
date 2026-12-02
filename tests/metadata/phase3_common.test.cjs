@@ -4,12 +4,13 @@ const fs = require('node:fs');
 const path = require('node:path');
 const vm = require('node:vm');
 const ComfyUIParser = require('../../extension/comfyui_parser.js');
+const MetadataClassifier = require('../../extension/metadata_classifier.js');
 
 const repoRoot = path.resolve(__dirname, '../..');
 
 test('metadata text is preserved as text and the modal renders it through textContent', () => {
     const uiSource = fs.readFileSync(path.join(repoRoot, 'extension/ui.js'), 'utf8');
-    const context = { window: { ComfyUIParser }, console };
+    const context = { window: { ComfyUIParser, MetadataClassifier }, console };
     vm.runInNewContext(uiSource, context);
     context.__uiApi = { buildSections: context.window.buildSections };
     const htmlValue = '<script>alert(1)</script><img src=x onerror=alert(2)>';

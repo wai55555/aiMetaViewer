@@ -278,7 +278,7 @@ function createInitializationUnavailableResult() {
 }
 
 try {
-    importScripts('shared_diagnostics.js', 'pako.js', 'jszip.min.js', 'parser.js', 'video_parser.js', 'video_range_reader.js', 'png_metadata_scanner.js');
+    importScripts('shared_diagnostics.js', 'metadata_classifier.js', 'pako.js', 'jszip.min.js', 'parser.js', 'video_parser.js', 'video_range_reader.js', 'png_metadata_scanner.js');
     initializationState = INITIALIZATION_STATES.READY;
 } catch (error) {
     emitFatalInitializationFailure();
@@ -1601,7 +1601,7 @@ function requestImageMetadata(imageUrl, { tabId = null, priority = ANALYSIS_PRIO
                 order: entry.order,
                 signal: entry.signal,
             });
-            return await handleFetchImageMetadata(imageUrl);
+            return applyMetadataDisplayGate(await handleFetchImageMetadata(imageUrl));
         } catch (error) {
             debugLog('[AI Meta Viewer] Analysis rejected before completion:', {
                 url: imageUrl,
@@ -1776,6 +1776,54 @@ function isMetadataScanComplete(metadata) {
 function hasMetadataPayload(metadata) {
     return Boolean(metadata && typeof metadata === 'object' &&
         Object.keys(metadata).some(key => key !== 'isIncomplete' && key !== 'requiresTailFetch'));
+}
+
+/**
+ * 抽出結果に表示の根拠（生成シグナル／workflow シグナル）があるか。
+ * 分類は metadata_classifier.js が唯一の正（原則2）。分類器が読めていない
+ * 場合だけ従来の「キーが1つでもあれば有る」へ退避する。
+ * @param {Object|null} metadata
+ * @returns {boolean}
+ */
+function hasDisplayableMetadata(metadata) {
+    if (!metadata || typeof metadata !== 'object') return false;
+    if (typeof MetadataClassifier !== 'undefined' && MetadataClassifier) {
+        return MetadataClassifier.hasDisplaySignal(metadata);
+    }
+    return hasMetadataPayload(metadata);
+}
+
+/**
+ * 表示ゲート（原則1 / REQ-G1〜G7）。
+ * 来歴・日時・署名・Software だけの結果は「メタデータなし」と同じ契約へ
+ * 落とす。抽出そのものは変えない: キャッシュには生のメタデータが残るので、
+ * 取得済みのデータを捨てずに表示だけを止める。
+ * @param {Object} result - handleFetchImageMetadata の戻り値
+ * @returns {Object} - 表示ゲート適用後の結果
+ */
+function applyMetadataDisplayGate(result) {
+    if (!result || typeof result !== 'object') return result;
+    if (result.success !== true) return result;
+    if (result.analysisState && result.analysisState !== 'resolved') return result;
+    const metadata = result.metadata;
+    if (!metadata || typeof metadata !== 'object') return result;
+    // 途中までしか読めていない結果は、表示可否ではなく取得継続の話。
+    if (metadata.metadataPartial === true || result.metadataPartial === true) return result;
+    if (hasDisplayableMetadata(metadata)) return result;
+    // 追補5 A': 画素 LSB の署名だけを確認できた PNG は、生成記録ではないが
+    // stealth 全文抽出への導線として表示を成立させる。来歴は Other に残す。
+    if (result.stealthCandidate === true) return result;
+
+    const downgraded = {
+        ...result,
+        metadata: {},
+        analysisState: 'confirmed-empty',
+    };
+    if (result.parserState === 'resolved') downgraded.parserState = 'empty-confirmed';
+    // オンデマンドの Stealth 走査は通常メタデータとは別の結果を持つ。
+    if (result.stealth) downgraded.stealth = result.stealth;
+    if (result.debug) downgraded.debug = result.debug;
+    return downgraded;
 }
 
 function mergeWebpStreamMetadata(metadata, result) {
@@ -2005,7 +2053,7 @@ chrome.runtime.onInstalled.addListener(async (details) => {
 // リクエスト内のファイル名・パスは一切使用しない。
 const LAZY_MODULE_FILES = Object.freeze({
     ui: Object.freeze({
-        scripts: Object.freeze(['ui_guard.js', 'comfyui_parser.js', 'ui.js']),
+        scripts: Object.freeze(['ui_guard.js', 'metadata_classifier.js', 'comfyui_parser.js', 'ui.js']),
         styles: Object.freeze(['ui.css']),
     }),
 });
@@ -4945,6 +4993,20 @@ async function handleFetchImageMetadata(imageUrl) {
                 scanResult.debug.forcedFullFetch = true;
             }
             const forcedStealthScan = requestContext?.forceStealth === true;
+            // 追補5 A': 通常抽出で生成／workflow シグナルが得られなかった PNG に
+            // 限り、既に取得済みのヘッドバイトだけで stealth 署名を確認する。
+            // 追加の取得はせず、判定できなければ何もしない。
+            const stealthProbe = (() => {
+                if (forcedStealthScan || !buffer) return null;
+                if (hasDisplayableMetadata(scanResult.metadata)) return null;
+                if (typeof probeStealthSignature !== 'function') return null;
+                try {
+                    return probeStealthSignature(buffer);
+                } catch (error) {
+                    return null;
+                }
+            })();
+            const stealthCandidate = stealthProbe?.matched === true;
             if (scanResult.status === 'normal' || scanResult.status === 'stealth') {
                 if (analysisSignal?.aborted) throw createAnalysisAbortError();
                 const cacheResult = forcedStealthScan || scanResult.metadataPartial === true
@@ -4966,7 +5028,7 @@ async function handleFetchImageMetadata(imageUrl) {
                     ];
                 }
                 if (isFileScheme) {
-                    return createFileResult({
+                    const fileResult = createFileResult({
                         state: 'resolved',
                         format: 'png',
                         metadata: scanResult.metadata,
@@ -4976,6 +5038,8 @@ async function handleFetchImageMetadata(imageUrl) {
                         ...(scanResult.stealth ? { stealth: scanResult.stealth } : {}),
                         reason: 'found',
                     });
+                    if (stealthCandidate) fileResult.stealthCandidate = true;
+                    return fileResult;
                 }
                 return {
                     success: true,
@@ -4983,12 +5047,35 @@ async function handleFetchImageMetadata(imageUrl) {
                     ...(scanResult.metadataPartial === true ? { metadataPartial: true } : {}),
                     ...(scanResult.debug ? { debug: scanResult.debug } : {}),
                     ...(scanResult.stealth ? { stealth: scanResult.stealth } : {}),
+                    ...(stealthCandidate ? { stealthCandidate: true } : {}),
                     diagnostics: scanResult.diagnostics,
                 };
             }
             if (scanResult.status === 'not-found') {
-                // IENDまで到達したnot-foundだけを、版数付きnegative cacheへ保存する。
                 if (analysisSignal?.aborted) throw createAnalysisAbortError();
+                // 署名プローブが一致した場合は、通常メタデータは無いが画素 LSB に
+                // stealth がある。バッジを出してモーダル経由の全文抽出へ繋ぐ
+                // （追補5 A'）。負キャッシュは書かない（バッジの再現性のため）。
+                if (stealthCandidate) {
+                    const candidateResult = isFileScheme
+                        ? createFileResult({
+                            state: 'resolved',
+                            format: 'png',
+                            metadata: {},
+                            scannerStatus: scanResult.status,
+                            reason: 'found',
+                        })
+                        : {
+                            success: true,
+                            metadata: {},
+                            analysisState: 'resolved',
+                            parserState: 'resolved',
+                            diagnostics: scanResult.diagnostics,
+                        };
+                    candidateResult.stealthCandidate = true;
+                    return candidateResult;
+                }
+                // IENDまで到達したnot-foundだけを、版数付きnegative cacheへ保存する。
                 if (!forcedStealthScan) {
                     await metadataCache.set(imageUrl, {}, {
                         scannerVersion: PNG_SCANNER_CACHE_VERSION,

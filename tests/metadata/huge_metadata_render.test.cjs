@@ -1,0 +1,424 @@
+/*
+ * 巨大メタデータの描画上限（文書2）の回帰テスト。
+ *
+ * 対象:
+ *   3.1 セクション描画の上限（65,536 文字）と注記
+ *   3.2 空白なし長大トークンの表示省略（2,000 文字）
+ *   3.3 コピー／保存が描画済み DOM ではなく元データを使うこと
+ *   3.4 raw 系セクションの折り返し（white-space: pre）
+ *   3.5 上限未満は描画結果が変わらないこと
+ *
+ * 実サンプル相当（テキスト総量 約 842KB / workflow 777,873 文字 /
+ * 87,739 文字の Base64 トークン）を組み立てて検証する。
+ * jsdom は使わない（このリポジトリのファイルシステムでは読み込みが重い）。
+ */
+'use strict';
+
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const vm = require('node:vm');
+
+const REPO = path.resolve(__dirname, '../..');
+const uiSource = fs.readFileSync(path.join(REPO, 'extension/ui.js'), 'utf8');
+const uiCss = fs.readFileSync(path.join(REPO, 'extension/ui.css'), 'utf8');
+const MetadataClassifier = require('../../extension/metadata_classifier.js');
+const ComfyUIParser = require('../../extension/comfyui_parser.js');
+
+// ---------------------------------------------------------------------------
+// 最小 DOM スタブ
+// ---------------------------------------------------------------------------
+
+class FakeClassList {
+    constructor() { this.set = new Set(); }
+    add(...names) { names.forEach(name => name && this.set.add(name)); }
+    remove(...names) { names.forEach(name => this.set.delete(name)); }
+    contains(name) { return this.set.has(name); }
+    toggle(name) {
+        if (this.set.has(name)) { this.set.delete(name); return false; }
+        this.set.add(name);
+        return true;
+    }
+}
+
+class FakeNode {
+    constructor(tag) {
+        this.tagName = String(tag).toUpperCase();
+        this.nodeType = 1;
+        this.children = [];
+        this.classList = new FakeClassList();
+        this.style = {};
+        this.dataset = {};
+        this.attributes = {};
+        this.parentNode = null;
+        this.listeners = new Map();
+        this._text = '';
+        this._className = '';
+        this.disabled = false;
+        this.onclick = null;
+        this.contentEditable = 'inherit';
+        this.scrollTop = 0;
+        this._scrollHeight = 0;
+        this._clientHeight = 0;
+    }
+    set className(value) {
+        this._className = String(value);
+        this.classList = new FakeClassList();
+        this.classList.add(...String(value).split(/\s+/));
+    }
+    get className() { return this._className; }
+    set textContent(value) { this._text = String(value); this.children = []; }
+    get textContent() { return this._text + this.children.map(child => child.textContent).join(''); }
+    get innerText() { return this.textContent; }
+    setAttribute(name, value) { this.attributes[name] = String(value); }
+    getAttribute(name) { return name in this.attributes ? this.attributes[name] : null; }
+    hasAttribute(name) { return name in this.attributes; }
+    addEventListener(type, handler) {
+        if (!this.listeners.has(type)) this.listeners.set(type, []);
+        this.listeners.get(type).push(handler);
+    }
+    removeEventListener(type, handler) {
+        const list = this.listeners.get(type) || [];
+        const index = list.indexOf(handler);
+        if (index >= 0) list.splice(index, 1);
+    }
+    dispatch(type, event = {}) {
+        for (const handler of this.listeners.get(type) || []) handler(event);
+    }
+    get firstChild() { return this.children.length > 0 ? this.children[0] : null; }
+    get isConnected() { return this._connected === true || Boolean(this.parentNode); }
+    get scrollHeight() { return this._scrollHeight; }
+    get clientHeight() { return this._clientHeight; }
+    _detach(node) {
+        if (node.parentNode && typeof node.parentNode.removeChild === 'function') {
+            node.parentNode.removeChild(node);
+        }
+        return node;
+    }
+    appendChild(node) { this._detach(node); node.parentNode = this; this.children.push(node); return node; }
+    insertBefore(node, reference) {
+        this._detach(node);
+        const index = this.children.indexOf(reference);
+        node.parentNode = this;
+        this.children.splice(index < 0 ? this.children.length : index, 0, node);
+        return node;
+    }
+    removeChild(node) {
+        const index = this.children.indexOf(node);
+        if (index >= 0) this.children.splice(index, 1);
+        node.parentNode = null;
+        return node;
+    }
+    remove() { if (this.parentNode) this.parentNode.removeChild(this); }
+    click() {
+        const event = { stopPropagation() {}, preventDefault() {} };
+        if (typeof this.onclick === 'function') this.onclick(event);
+        this.dispatch('click', event);
+    }
+    _walk(out = []) {
+        out.push(this);
+        this.children.forEach(child => child._walk(out));
+        return out;
+    }
+    _matchesSimple(part) {
+        if (part.startsWith('.')) return this.classList.contains(part.slice(1));
+        if (part.startsWith('[')) return this.hasAttribute(part.slice(1, -1));
+        return this.tagName === part.toUpperCase();
+    }
+    _matches(selector) {
+        // `.class` / `TAG` / `[attr]` と、1段の `:not(...)` だけを解釈する。
+        const notMatch = selector.match(/:not\(([^)]*)\)/);
+        if (notMatch && this._matchesSimple(notMatch[1].trim())) return false;
+        const base = selector.replace(/:not\([^)]*\)/, '').trim();
+        if (!base) return true;
+        return base.split(/\s+/).every(part => this._matchesSimple(part));
+    }
+    querySelector(selector) {
+        return this._walk().slice(1).find(node => node._matches(selector)) || null;
+    }
+    querySelectorAll(selector) {
+        return this._walk().slice(1).filter(node => node._matches(selector));
+    }
+    closest() { return this.parentNode; }
+}
+
+function createDocument() {
+    const body = new FakeNode('body');
+    body._connected = true;
+    const appended = [];
+    const document = {
+        body,
+        documentElement: body,
+        readyState: 'complete',
+        createElement: tag => new FakeNode(tag),
+        createElementNS: (namespace, tag) => new FakeNode(tag),
+        createTextNode: text => {
+            const node = new FakeNode('#text');
+            node.nodeType = 3;
+            node.textContent = String(text);
+            return node;
+        },
+        getElementById: id => appended.find(node => node.id === id) || null,
+        querySelector: selector => body.querySelector(selector),
+        addEventListener: () => {},
+        removeEventListener: () => {},
+    };
+    const originalAppend = body.appendChild.bind(body);
+    body.appendChild = node => {
+        const result = originalAppend(node);
+        if (node.id) appended.push(node);
+        return result;
+    };
+    return document;
+}
+
+/**
+ * ui.js をスタブ上で読み込み、クリップボードへ渡された文字列を記録する。
+ */
+function loadUi() {
+    const clipboard = [];
+    const document = createDocument();
+    const context = {
+        console,
+        setTimeout,
+        clearTimeout,
+        Promise,
+        Map,
+        Set,
+        Object,
+        Array,
+        String,
+        Number,
+        Boolean,
+        JSON,
+        RegExp,
+        Error,
+        Date,
+        Math,
+        parseInt,
+        parseFloat,
+        document,
+        navigator: { clipboard: { writeText: async text => { clipboard.push(text); } } },
+        chrome: { runtime: { lastError: undefined, sendMessage: () => {} } },
+    };
+    context.window = context;
+    context.MetadataClassifier = MetadataClassifier;
+    context.ComfyUIParser = ComfyUIParser;
+    context.settings = {};
+    vm.createContext(context);
+    vm.runInContext(uiSource, context, { filename: 'ui.js' });
+    return { context, document, clipboard, body: document.body };
+}
+
+// ---------------------------------------------------------------------------
+// フィクスチャ（実サンプル相当）
+// ---------------------------------------------------------------------------
+
+/** 空白のない Base64 風トークン（埋め込み JPEG）。 */
+function base64Token(length) {
+    const alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
+    let value = '/9j/4AAQSkZJRgABAQAAAQABAAD';
+    for (let index = value.length; index < length; index += 1) {
+        value += alphabet[(index * 7 + 11) % alphabet.length];
+    }
+    return value.slice(0, length);
+}
+
+/** 約 800KB の workflow（1行 87,739 文字の Base64 を含む）。 */
+function hugeWorkflowText() {
+    const nodes = [];
+    // 1ノードあたり約 2KB の詰め物を入れ、テキスト総量を実サンプル相当
+    // （約 800KB）まで増やす。ノード数は抑えてテストを軽く保つ。
+    const filler = 'node payload '.repeat(160);
+    for (let index = 0; index < 380; index += 1) {
+        const values = index === 7
+            ? [`${base64Token(1000)}`, base64Token(87739)]
+            : [`prompt-${index}`, index, `value-${index}`, { nested: `node-${index}` }, filler];
+        nodes.push({
+            id: index,
+            type: index % 13 === 0 ? 'KSampler' : 'CLIPTextEncode',
+            widgets_values: values,
+        });
+    }
+    const workflow = {
+        last_node_id: nodes.length - 1,
+        last_link_id: 0,
+        nodes,
+        links: [],
+        version: 0.4,
+    };
+    return JSON.stringify(workflow, null, 1);
+}
+
+function hugeMetadata() {
+    const workflow = hugeWorkflowText();
+    return {
+        generator: 'ComfyUI',
+        workflow,
+        prompt: {
+            '1': { class_type: 'CLIPTextEncode', inputs: { text: 'a fox under snow' } },
+            '2': { class_type: 'KSampler', inputs: { positive: ['1', 0], steps: 20 } },
+            '3': { class_type: 'SaveImage', inputs: { images: ['2', 0] } },
+        },
+    };
+}
+
+/**
+ * createModal は overlay を返すだけで body へは挿さない（呼び出し側の責務）。
+ * テストでも実際の呼び出しと同じ順序で挿す。
+ */
+async function openModal(context, document, metadata) {
+    const overlay = await context.createModal(metadata, null, {});
+    document.body.appendChild(overlay);
+    return overlay;
+}
+
+function sectionNode(content, id) {
+    return content.querySelectorAll('.ai-meta-section')
+        .find(node => node.dataset.sectionId === id) || null;
+}
+
+// ---------------------------------------------------------------------------
+// 3.1 / 3.2: 描画上限と長大トークンの省略
+// ---------------------------------------------------------------------------
+
+test('the render limit is one constant pair the tests can read', () => {
+    const { context } = loadUi();
+    assert.equal(context.AI_META_RENDER_LIMITS.sectionText, 65536);
+    assert.equal(context.AI_META_RENDER_LIMITS.longToken, 2000);
+});
+
+test('an ~800KB workflow renders limited text with a usable note', async () => {
+    const { context, document } = loadUi();
+    const metadata = hugeMetadata();
+    assert.ok(metadata.workflow.length > 600 * 1024, 'the fixture is in the resolved size range');
+    const overlay = await openModal(context, document, metadata);
+    const content = overlay.querySelector('.ai-meta-modal-content');
+    const rawSection = sectionNode(content, 'workflow');
+    assert.ok(rawSection, 'the raw workflow section exists');
+    const area = rawSection.querySelector('.ai-meta-text-area');
+    assert.ok(area);
+    const rendered = area.textContent;
+    const limit = context.AI_META_RENDER_LIMITS.sectionText;
+    assert.ok(rendered.length <= limit + 512, `rendered length ${rendered.length} stays bounded`);
+    assert.match(rendered, /display limited: showing the first 65536 of \d+ characters/);
+    assert.match(rendered, /Copy or Save to get the full text/);
+    // 87,739 文字の1行がそのまま DOM に入らない（上限で切った上で省略する）。
+    assert.equal(/[^\s]{2001,}/.test(rendered), false);
+    assert.match(rendered, /\[\d+ characters\]/);
+    // 元データは保持されている。
+    assert.equal(area.aiMetaSourceText, metadata.workflow);
+});
+
+test('long tokens are shortened only for display', () => {
+    const { context } = loadUi();
+    const token = base64Token(9000);
+    const text = `before\n${token}\nafter`;
+    const rendered = context.buildSectionDisplayText(text);
+    assert.match(rendered, /before/);
+    assert.match(rendered, /after/);
+    assert.match(rendered, /\[9000 characters\]/);
+    assert.equal(rendered.includes(token), false);
+    assert.match(rendered, /1 long token\(s\) over 2000 characters/);
+    // 表示専用の変換で、入力は変わらない。
+    assert.equal(text.includes(token), true);
+});
+
+test('text under both limits renders exactly as before', () => {
+    const { context } = loadUi();
+    const text = 'a fox under snow\nNegative prompt: blurry\n\nSteps: 20, Sampler: Euler a';
+    assert.equal(context.buildSectionDisplayText(text), text);
+    // 長さは上限未満でも、2,000 文字を超える連続トークンは表示上だけ省略する。
+    const medium = `${'x'.repeat(1999)}\n${'y'.repeat(1999)}`;
+    assert.equal(context.buildSectionDisplayText(medium), medium);
+    const longTokens = `${'x'.repeat(4000)}\n${'y'.repeat(4000)}`;
+    assert.notEqual(context.buildSectionDisplayText(longTokens), longTokens);
+    assert.match(context.buildSectionDisplayText(longTokens), /\[4000 characters\]/);
+    assert.equal(context.buildSectionDisplayText(''), '');
+});
+
+test('the limit applies to summary sections through the same path', async () => {
+    const { context, document } = loadUi();
+    const longPositive = 'a'.repeat(70000);
+    const overlay = await openModal(context, document, {
+        generator: 'ComfyUI',
+        prompt: {
+            '1': { class_type: 'CLIPTextEncode', inputs: { text: longPositive } },
+            '2': { class_type: 'KSampler', inputs: { positive: ['1', 0], steps: 20 } },
+            '3': { class_type: 'SaveImage', inputs: { images: ['2', 0] } },
+        },
+    });
+    const content = overlay.querySelector('.ai-meta-modal-content');
+    const summarySection = sectionNode(content, 'comfySummaryPositive');
+    assert.ok(summarySection);
+    const area = summarySection.querySelector('.ai-meta-text-area');
+    assert.ok(area.textContent.length <= context.AI_META_RENDER_LIMITS.sectionText + 512);
+    assert.match(area.textContent, /display limited/);
+    // 要約系セクションは raw 用の折り返しクラスを持たない。
+    assert.equal(area.classList.contains('ai-meta-text-area-raw'), false);
+});
+
+// ---------------------------------------------------------------------------
+// 3.3: コピー／保存は元データを正とする
+// ---------------------------------------------------------------------------
+
+test('Copy on a raw section yields the complete original text', async () => {
+    const { context, document, clipboard } = loadUi();
+    const metadata = hugeMetadata();
+    const overlay = await openModal(context, document, metadata);
+    const content = overlay.querySelector('.ai-meta-modal-content');
+    const rawSection = sectionNode(content, 'workflow');
+    const copyBtn = rawSection.querySelectorAll('.ai-meta-copy-btn')
+        .find(node => node.textContent === 'Copy');
+    assert.ok(copyBtn, 'the section copy button exists');
+    copyBtn.click();
+    await new Promise(resolve => setTimeout(resolve, 0));
+    assert.equal(clipboard.length, 1);
+    assert.equal(clipboard[0], metadata.workflow);
+    assert.equal(clipboard[0].length, metadata.workflow.length);
+});
+
+test('Copy All Data yields the complete original text too', async () => {
+    const { context, document, clipboard } = loadUi();
+    const metadata = hugeMetadata();
+    const overlay = await openModal(context, document, metadata);
+    const copyAll = overlay.querySelectorAll('.ai-meta-copy-all-btn')
+        .find(node => node.textContent === 'Copy All Data');
+    assert.ok(copyAll);
+    copyAll.click();
+    await new Promise(resolve => setTimeout(resolve, 0));
+    assert.equal(clipboard.length, 1);
+    assert.ok(clipboard[0].includes(metadata.workflow), 'the full workflow is in the clipboard payload');
+    assert.ok(clipboard[0].length > metadata.workflow.length);
+});
+
+test('the graph JSON export carries the full source text', () => {
+    const { context } = loadUi();
+    const metadata = hugeMetadata();
+    const descriptors = context.buildComfyJsonExports(metadata, null);
+    assert.ok(descriptors.length > 0);
+    const workflowExport = descriptors.find(descriptor => descriptor.text === metadata.workflow);
+    assert.ok(workflowExport, 'the saved JSON is the untouched source string');
+});
+
+// ---------------------------------------------------------------------------
+// 3.4: raw セクションの折り返し
+// ---------------------------------------------------------------------------
+
+test('raw sections render without wrapping, summary sections keep their wrapping', async () => {
+    const { context, document } = loadUi();
+    const overlay = await openModal(context, document, hugeMetadata());
+    const content = overlay.querySelector('.ai-meta-modal-content');
+    for (const id of ['workflow', 'rawApiPrompt']) {
+        const area = sectionNode(content, id).querySelector('.ai-meta-text-area');
+        assert.equal(area.classList.contains('ai-meta-text-area-raw'), true, `${id} is a raw section`);
+    }
+    const summaryArea = sectionNode(content, 'comfySummaryPositive').querySelector('.ai-meta-text-area');
+    assert.equal(summaryArea.classList.contains('ai-meta-text-area-raw'), false);
+
+    // 折り返しは CSS 側で固定する（pre-wrap / break-all を raw に当てない）。
+    assert.match(uiCss, /\.ai-meta-text-area\.ai-meta-text-area-raw\s*\{[^}]*white-space:\s*pre;/);
+    assert.match(uiCss, /\.ai-meta-text-area\.ai-meta-text-area-raw\s*\{[^}]*overflow-x:\s*auto;/);
+    assert.equal(/\.ai-meta-text-area\.ai-meta-text-area-raw\s*\{[^}]*break-all/.test(uiCss), false);
+});

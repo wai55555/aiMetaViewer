@@ -4,10 +4,11 @@ const fs = require('node:fs');
 const path = require('node:path');
 const vm = require('node:vm');
 const ComfyUIParser = require('../../extension/comfyui_parser.js');
+const MetadataClassifier = require('../../extension/metadata_classifier.js');
 
 const repoRoot = path.resolve(__dirname, '../..');
 const uiSource = fs.readFileSync(path.join(repoRoot, 'extension/ui.js'), 'utf8');
-const context = { window: { ComfyUIParser }, console };
+const context = { window: { ComfyUIParser, MetadataClassifier }, console };
 vm.runInNewContext(uiSource, context);
 const { buildSections, buildGrid, detectGenerator } = {
     buildSections: context.window.buildSections,
@@ -126,8 +127,12 @@ test('invalid InvokeAI/SwarmUI JSON falls back to Other without throwing', () =>
 });
 
 test('existing generator detection rules remain unchanged', () => {
-    assert.equal(detectGenerator({ Description: 'plain description' }), 'Stable Diffusion WebUI');
+    // REQ-G5: 生成元が不明な場合の既定帰属（無条件に Stable Diffusion WebUI と
+    // 名乗る）をやめた。自然文の Description だけでは帰属しない。
+    assert.equal(detectGenerator({ Description: 'plain description' }), '');
     assert.equal(detectGenerator({ Description: 'NovelAI image' }), 'NovelAI');
     assert.equal(detectGenerator({ parameters: 'positive\nSteps: 20, Sampler: Euler a' }), 'Stable Diffusion WebUI');
     assert.equal(detectGenerator({ workflow: '{}' }), 'ComfyUI');
+    // 根拠（A1111 の本文）が無い parameters では名乗らない。
+    assert.equal(detectGenerator({ parameters: 'Version: ComfyUI' }), 'ComfyUI');
 });

@@ -15,13 +15,14 @@ const fs = require('node:fs');
 const path = require('node:path');
 const vm = require('node:vm');
 const ComfyUIParser = require('../../extension/comfyui_parser.js');
+const MetadataClassifier = require('../../extension/metadata_classifier.js');
 
 const REPO = path.resolve(__dirname, '../..');
 const uiSource = fs.readFileSync(path.join(REPO, 'extension/ui.js'), 'utf8');
 const backgroundSource = fs.readFileSync(path.join(REPO, 'extension/background.js'), 'utf8');
 const badgeControllerSource = fs.readFileSync(path.join(REPO, 'extension/badge_controller.js'), 'utf8');
 
-const uiContext = { window: { ComfyUIParser }, console, URL, JSON, String, Object, Array };
+const uiContext = { window: { ComfyUIParser, MetadataClassifier }, console, URL, JSON, String, Object, Array };
 vm.runInNewContext(uiSource, uiContext);
 const buildExports = uiContext.window.buildComfyJsonExports;
 const exportFileStem = uiContext.window.exportFileStem;
@@ -118,7 +119,7 @@ test('the export is handed to the browser download attribute with the media-deri
     DownloadURL.revokeObjectURL = url => { revoked.push(url); };
     const context = {
         console,
-        window: { ComfyUIParser },
+        window: { ComfyUIParser, MetadataClassifier },
         URL: DownloadURL,
         Blob,
         setTimeout: (callback, delay) => { scheduled.push({ callback, delay }); return 0; },

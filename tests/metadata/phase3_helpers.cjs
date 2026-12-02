@@ -16,7 +16,7 @@ function loadScannerContext() {
         DataView,
     });
     context.window = context;
-    for (const file of ['parser.js', 'pako.js', 'png_metadata_scanner.js']) {
+    for (const file of ['parser.js', 'metadata_classifier.js', 'pako.js', 'png_metadata_scanner.js']) {
         vm.runInContext(fs.readFileSync(path.join(extensionDir, file), 'utf8'), context, {
             filename: file,
         });

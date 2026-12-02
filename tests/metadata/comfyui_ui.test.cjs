@@ -4,10 +4,11 @@ const fs = require('node:fs');
 const path = require('node:path');
 const vm = require('node:vm');
 const ComfyUIParser = require('../../extension/comfyui_parser.js');
+const MetadataClassifier = require('../../extension/metadata_classifier.js');
 
 const repoRoot = path.resolve(__dirname, '../..');
 const uiSource = fs.readFileSync(path.join(repoRoot, 'extension/ui.js'), 'utf8');
-const uiContext = { window: { ComfyUIParser }, console };
+const uiContext = { window: { ComfyUIParser, MetadataClassifier }, console };
 vm.runInNewContext(uiSource, uiContext);
 uiContext.__uiApi = {
     buildSections: uiContext.window.buildSections,

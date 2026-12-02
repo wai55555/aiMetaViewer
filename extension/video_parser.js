@@ -300,14 +300,103 @@ function isVideoEncoderOnlyMetadata(metadata) {
 }
 
 /**
+ * 表示ゲート用の分類器（metadata_classifier.js）。
+ * Service Worker では importScripts のグローバル、Node テストでは require で得る。
+ * どちらも無い場合はエンコーダ単独判定だけを従来どおり行う。
+ */
+const videoMetadataClassifier = (() => {
+    if (typeof MetadataClassifier !== 'undefined' && MetadataClassifier) return MetadataClassifier;
+    if (typeof require === 'function') {
+        try { return require('./metadata_classifier.js'); } catch (_) { return null; }
+    }
+    return null;
+})();
+
+/**
+ * 名前付きフィールドへ昇格するタグ名か（assignVideoTag と同じ正規化）。
+ * @param {string} key
+ * @returns {boolean}
+ */
+const PROMOTED_VIDEO_TAG_LEAVES = new Set([
+    'prompt', 'mdtaprompt', 'positiveprompt',
+    'workflow', 'mdtaworkflow',
+    'negativeprompt', 'uc',
+    'parameters', 'generationparameters',
+    'description', 'comment', '\u00A9cmt',
+    'model', 'modelname',
+]);
+
+function isPromotedVideoTag(key) {
+    const leaf = String(key || '').split(/[/:.]/).pop() || '';
+    const lower = leaf.toLowerCase().replace(/[\s_.-]/g, '');
+    return PROMOTED_VIDEO_TAG_LEAVES.has(lower);
+}
+
+/**
+ * `WebM Tags` の重複を整理する（追補3）。
+ *
+ * - 名前付きフィールド（prompt／workflow／Description 等）へ昇格したタグは、
+ *   値を落として名前（とサイズ）だけを残す。生セクションと Other Settings に
+ *   同じ本文が二重に出るのを、発生源で止める。
+ * - 同名タグの重複（DURATION が 2 件等）は最初の 1 件に畳む。
+ *
+ * 値は名前付きフィールド側に残るので、情報は失わない。
+ * @param {Object} metadata
+ */
+function dedupeWebmTags(metadata) {
+    const tags = metadata && metadata['WebM Tags'];
+    if (!Array.isArray(tags)) return;
+    const seen = new Set();
+    const result = [];
+    for (const tag of tags) {
+        if (!tag || typeof tag.name !== 'string' || !tag.name) continue;
+        if (seen.has(tag.name)) continue;
+        seen.add(tag.name);
+        if (isPromotedVideoTag(tag.name) && typeof tag.value === 'string') {
+            result.push({
+                name: tag.name,
+                ...(Number.isSafeInteger(tag.binaryLength) ? { binaryLength: tag.binaryLength } : {}),
+                promoted: true,
+            });
+            continue;
+        }
+        result.push(tag);
+    }
+    metadata['WebM Tags'] = result;
+}
+
+/**
+ * 動画メタデータの最終整形。重複排除してから表示ゲートを当てる。
+ *
+ * 重複排除はここ（最終結果）でだけ行う。parseWebmTagsElement の時点で値を
+ * 落とすと、ストリーミング経路の mergeWebmTagMetadata が名前付きフィールドを
+ * 組み立てられなくなるため。
+ * @param {Object} metadata
+ * @returns {boolean} 中身を捨てた場合 true
+ */
+function finalizeVideoMetadata(metadata) {
+    dedupeWebmTags(metadata);
+    return dropEncoderOnlyVideoMetadata(metadata);
+}
+
+/**
  * エンコーダタグ族だけなら中身を捨てる（「メタデータなし」と同じ扱いにする）。
  * 他の実メタデータと同居する場合は何もしない。
+ * 表示の根拠は生成シグナルか workflow シグナルだけ（原則1）。来歴（エンコーダ、
+ * 編集アプリのタグ、brand、暗号化レコード、Video Tag バケット）だけの動画は
+ * 「メタデータなし」と同じ状態へ落とす（REQ-G1 / REQ-G2）。
  * @param {Object} metadata
  * @returns {boolean} 捨てた場合 true
  */
 function dropEncoderOnlyVideoMetadata(metadata) {
-    if (!isVideoEncoderOnlyMetadata(metadata)) return false;
-    for (const key of Object.keys(metadata)) delete metadata[key];
+    if (!metadata || typeof metadata !== 'object') return false;
+    const keys = Object.keys(metadata);
+    if (keys.length === 0) return false;
+    const displayable = videoMetadataClassifier
+        ? videoMetadataClassifier.hasDisplaySignal(metadata)
+        : !isVideoEncoderOnlyMetadata(metadata);
+    if (displayable) return false;
+    for (const key of keys) delete metadata[key];
     return true;
 }
 
@@ -470,7 +559,7 @@ function extractMp4VideoMetadata(input, options = {}) {
         return videoParserResult(metadata, 'unresolved', { format: 'mp4', reason: 'incomplete-moov' });
     }
     // エンコーダタグ（©too 等）だけなら生成情報ではないので空として扱う。
-    dropEncoderOnlyVideoMetadata(metadata);
+    finalizeVideoMetadata(metadata);
     if (Object.keys(metadata).length > 0) return videoParserResult(metadata, 'resolved', { format: 'mp4' });
     return videoParserResult({}, inputComplete ? 'empty-confirmed' : 'unresolved', { format: 'mp4' });
 }
@@ -843,7 +932,7 @@ async function scanWebmVideoMetadata(readRange, totalSize, options = {}) {
         }
         offset = next; // skip Cluster payloads using their validated EBML size
     }
-    return Object.keys(collectedMetadata).length > 0
+    return Object.keys(collectedMetadata).length > 0 && !finalizeVideoMetadata(collectedMetadata)
         ? videoParserResult(collectedMetadata, 'resolved', { format: 'webm' })
         : videoParserResult({}, 'empty-confirmed', { format: 'webm' });
 }
@@ -871,7 +960,7 @@ function extractWebmVideoMetadata(input, options = {}) {
             }
             childOffset = child.end;
         }
-        return Object.keys(collectedMetadata).length > 0
+        return Object.keys(collectedMetadata).length > 0 && !finalizeVideoMetadata(collectedMetadata)
             ? videoParserResult(collectedMetadata, 'resolved', { format: 'webm' })
             : null;
     };

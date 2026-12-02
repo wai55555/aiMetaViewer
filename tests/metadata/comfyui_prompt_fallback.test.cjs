@@ -27,7 +27,8 @@ const fixtures = require('./fixtures/comfyui_prompt_fixtures.cjs');
 const repoRoot = path.resolve(__dirname, '../..');
 const uiSource = fs.readFileSync(path.join(repoRoot, 'extension/ui.js'), 'utf8');
 const ComfyUIParser = require(path.join(repoRoot, 'extension/comfyui_parser.js'));
-const uiContext = { window: { ComfyUIParser }, console };
+const MetadataClassifier = require(path.join(repoRoot, 'extension/metadata_classifier.js'));
+const uiContext = { window: { ComfyUIParser, MetadataClassifier }, console };
 vm.runInNewContext(uiSource, uiContext);
 const buildSections = uiContext.window.buildSections;
 

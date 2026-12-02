@@ -188,6 +188,20 @@
   user-select: text;
 }
 
+/*
+ * raw 系セクション（Raw API Prompt / Raw Workflow / Raw Generation Data /
+ * Other Settings）は折り返さない。長い1行は横スクロールで読む。
+ * break-all のままだと、空白のない巨大トークン（Base64 埋め込み画像等）で
+ * 行折り返し計算が破綻する。要約系セクションの折り返しは変えない。
+ */
+.ai-meta-text-area.ai-meta-text-area-raw {
+  white-space: pre;
+  word-break: normal;
+  overflow-wrap: normal;
+  overflow-x: auto;
+  overflow-y: auto;
+}
+
 .ai-meta-text-area[contenteditable="true"]:focus {
   border-color: #4a9eff;
   box-shadow: inset 0 0 5px rgba(74, 158, 255, 0.2);

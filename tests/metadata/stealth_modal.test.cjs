@@ -19,6 +19,7 @@ const vm = require('node:vm');
 
 const REPO = path.resolve(__dirname, '../..');
 const uiSource = fs.readFileSync(path.join(REPO, 'extension/ui.js'), 'utf8');
+const MetadataClassifier = require(path.join(REPO, 'extension/metadata_classifier.js'));
 
 class FakeClassList {
     constructor() { this.set = new Set(); }
@@ -139,6 +140,7 @@ function loadUi(handlers) {
     const body = new FakeNode('body');
     context.document = { createElement: tag => new FakeNode(tag), body };
     context.window = context;
+    context.MetadataClassifier = MetadataClassifier;
     vm.createContext(context);
     vm.runInContext(uiSource, context, { filename: 'ui.js' });
     return { context, body, dispatch };
