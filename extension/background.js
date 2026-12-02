@@ -5333,37 +5333,36 @@ async function handleFetchImageMetadata(imageUrl) {
                 });
             }
             if (metadataState === 'unresolved') {
-                try {
-                    if (settings?.debugMode === true) {
-                        console.log('[AI Meta Viewer] file unresolved', {
-                            format: detectedFormat,
-                            parserReason: parserReason || null,
-                            bufferBytes: buffer ? buffer.byteLength : 0,
-                            status: fileResponseStatus ?? null,
-                            bodyPresent: fileBodyPresent === true,
-                            webpStream: webpStreamResult
-                                ? {
-                                    state: webpStreamResult.state,
-                                    complete: webpStreamResult.complete === true,
-                                    keys: Object.keys(webpStreamResult.metadata || {}),
-                                }
-                                : null,
-                        });
-                    }
-                } catch (error) { /* 診断の失敗は無視 */ }
                 const error = new Error('Metadata parsing did not produce a complete representation.');
                 error.name = 'MetadataUnresolvedError';
                 error.format = detectedFormat;
                 error.parserState = metadataState;
                 error.parserReason = parserReason || 'metadata-unresolved';
                 error.reason = 'metadata-unresolved';
-                return createFileFailureResult(error, {
+                const failure = createFileFailureResult(error, {
                     format: detectedFormat,
                     parserState: metadataState,
                     parserReason: parserReason || 'metadata-unresolved',
                     reason: 'metadata-unresolved',
                     analysisState: 'unresolved',
                 });
+                // ページ側のコンソールで読めるよう、原因を応答に載せる（デバッグ時のみ表示）。
+                failure.debugUnresolved = {
+                    format: detectedFormat,
+                    parserReason: parserReason || null,
+                    bufferBytes: buffer ? buffer.byteLength : 0,
+                    totalFileSize: totalFileSize ?? null,
+                    status: fileResponseStatus ?? null,
+                    bodyPresent: fileBodyPresent === true,
+                    webpStream: webpStreamResult
+                        ? {
+                            state: webpStreamResult.state,
+                            complete: webpStreamResult.complete === true,
+                            keys: Object.keys(webpStreamResult.metadata || {}),
+                        }
+                        : null,
+                };
+                return failure;
             }
             if (metadataState === 'empty-confirmed' || metadataState === 'unsupported-format') {
                 // ローカルファイルの「空」は後から変わり得るので保存しない。

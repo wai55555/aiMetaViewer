@@ -833,6 +833,12 @@ async function checkImageMetadata(img, requestOptions = {}) {
                 });
                 const response = await sendMessageToBrave(message);
                 activeImageRequests.delete(img);
+                // 解析が unresolved になった理由を、ページ側のコンソールで読める形で出す。
+                if (response && response.debugUnresolved && window.settings?.debugMode === true) {
+                    try {
+                        console.log('[AI Meta Viewer] file unresolved', JSON.stringify(response.debugUnresolved));
+                    } catch (error) { /* 診断の失敗は無視 */ }
+                }
 
                 const responseState = classifyResponse(response);
                 logImageDiagnostic('response', img, {
