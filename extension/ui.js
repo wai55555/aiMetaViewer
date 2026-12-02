@@ -3296,6 +3296,20 @@ function videoDebug(message, detail) {
     }
 }
 
+/**
+ * 動画 URL の同一性キー。署名クエリは再発行で変わるため、パスの md5 で比較する。
+ * md5 が取れない URL はクエリを落としたパスを使う。
+ * @param {string} value
+ * @returns {string}
+ */
+function videoSourceKey(value) {
+    const text = String(value || '');
+    if (!text) return '';
+    const md5 = text.match(/[0-9a-f]{32}/i);
+    if (md5) return md5[0].toLowerCase();
+    return text.split('?')[0];
+}
+
 async function runVideoAnalysis(element, url) {
     if (!isExtensionContextValid()) return;
     const state = { url, cancelled: false };
@@ -3306,8 +3320,18 @@ async function runVideoAnalysis(element, url) {
     try {
         for (const [candidateIndex, candidate] of candidates.entries()) {
             const response = await sendMessageToBrave({ action: 'fetchVideoMetadata', videoUrl: candidate });
+            const currentSource = getVideoMetadataSource(element);
+            const sourceSame = videoSourceKey(currentSource) === videoSourceKey(url);
             if (state.cancelled || activeVideoAnalysisStates.get(element) !== state ||
-                !element.isConnected || getVideoMetadataSource(element) !== url) return;
+                !element.isConnected || !sourceSame) {
+                videoDebug('analysis skipped', {
+                    cancelled: state.cancelled,
+                    sameState: activeVideoAnalysisStates.get(element) === state,
+                    connected: element.isConnected,
+                    sourceSame,
+                });
+                return;
+            }
 
             const hasMetadata = response?.success === true && response.metadata &&
                 typeof response.metadata === 'object' && Object.keys(response.metadata).length > 0;
@@ -3327,6 +3351,11 @@ async function runVideoAnalysis(element, url) {
             }
             // 取得失敗（404 等）のときだけ次の候補へ進む。
             if (candidateIndex === candidates.length - 1) {
+                videoDebug('analysis failed', {
+                    analysisState: response?.analysisState || null,
+                    success: response?.success === true,
+                    reason: typeof response?.reason === 'string' ? response.reason : null,
+                });
                 logContentAnalysisFailure(response && typeof response === 'object'
                     ? { ...response, success: false, analysisState: response?.analysisState || 'unresolved' }
                     : { success: false, analysisState: 'unresolved', diagnostics: { category: 'response-contract', phase: 'content' } });

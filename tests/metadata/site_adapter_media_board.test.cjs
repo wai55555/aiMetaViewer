@@ -637,3 +637,26 @@ test('a failed lookup is retried after a minute instead of being stuck for the T
     await flush();
     assert.ok(calls.length > afterFirst, 'retried after the failed-record TTL');
 });
+
+test('a second signature for the same post keeps the live URL', () => {
+    // 一覧の予備取得や再取得は、同じ投稿を別署名の URL で返すことがある。
+    // 上書きすると進行中の解析が「URL が変わった」と判断して結果を捨てる。
+    const { context } = loadAdapters(HOSTS[0]);
+    const store = (md5, url) => vm.runInContext(
+        `mediaBoardStoreRecord('id:A', { id: 'A', md5: '${md5}', fileUrl: '${url}', ext: 'png', at: Date.now() })`,
+        context
+    );
+    assert.equal(store('m1', 'https://example.test/u1.png'), true, 'the first record is stored');
+    assert.equal(store('m1', 'https://example.test/u2.png'), false, 'the same post keeps the live URL');
+    assert.equal(vm.runInContext("mediaBoardCache.get('id:A').fileUrl", context), 'https://example.test/u1.png');
+    assert.equal(store('m2', 'https://example.test/u3.png'), true, 'a different post replaces it');
+    assert.equal(vm.runInContext("mediaBoardCache.get('id:A').fileUrl", context), 'https://example.test/u3.png');
+});
+
+test('video analysis compares the post identity, not the signature', () => {
+    // 署名クエリは再発行で変わるので、URL 文字列ではなく md5 で比較する。
+    assert.match(uiSource, /function videoSourceKey\(value\)/);
+    assert.match(uiSource, /const sourceSame = videoSourceKey\(currentSource\) === videoSourceKey\(url\);/);
+    assert.match(uiSource, /videoDebug\('analysis skipped'/);
+    assert.match(uiSource, /videoDebug\('analysis failed'/);
+});

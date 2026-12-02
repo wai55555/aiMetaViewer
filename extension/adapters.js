@@ -683,7 +683,16 @@ function mediaBoardRecordFromPost(post, fallback = {}) {
 /** レコードを ID / MD5 の両方で引けるように保存する */
 function mediaBoardStoreRecord(key, record) {
     if (!record) return false;
-    if (key) mediaBoardCache.set(key, record);
+    // 同じ投稿には署名の違う URL が複数あり得る（API と投稿ページ、再取得）。
+    // 新しい署名で上書きすると、進行中の解析が「URL が変わった」と判断して
+    // 結果を捨ててしまうため、生きている既存レコードを優先する。
+    if (key) {
+        const existing = mediaBoardCache.get(key);
+        if (existing && existing.fileUrl && mediaBoardCachedFresh(existing)) {
+            if (!record.md5 || !existing.md5 || existing.md5 === record.md5) return false;
+        }
+        mediaBoardCache.set(key, record);
+    }
     if (record.id) mediaBoardCache.set(`id:${record.id}`, record);
     if (record.md5) mediaBoardCache.set(`md5:${record.md5}`, record);
     return true;
