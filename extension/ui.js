@@ -1857,8 +1857,11 @@ function createStealthSection(imageUrl, metadata) {
     };
     // 移した先（本文の先頭）が見えるように、スクロールも先頭へ戻す。
     const revealResult = () => {
+        // モーダル内のスクロール領域だけを対象にする。祖先を無条件にたどると
+        // 本文がスクロールしないときにページ本体（body/html）へ当たり、
+        // ページ全体が先頭へ飛んでしまう。
         let node = section.parentNode;
-        while (node && node.nodeType === 1) {
+        while (node && node.nodeType === 1 && node !== document.body && node !== document.documentElement) {
             if (node.scrollHeight > node.clientHeight) {
                 node.scrollTop = 0;
                 return;

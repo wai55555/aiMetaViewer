@@ -369,3 +369,28 @@ test('pressing the trigger scrolls the body back to the top so the result is vis
     assert.match(block.section.textContent, /scrolled payload/);
     assert.equal(content.scrollTop, 0, 'the result is revealed without manual scrolling');
 });
+
+test('revealing the result never scrolls the page itself', async () => {
+    const { context, body } = loadUi({
+        probePngInfo: () => ({ success: true, format: 'png', hasAlpha: true, stealthEligible: true }),
+        scanStealthMetadata: () => ({
+            success: true,
+            stealth: { key: 'Stealth PNG Info (Alpha)', value: 'page must not jump', mode: 'Alpha', compressed: false },
+        }),
+    });
+    // モーダル本文はスクロールしない（＝あふれない）が、ページ自体は長い状態。
+    body._scrollHeight = 5000;
+    body._clientHeight = 800;
+    body.scrollTop = 1200;
+    const { block, footer, content } = mountStealth(
+        context, body, 'https://example.com/g.png', { parameters: 'steps: 20' },
+        { scrollHeight: 400, clientHeight: 400, scrollTop: 0 }
+    );
+    await flush();
+    footer.children[0].click();
+    await flush();
+    await flush();
+    assert.match(block.section.textContent, /page must not jump/);
+    assert.equal(content.scrollTop, 0);
+    assert.equal(body.scrollTop, 1200, 'the page keeps its scroll position');
+});
