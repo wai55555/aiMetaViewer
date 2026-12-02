@@ -214,3 +214,18 @@ test('the video cache namespace was bumped so pre-fix entries are not reused', (
     assert.equal(backgroundSource.includes('video-metadata-v2:'), true);
     assert.match(backgroundSource, /videoParserVersion: VIDEO_PARSER_CACHE_VERSION/);
 });
+
+test('file:// empty results are not trusted from the cache', () => {
+    // ローカルファイルは後から書き換わるため、空の結果を返さず読み直す。
+    assert.match(
+        backgroundSource,
+        /if \(!isFileScheme\) return \{ success: true, metadata: \{\}, cached: true \};/,
+        'file:// empty cache entries fall through to a re-parse'
+    );
+    assert.match(backgroundSource, /file:\/\/ empty cache re-parsed/);
+    // 空の結果自体も file:// では保存しない。
+    assert.match(
+        backgroundSource,
+        /if \(!isFileScheme\) \{\s*\n\s*await metadataCache\.set\(imageUrl, \{\}, \{/
+    );
+});

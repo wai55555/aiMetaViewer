@@ -3287,20 +3287,11 @@ async function handleFetchImageMetadata(imageUrl) {
 
         if (cachedMetadata.cacheEntryState === 'empty-confirmed' ||
             cachedMetadata.cacheEntryState === 'unsupported-format') {
-            return isFileScheme
-                ? {
-                    analysisState: 'confirmed-empty',
-                    success: true,
-                    metadata: {},
-                    cached: true,
-                    parserState: cachedMetadata.cacheEntryState,
-                }
-                : { success: true, metadata: {}, cached: true };
-        }
-
-        // 空のメタデータは旧scanner版の結果を含み得るため再解析する。
-        // Safetensorsの既存判定・ログ挙動は維持する。
-        if (Object.keys(cachedMetadata).length === 0) {
+            if (!isFileScheme) return { success: true, metadata: {}, cached: true };
+            // ローカルファイルは後からメタデータが書き込まれ得る。空の結果を
+            // そのまま返すと永久に「メタデータなし」になるので読み直す。
+            debugLog('[AI Meta Viewer] file:// empty cache re-parsed:', imageUrl);
+        } else if (Object.keys(cachedMetadata).length === 0) {
             if (isSafetensorsUrl) {
                 debugLog('[AI Meta Viewer] Cached metadata is empty for Safetensors. Bypassing cache to retry with new logic...', imageUrl);
             } else {
@@ -5406,10 +5397,13 @@ async function handleFetchImageMetadata(imageUrl) {
             throw new Error('Metadata parsing did not produce a complete representation.');
         }
         if (metadataState === 'empty-confirmed' || metadataState === 'unsupported-format') {
-            await metadataCache.set(imageUrl, {}, {
-                parserVersion: PARSER_CACHE_VERSION,
-                parserState: metadataState,
-            });
+            // ローカルファイルの「空」は後から変わり得るので残さない。
+            if (!isFileScheme) {
+                await metadataCache.set(imageUrl, {}, {
+                    parserVersion: PARSER_CACHE_VERSION,
+                    parserState: metadataState,
+                });
+            }
         } else if (Object.keys(metadata).length > 0) {
             if (metadata.metadataPartial !== true) {
                 await metadataCache.set(imageUrl, metadata, {
