@@ -3239,7 +3239,8 @@ function refreshVideoElement(element, reobserve = false) {
 function enqueueVideoAnalysis(element) {
     refreshVideoElement(element);
     const url = videoSelectedSources.get(element);
-    if (!url || videoAnalyzedSources.get(element) === url || !element.isConnected) return;
+    // 署名は再発行で変わるので、解析済み判定は投稿の同一性（md5）で行う。
+    if (!url || videoAnalyzedSources.get(element) === videoSourceKey(url) || !element.isConnected) return;
     pendingVideoAnalyses.set(element, { url });
     drainVideoAnalyses();
 }
@@ -3247,14 +3248,15 @@ function enqueueVideoAnalysis(element) {
 function drainVideoAnalyses() {
     for (const [element, entry] of pendingVideoAnalyses) {
         if (!element.isConnected || videoSelectedSources.get(element) !== entry.url ||
-            videoAnalyzedSources.get(element) === entry.url) {
+            videoAnalyzedSources.get(element) === videoSourceKey(entry.url)) {
             pendingVideoAnalyses.delete(element);
         }
     }
     while (runningVideoAnalyses.size < VIDEO_ANALYSIS_MAX_CONCURRENT) {
         const candidates = Array.from(pendingVideoAnalyses.entries())
             .filter(([element, entry]) => !runningVideoAnalyses.has(element) && element.isConnected &&
-                videoSelectedSources.get(element) === entry.url && videoAnalyzedSources.get(element) !== entry.url)
+                videoSelectedSources.get(element) === entry.url &&
+                videoAnalyzedSources.get(element) !== videoSourceKey(entry.url))
             .sort(([a], [b]) => distanceFromViewportCenter(a) - distanceFromViewportCenter(b));
         if (candidates.length === 0) return;
         const [element, entry] = candidates[0];
@@ -3338,14 +3340,14 @@ async function runVideoAnalysis(element, url) {
             if (response?.analysisState === 'resolved' && hasMetadata) {
                 videoDebug('analysis resolved', { keys: Object.keys(response.metadata).length });
                 if (addBadgeToElement(element, response.metadata, candidate, { mediaType: 'video' })) {
-                    videoAnalyzedSources.set(element, url);
+                    videoAnalyzedSources.set(element, videoSourceKey(url));
                 }
                 return;
             }
             if (response?.analysisState === 'confirmed-empty' && response.success === true) {
                 // ファイルは存在する（メタデータが無いだけ）。別候補は試さない。
                 videoDebug('analysis empty', { attempt: candidateIndex + 1 });
-                videoAnalyzedSources.set(element, url);
+                videoAnalyzedSources.set(element, videoSourceKey(url));
                 if (processedImages.get(element)?.badge?._mediaType === 'video') removeBadge(element);
                 return;
             }

@@ -275,8 +275,10 @@ const MEDIA_BOARD_FAILED_TTL_MS = 60 * 1000;
 //  - 投稿ページ HTML: 3〜6 秒のランダム待ち（gallery-dl の HTML 時代の wait-min/max）
 //  - ページ側は 5 分で 100 回まで（Hydrus のバースト上限）
 const MEDIA_BOARD_API_INTERVAL_MS = 350;
-const MEDIA_BOARD_PAGE_MIN_DELAY_MS = 3000;
-const MEDIA_BOARD_PAGE_MAX_DELAY_MS = 6000;
+// 実測: 250ms 間隔では 429（ユーザー実機）、3〜6 秒では 120 件連続で 0 件。
+// 間を取って 1.8〜2.4 秒から始め、429 を受けたらペナルティで 3〜6 秒帯へ移行する。
+const MEDIA_BOARD_PAGE_MIN_DELAY_MS = 1800;
+const MEDIA_BOARD_PAGE_MAX_DELAY_MS = 2400;
 const MEDIA_BOARD_PAGE_BUDGET_MAX = 100;
 const MEDIA_BOARD_PAGE_BUDGET_WINDOW_MS = 5 * 60 * 1000;
 const MEDIA_BOARD_API_BACKOFF_MS = 60 * 1000;
@@ -730,15 +732,13 @@ function mediaBoardPrimeListing() {
     mediaBoardListingState.lastAt = Date.now();
     const page = mediaBoardListingState.nextPage;
     mediaBoardListingPromise = (async () => {
-        // keyset（カーソル）は新しい順に 100 件ずつ返る。ページ指定より広く取れる。
+        // カーソル（keyset）だけを使う。実測で page 指定は 200 で空配列を返すことがあり
+        // （同じ URL が数分後には 100 件返る）、予備取得の当てにならない。
         const requests = [];
         const cursor = mediaBoardListingState.next;
         const keyset = new URLSearchParams({ tags, limit: String(MEDIA_BOARD_LISTING_LIMIT) });
         if (cursor) keyset.set('next', cursor);
         requests.push({ kind: 'keyset', url: `${MEDIA_BOARD_API}/keyset?${keyset.toString()}` });
-        // page 指定は空配列を返すことがある（実測）ので、keyset が空だったときだけ補助に使う。
-        const paged = new URLSearchParams({ tags, page: String(page), limit: String(MEDIA_BOARD_LISTING_LIMIT) });
-        requests.push({ kind: 'page', url: `${MEDIA_BOARD_API}?${paged.toString()}` });
 
         for (const request of requests) {
             if (mediaBoardGate('api') > 0) return;
@@ -881,7 +881,16 @@ function mediaBoardLookup(key, element, md5Hint = '') {
     });
     mediaBoardPending.set(key, promise);
     promise.then(record => {
-        if (record) mediaBoardRequestReanalysis(element);
+        if (record) {
+            mediaBoardRequestReanalysis(element);
+            return;
+        }
+        // 解決できなかった場合も「待機中の表示」を片付ける。
+        try {
+            window.__aiMetaViewerAnalysisSettled?.(element);
+        } catch (error) {
+            // 表示の後始末失敗は無視する。
+        }
     });
     return promise;
 }
@@ -1159,6 +1168,14 @@ window.SiteAdapters = [
         // アニメーション WebP は生成メタデータを持たず、走査だけ重い。
         // 判定できた時点で打ち切る（このサイト限定の宣言）。
         skipAnimatedWebp: true,
+        // 原本の解決待ちかどうか（UI 側で Analyzing を出すために使う）。
+        isAnalysisPending: (element) => {
+            if (!mediaBoardKey(element)) return false;
+            const record = mediaBoardResolveElement(element);
+            // 解決済み（画像・動画）も、解決不能と確定したものも「待機中」ではない。
+            if (record && (record.fileUrl || record.failed === true)) return false;
+            return true;
+        },
         // 動画と分かっている投稿のポスターは画像として解析しない。
         isAnalysisExcluded: (element) => {
             // 投稿として認識できる要素だけが対象（広告やナビの画像はそのまま解析する）。

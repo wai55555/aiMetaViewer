@@ -2965,8 +2965,8 @@ async function handleFetchVideoMetadata(videoUrl, signal, cacheUrl) {
             }
         }
         if (!isFile && fetchedRanges.length > 0 && !rangeValidator) {
+            // バリデータが無い CDN でも取得を続ける（total の不一致で改変は検出できる）。
             rangeIdentityUnavailable = true;
-            return null;
         }
         if (totalFetched + length > VIDEO_METADATA_MAX_BYTES) {
             fetchBudgetBlocked = true;
@@ -3020,10 +3020,18 @@ async function handleFetchVideoMetadata(videoUrl, signal, cacheUrl) {
                         return null;
                     }
                 } else if (fetchedRanges.length === 0) {
+                    // この CDN は ETag を返さず Last-Modified だけを返す。
+                    // どちらも無い場合は Content-Range の total 一致で同一性を判定する。
                     const etag = response.headers.get('etag');
-                    if (typeof etag === 'string' && etag.trim() && !/^W\//i.test(etag.trim())) {
-                        rangeValidator = { value: etag.trim() };
-                    }
+                    const lastModified = response.headers.get('last-modified');
+                    const strongEtag = typeof etag === 'string' && etag.trim() && !/^W\//i.test(etag.trim())
+                        ? etag.trim()
+                        : '';
+                    const dateValidator = typeof lastModified === 'string' && lastModified.trim()
+                        ? lastModified.trim()
+                        : '';
+                    const value = strongEtag || dateValidator;
+                    if (value) rangeValidator = { value };
                 }
                 if (range.total !== null) totalSize = range.total;
                 const body = await readVideoResponsePrefix(response, range.length, controller.signal);

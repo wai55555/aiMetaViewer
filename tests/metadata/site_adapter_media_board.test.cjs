@@ -546,10 +546,10 @@ test('the listing API covers posts without any per-post lookup', async () => {
     // match() が予備取得を開始するので、先に終わらせる（実機でも数百 ms で終わる）。
     await flush();
 
-    // keyset（カーソル）+ ページ指定の 2 本で 1 回分の予備取得。
-    assert.equal(listing(), 2, 'the listing prime makes two requests');
+    // カーソル（keyset）1 本だけ。page 指定は空配列を返すことがあるので使わない（実測）。
+    assert.equal(listing(), 1, 'the listing prime makes one cursor request');
     const listingUrls = calls.filter(call => call.url.includes('limit=100')).map(call => decodeURIComponent(call.url));
-    assert.ok(listingUrls.some(url => url.includes('/v2/posts/keyset?')), 'the cursor endpoint is used');
+    assert.ok(listingUrls.every(url => url.includes('/v2/posts/keyset?')), 'only the cursor endpoint is used');
     assert.ok(listingUrls.every(url => url.includes('tags=animated+ai-created')), 'the listing tags are reused');
     assert.equal(adapter.resolve(listThumb()), apiPost().file_url, 'the listing result is used');
     assert.equal(perPost(), 0, 'no per-post request was needed');
@@ -659,4 +659,16 @@ test('video analysis compares the post identity, not the signature', () => {
     assert.match(uiSource, /const sourceSame = videoSourceKey\(currentSource\) === videoSourceKey\(url\);/);
     assert.match(uiSource, /videoDebug\('analysis skipped'/);
     assert.match(uiSource, /videoDebug\('analysis failed'/);
+});
+
+test('a pending post shows Analyzing instead of silently doing nothing', () => {
+    // 順序が逆だと excluded が先に返り、Analyzing が一度も出ない。
+    const pendingIndex = contentSource.indexOf('isAnalysisPending?.(img)');
+    const excludedIndex = contentSource.indexOf('isAnalysisExcluded?.(img)');
+    assert.ok(pendingIndex > 0 && excludedIndex > pendingIndex, 'pending is evaluated before excluded');
+    assert.match(contentSource, /const pendingBadge = addAnalyzingBadge\(img\);/);
+    assert.match(contentSource, /settings\.showAnalyzingBadge !== false/);
+    assert.match(contentSource, /window\.__aiMetaViewerAnalysisSettled = element =>/);
+    // アダプターは解決失敗でも Analyzing を片付ける。
+    assert.match(adaptersSource, /window\.__aiMetaViewerAnalysisSettled\?\.\(element\);/);
 });

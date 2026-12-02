@@ -620,6 +620,25 @@ async function checkImageMetadata(img, requestOptions = {}) {
     if (Array.isArray(window.SiteAdapters)) {
         for (const adapter of SiteAdapters) {
             if (adapter.match()) {
+                // 原本の解決待ちを先に見る（excluded は「動画」等の確定除外だけ）。
+                // 順序を逆にすると、未確定の投稿がすべて除外扱いになり
+                // Analyzing が出ないまま何も表示されない。
+                if (adapter.isAnalysisPending?.(img) === true) {
+                    // 何も出ないと「壊れている」ように見えるので Analyzing を出し、
+                    // 解決後の再解析（または失効タイマー）で消す。
+                    if (!imageAnalyzingBadgeStates.has(img) && settings.showAnalyzingBadge !== false) {
+                        const pendingBadge = addAnalyzingBadge(img);
+                        if (pendingBadge) {
+                            const PENDING_BADGE_TIMEOUT_MS = 20000;
+                            const timer = setTimeout(() => {
+                                clearImageAnalyzingBadge(img);
+                            }, PENDING_BADGE_TIMEOUT_MS);
+                            imageAnalyzingBadgeStates.set(img, { runId: null, badge: pendingBadge, timer });
+                        }
+                    }
+                    logImageDiagnostic('analysis-skip', img, { reason: 'adapter-pending' });
+                    return;
+                }
                 if (adapter.isAnalysisExcluded?.(img)) {
                     logImageDiagnostic('analysis-skip', img, { reason: 'site-excluded' });
                     debugLog('[AI Meta Viewer] Image is excluded by site adapter:', src.substring(0, 80));
@@ -1604,6 +1623,7 @@ function reanalyzeElement(element) {
     if (element.tagName !== 'IMG') return;
     const run = () => {
         try {
+            clearImageAnalyzingBadge(element);
             processedImages.delete(element);
             imageAnalyzedSources.delete(element);
             viewportAnalysisQueue.enqueue(element);
@@ -1620,6 +1640,11 @@ function reanalyzeElement(element) {
     run();
 }
 window.__aiMetaViewerReanalyze = reanalyzeElement;
+// 原本の解決が「失敗」で終わったときにも Analyzing を片付けるための通知口。
+window.__aiMetaViewerAnalysisSettled = element => {
+    if (!element) return;
+    try { clearImageAnalyzingBadge(element); } catch (error) { /* ignore */ }
+};
 
 function isVideoMetadataUrl(value) {
     if (typeof value !== 'string' || !value) return false;
