@@ -80,6 +80,8 @@
     const ZTXT_ALLOWED_KEYWORDS = new Set([
         'parameters', 'prompt', 'workflow', 'generation_data',
         'Comment', 'Description', 'Software', 'Source',
+        // 旧 InvokeAI は `Dream` キーに記録を zTXt で書く。
+        'Dream',
     ]);
     const TEXT_INFLATE_CHUNK_SIZE = 16 * 1024;
     const LAYOUTS = Object.freeze({
@@ -708,7 +710,9 @@
         if (!signatureInfo || signatureInfo.mode !== 'Alpha') return null;
         const bitLength = readUint32(header, STEALTH_SIGNATURE_BITS / 8);
         // 長さフィールドの妥当性（バイト境界・上限・画素範囲）。
+        // 長さ 0 の署名一致は中身が無いので候補にしない（バッジの偽陽性を避ける）。
         if ((bitLength & 7) !== 0) return null;
+        if (bitLength === 0) return null;
         const byteLimit = signatureInfo.compressed ? MAX_STEALTH_COMPRESSED_BYTES : MAX_STEALTH_METADATA_BYTES;
         if (bitLength > byteLimit * 8) return null;
         if (STEALTH_HEADER_BITS + bitLength > width * height) return null;

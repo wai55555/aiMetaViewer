@@ -338,6 +338,9 @@ function extractExifMetadata(dataValue, options = {}) {
   let entryCountTotal = 0;
   let foundIncompleteValue = false;
   let requiredEnd = null;
+  // 項目から辿るサブIFDポインタ（Exif/GPS/Interop/SubIFD）の範囲外検出。
+  // 良いIFDを読めていれば無視してよいが、そこが唯一の経路なら「正常」にしない。
+  let invalidIfdPointer = false;
 
   const readEntryValue = (entryOffset, type, count) => {
     const typeSize = getExifTypeSize(type);
@@ -440,7 +443,14 @@ function extractExifMetadata(dataValue, options = {}) {
         for (let pointerIndex = 0; pointerIndex < count; pointerIndex += 1) {
           const pointerOffset = readTiffUint32(pointers.bytes, pointerIndex * 4, isLittleEndian);
           if (pointerOffset === null) return incomplete('ifd-pointer-truncated');
-          if (pointerOffset !== 0) queue.push(pointerOffset);
+          if (pointerOffset === 0) continue;
+          // 範囲外を指すサブIFDポインタは、辿る先が存在しない壊れた値。
+          // キューへ入れる前に検証し、無言で読み飛ばして正常扱いにしない。
+          if (pointerOffset < 8 || pointerOffset + 2 > declaredLength) {
+            invalidIfdPointer = true;
+            continue;
+          }
+          queue.push(pointerOffset);
         }
       }
     }
@@ -453,6 +463,11 @@ function extractExifMetadata(dataValue, options = {}) {
 
   if (foundIncompleteValue) {
     return incomplete('exif-value-truncated', requiredEnd);
+  }
+  // 有効な IFD から何も取れず、壊れたサブIFDポインタだけがあった場合は
+  // 「メタデータなし確定」にしない（読み残しの可能性を残す）。
+  if (invalidIfdPointer && Object.keys(metadata).length === 0) {
+    return invalid('invalid-ifd-pointer-range');
   }
   return setParserState(metadata,
     Object.keys(metadata).length > 0 ? PARSER_STATE_RESOLVED : PARSER_STATE_EMPTY_CONFIRMED);

@@ -13,6 +13,8 @@
     const TEXT_TYPE = /(?:CLIPTextEncode|TextEncode)/i;
     const SAMPLER_TYPE = /(?:KSampler|SamplerCustom)/i;
     const MODEL_TYPE = /(?:CheckpointLoader|UNETLoader|DiffusionModelLoader)/i;
+    // ガイダー鎖を持つグラフか（D1 のゲート）。BasicGuider 等のコアノードを含む。
+    const GUIDER_CHAIN_TYPE = /(?:Guider|MiniMaxH3Director)/i;
     const LORA_TYPE = /LoraLoader/i;
     const MAX_GRAPH_WORK = 100000;
     const MAX_GRAPH_LINKS = 20000;
@@ -144,6 +146,12 @@
         { type: 'JoinStringMulti', role: 'concat', partsPattern: '^string_\\d+$', sort: 'numeric', delimiterField: 'delimiter', defaultDelimiter: ' ' },
         { type: 'Text Concatenate', role: 'concat', partsPattern: '^text_[a-z]$', sort: 'alpha', delimiterField: 'delimiter', defaultDelimiter: ', ' },
         { type: 'SDPromptMerger', fields: ['text_g', 'text_l'], join: '\n' },
+
+        // --- director (MiniMaxH3) ----------------------------------------
+        // プロンプトは Director ノードが持ち、Guide → BasicGuider →
+        // SamplerCustomAdvanced の条件付け鎖でサンプラーへ届く（D1）。
+        { type: 'MiniMaxH3Director', fields: ['prompt'], widgets: ['prompt'] },
+        { type: 'MiniMaxH3DirectorGuide', fields: ['prompt'], widgets: ['prompt'] },
     ];
     BUILTIN_TEXT_RESOLVERS.forEach(spec => registerTextResolver(spec.type, spec));
 
@@ -796,6 +804,9 @@
         // 後処理グラフ（VHS_VideoCombine 等）であり、Unconnected を出さない。
         const hasGenerationAnchor = allNodes.some(node =>
             SAMPLER_TYPE.test(node.type) || TEXT_TYPE.test(node.type));
+        // ガイダー鎖（Director／Guide／Guider）があるグラフだけ、サンプラーの
+        // `guider` 入力から条件付けを辿る。無いグラフではコストを増やさない（D1）。
+        const hasGuiderChain = allNodes.some(node => GUIDER_CHAIN_TYPE.test(node.type));
         let outputs = allNodes.filter(node => OUTPUT_TYPE.test(node.type));
         if (outputs.length === 0) outputs = allNodes.filter(node => SAMPLER_TYPE.test(node.type));
         if (outputs.length === 0) outputs = [{ id: '__all__', title: 'Workflow', type: 'Workflow' }];
@@ -841,10 +852,37 @@
             for (const sampler of samplers) {
                 if (!consumeGraphWork(budget)) break;
                 const links = graph.inbound.get(sampler.id) || [];
-                for (const port of ['positive', 'negative']) {
+                // サンプラーが直接持つ positive／negative に加え、`guider` 入力の
+                // 先（BasicGuider 等）が持つ positive／negative／conditioning を
+                // 同じ組として扱う（Flux／SD3 の標準形を含む）。
+                const promptPorts = [];
+                for (const link of links) {
+                    const name = link.name.toLowerCase();
+                    if (name === 'positive' || name === 'negative') promptPorts.push({ port: name, link });
+                }
+                if (hasGuiderChain) {
                     for (const link of links) {
                         if (!consumeGraphWork(budget)) break;
-                        if (link.name.toLowerCase() !== port) continue;
+                        if (link.name.toLowerCase() !== 'guider') continue;
+                        const guider = graph.nodes.get(String(link.originId));
+                        if (!guider) continue;
+                        for (const guiderLink of graph.inbound.get(guider.id) || []) {
+                            if (!consumeGraphWork(budget)) break;
+                            const name = guiderLink.name.toLowerCase();
+                            if (name === 'positive' || name === 'negative') {
+                                promptPorts.push({ port: name, link: guiderLink });
+                            } else if (name === 'conditioning') {
+                                // 単一の conditioning ポートは正として扱う。
+                                promptPorts.push({ port: 'positive', link: guiderLink });
+                            }
+                        }
+                    }
+                }
+                for (const port of ['positive', 'negative']) {
+                    for (const entry of promptPorts) {
+                        if (!consumeGraphWork(budget)) break;
+                        if (entry.port !== port) continue;
+                        const link = entry.link;
                         const traversal = textNodesFrom(graph, link.originId, link.originSlot, budget, port);
                         for (const id of traversal.promptNodeIds) connectedPromptIds.add(id);
                         const entries = traversal.entries;
@@ -1052,11 +1090,39 @@
         'extrametadata', 'parameters', 'meta', 'imagemetadata',
     ]);
 
+    /** トップレベルに記録らしいフィールドがあるか。 */
+    function hasRecordFields(record) {
+        if (!record || typeof record !== 'object' || Array.isArray(record)) return false;
+        const candidates = ['positive', 'negative', 'seed', 'steps', 'sampler', 'cfg'];
+        for (const key of Object.keys(record)) {
+            const normalized = normalizePlatformKey(key);
+            for (const field of candidates) {
+                if ((PLATFORM_FIELD_ALIASES[field] || []).includes(normalized)) return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * ラッパーを 1 段剥がす。トップレベルに記録らしいフィールドがあれば、
+     * そちらを優先して剥がさない（トップレベルの prompt 等を捨てない）。
+     * ラッパーの値が JSON 文字列（二重エンコード）の場合も中身を読む。
+     * @param {*} record
+     * @returns {*}
+     */
     function unwrapPlatformRecord(record) {
-        if (!record || typeof record !== 'object') return record;
+        if (!record || typeof record !== 'object' || Array.isArray(record)) return record;
+        if (hasRecordFields(record)) return record;
         for (const key of Object.keys(record)) {
             if (!PLATFORM_RECORD_WRAPPERS.has(normalizePlatformKey(key))) continue;
             const inner = record[key];
+            if (typeof inner === 'string') {
+                const parsed = parseJson(inner);
+                if (parsed && typeof parsed === 'object' && !Array.isArray(parsed) && !looksLikeGraphRecord(parsed)) {
+                    return parsed;
+                }
+                continue;
+            }
             if (inner && typeof inner === 'object' && !Array.isArray(inner) && !looksLikeGraphRecord(inner)) {
                 return inner;
             }
@@ -1075,22 +1141,24 @@
         return false;
     }
 
-    // 番兵値（REQ-L2）。seed の -1 は「未設定」であり、表示もしないし、他の
-    // 記録の実値を上書きしない。同種の番兵は他の数値項目にも同じ扱いをする。
-    const SENTINEL_VALUES = new Set(['-1', '-1.0']);
+    // 番兵値（REQ-L2 / D4）。seed の -1 は「未設定」であり、表示もしないし、
+    // 他の記録の実値を上書きしない。適用範囲は未設定を表す seed 系に限る
+    // （LoRA 強度などの正当な -1 を落とさない）。
+    const SENTINEL_KEYS = new Set(['seed', 'noiseseed', 'seedvalue', 'randomseed', 'initialseed', 'seednumber']);
 
     /**
-     * 数値項目の番兵値か（REQ-L2）。
-     * @param {string} key - Grid の項目名（呼び出し側の意図を残すため受け取る）
+     * 番兵値か（REQ-L2 / D4）。
+     * @param {string} key - Grid の項目名
      * @param {*} value
      * @returns {boolean}
      */
     function isSentinelValue(key, value) {
         if (!key) return false;
+        if (!SENTINEL_KEYS.has(normalizePlatformKey(key))) return false;
         const text = display(value);
         if (!text) return false;
-        if (!/^-?\d+(?:\.\d+)?$/.test(text)) return false;
-        return SENTINEL_VALUES.has(text);
+        const number = Number(text);
+        return Number.isFinite(number) && number === -1;
     }
 
     /**
@@ -1231,22 +1299,21 @@
             : '';
         const containerNegative = display(source.negative_prompt);
 
-        const graphPrimary = graphs.find(item =>
-            item.summary.positive.length > 0 || item.summary.negative.length > 0) || null;
-        const recordPrimary = records.find(item =>
-            item.record.positive || item.record.negative) || null;
+        // 完全なペア（正・負の両方）を持つ記録を優先する（D2）。
+        const hasPair = item => item.summary.positive.length > 0 && item.summary.negative.length > 0;
+        const graphPrimary = graphs.find(hasPair) ||
+            graphs.find(item => item.summary.positive.length > 0 || item.summary.negative.length > 0) || null;
+        const recordHasPair = item => Boolean(item.record.positive && item.record.negative);
+        const recordPrimary = records.find(recordHasPair) ||
+            records.find(item => item.record.positive || item.record.negative) || null;
 
         if (graphPrimary) {
             // (A) サンプラーに接続されたグラフが正。正／負は同一の記録から取る。
             summary.primary = 'graph';
             appendEntries(summary.positive, entrySeen.positive, graphPrimary.summary.positive);
             appendEntries(summary.negative, entrySeen.negative, graphPrimary.summary.negative);
-        } else if (containerText || containerNegative) {
-            summary.primary = 'container';
-            if (containerText) appendEntries(summary.positive, entrySeen.positive, [{ label: 'Prompt', text: containerText }]);
-            if (containerNegative) appendEntries(summary.negative, entrySeen.negative, [{ label: 'Negative Prompt', text: containerNegative }]);
         } else if (recordPrimary) {
-            // (B) プラットフォーム記録が正。由来を明示する。
+            // (B) プラットフォーム記録が正。container の素の値より記録のペアを採る（D2）。
             summary.primary = 'record';
             if (recordPrimary.record.positive) {
                 appendEntries(summary.positive, entrySeen.positive, [
@@ -1263,7 +1330,12 @@
                 label: recordPrimary.label,
                 reason: 'graph-prompts-unresolved',
             };
+        } else if (containerText || containerNegative) {
+            summary.primary = 'container';
+            if (containerText) appendEntries(summary.positive, entrySeen.positive, [{ label: 'Prompt', text: containerText }]);
+            if (containerNegative) appendEntries(summary.negative, entrySeen.negative, [{ label: 'Negative Prompt', text: containerNegative }]);
         } else if (a1111) {
+            // (C) A1111 parameters。由来を明示する。
             summary.primary = 'parameters';
             summary.fallback = {
                 source: 'parameters',
@@ -1305,13 +1377,11 @@
             appendEntries(summary.models, entrySeen.models, recordPrimary.record.models);
             appendEntries(summary.loras, entrySeen.loras, recordPrimary.record.loras);
         }
+        // グラフは表示対象そのものなので、正でなくても models／LoRAs を拾う。
+        // 記録側は「正の記録」だけを見る（D2）。他の記録のモデル名は混ぜない。
         for (const item of graphs) {
             appendEntries(summary.models, entrySeen.models, item.summary.models);
             appendEntries(summary.loras, entrySeen.loras, item.summary.loras);
-        }
-        for (const item of records) {
-            appendEntries(summary.models, entrySeen.models, item.record.models);
-            appendEntries(summary.loras, entrySeen.loras, item.record.loras);
         }
         // Unconnected はグラフの表示補助。アンカーの無いグラフは自分で空を返す。
         for (const item of graphs) {

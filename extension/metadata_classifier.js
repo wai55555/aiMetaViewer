@@ -77,6 +77,8 @@
     // Platform records interpreted field by field (extraMetadata family).
     const PLATFORM_RECORD_KEYS = new Set([
         'invokeaimetadata', 'suiimageparams', 'sdmetadata', 'generationmetadata',
+        // 旧 InvokeAI は `Dream` キーに記録を書く（zTXt でも運ばれる）。
+        'dream',
     ]);
 
     // Prose carriers: promoted only when the text looks like a generation record.
@@ -133,10 +135,21 @@
     /** Content patterns that promote a prose carrier to a generation record. */
     const A1111_TEXT = /(?:^|\n)[ \t]*(?:Negative prompt:|Steps:[ \t]*\d)/i;
     const MIDJOURNEY_TEXT = /Job ID:|\s--(?:ar|v|seed|stylize|chaos|quality|no|sref|cref|profile|style|weird|tile)\b/i;
-    const JSON_RECORD = /"(?:class_type|widgets_values|nodes|v4_prompt|v4_negative_prompt|prompt|uc|sampler_name|steps|seed)"\s*:/;
-    /** 既知のプラットフォーム記録スキーマ（追補2）。 */
-    const PLATFORM_SCHEMA = /"(?:sui_image_params|invokeai_metadata|sd-metadata|generation_data|generationData)"\s*:/;
 
+    // JSON の生成記録形。強い固有キーは単独で昇格させる。弱いキー（seed／steps／
+    // 汎用 prompt 等）は単独では昇格させず、2 つ以上の一致を要求する（D3）。
+    // 例: `{"prompt":"a cat"}` だけの散文はキャプションであって記録ではない。
+    const STRONG_JSON_SPELLINGS = [
+        'class_type', 'widgets_values', 'nodes', 'links',
+        'v4_prompt', 'v4_negative_prompt', 'uc',
+        'sui_image_params', 'invokeai_metadata', 'sd-metadata', 'sd_metadata',
+        'generation_data', 'generationData', 'Dream',
+    ];
+    const WEAK_JSON_SPELLINGS = [
+        'prompt', 'negativePrompt', 'negative_prompt', 'seed', 'steps',
+        'sampler', 'samplerName', 'sampler_name', 'cfg', 'cfgScale', 'cfg_scale',
+        'model', 'scheduler', 'guidance',
+    ];
     /**
      * Key normaliser: lowercase, ASCII alphanumerics only.
      * The `©` of QuickTime atoms and the separators of `Video Tag:` names all
@@ -159,6 +172,41 @@
         if (typeof value !== 'string') return false;
         const head = value.trimStart()[0];
         return head === '{' || head === '[';
+    }
+
+    const STRONG_JSON_KEYS = new Set(STRONG_JSON_SPELLINGS.map(normalizeKey));
+    const WEAK_JSON_KEYS = new Set(WEAK_JSON_SPELLINGS.map(normalizeKey));
+    const escapeRegExp = text => String(text).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const STRONG_JSON_TEXT = new RegExp(`"(?:${STRONG_JSON_SPELLINGS.map(escapeRegExp).join('|')})"\\s*:`);
+    const WEAK_JSON_TEXT = WEAK_JSON_SPELLINGS.map(spelling => new RegExp(`"${escapeRegExp(spelling)}"\\s*:`));
+
+    /**
+     * JSON の生成記録形か（D3）。
+     * 強い固有キーは単独で昇格、弱いキーは 2 つ以上の一致を要求する。
+     * パース済みの値も同じ規則で見る（形だけで無条件に生成扱いにしない）。
+     * @param {*} value - 文字列（JSON テキスト）またはオブジェクト
+     * @returns {boolean}
+     */
+    function hasJsonGenerationShape(value) {
+        if (value && typeof value === 'object' && !Array.isArray(value)) {
+            const keys = Object.keys(value).map(normalizeKey);
+            if (keys.length === 0) return false;
+            if (keys.some(key => STRONG_JSON_KEYS.has(key))) return true;
+            return keys.filter(key => WEAK_JSON_KEYS.has(key)).length >= 2;
+        }
+        if (typeof value !== 'string') return false;
+        const text = value.trim();
+        if (!looksStructured(text)) return false;
+        // 強い固有キーは単独で昇格。
+        if (STRONG_JSON_TEXT.test(text)) return true;
+        // 弱いキーは 2 つ以上そろったときだけ昇格。
+        let weakMatches = 0;
+        for (const pattern of WEAK_JSON_TEXT) {
+            if (!pattern.test(text)) continue;
+            weakMatches += 1;
+            if (weakMatches >= 2) return true;
+        }
+        return false;
     }
 
     /**
@@ -209,26 +257,20 @@
     }
 
     /**
-     * 散文が生成記録の様式に一致するか（REQ-G5）。
+     * 散文が生成記録の様式に一致するか（REQ-G5 / D3）。
      * 言語や文面のブラックリストは作らない。既知の生成様式に当たるかだけを見る。
      * @param {*} value
      * @returns {boolean}
      */
     function hasGenerationText(value) {
         if (value == null) return false;
-        if (typeof value === 'object') {
-            // 既にパース済みの記録（NovelAI Comment 等）。
-            return true;
-        }
+        if (typeof value === 'object') return hasJsonGenerationShape(value);
         if (typeof value !== 'string') return false;
         const text = value.trim();
         if (!text) return false;
         if (A1111_TEXT.test(text)) return true;
         if (MIDJOURNEY_TEXT.test(text)) return true;
-        // JSON 様式は「生成記録の形」なので中身のキーで判定する。
-        // プラットフォーム記録（sui_image_params 等）も生成記録の形（追補2）。
-        if (looksStructured(text)) return PLATFORM_SCHEMA.test(text) || JSON_RECORD.test(text);
-        return false;
+        return hasJsonGenerationShape(text);
     }
 
     /**
@@ -282,9 +324,9 @@
             return entry(CATEGORY.PROVENANCE, 'empty');
         }
 
-        // The video parser's own marker: it only appears when a graph or a
-        // ComfyUI tag was interpreted.
-        if (normalized === 'generator') return entry(CATEGORY.GENERATION, 'generator-marker');
+        // 生成元の帰属（`generator`／`Generator`）は来歴。単独では生成記録ではなく、
+        // 実際のシグナルは prompt／workflow 側が持つ（D3）。
+        if (normalized === 'generator') return entry(CATEGORY.PROVENANCE, 'generator-attribution');
 
         // Stealth payloads are structured generation records.
         if (/^stealth\s*png\s*info/i.test(rawKey)) return entry(CATEGORY.GENERATION, 'stealth-payload');
@@ -459,6 +501,7 @@
         hasDisplaySignal,
         hasStealthGenerationCarrier,
         hasGenerationText,
+        hasJsonGenerationShape,
         isDateKey,
         isDateValue,
         isOpaqueToken,

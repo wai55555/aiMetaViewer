@@ -353,8 +353,11 @@ function dedupeWebmTags(metadata) {
         if (seen.has(tag.name)) continue;
         seen.add(tag.name);
         if (isPromotedVideoTag(tag.name) && typeof tag.value === 'string') {
+            // 値は名前付きフィールド側に全文がある。ここには「どれくらいの
+            // 大きさだったか」だけを残し、二重表示を避ける（D4）。
             result.push({
                 name: tag.name,
+                length: tag.value.length,
                 ...(Number.isSafeInteger(tag.binaryLength) ? { binaryLength: tag.binaryLength } : {}),
                 promoted: true,
             });
@@ -363,6 +366,19 @@ function dedupeWebmTags(metadata) {
         result.push(tag);
     }
     metadata['WebM Tags'] = result;
+}
+
+/**
+ * 来歴しか無かったときの状態。走査が完了していると確認できたときだけ
+ * 「メタデータなし確定」にし、未完了なら unresolved を保つ（MP4 と同じ扱い）。
+ * @param {boolean} complete - 対象区間を最後まで走査できたか
+ * @param {string} reason - 未完了の理由
+ * @returns {{state:string, details:Object}}
+ */
+function videoEmptyStateAfterGate(complete, reason) {
+    return complete
+        ? { state: 'empty-confirmed', details: {} }
+        : { state: 'unresolved', details: { reason: reason || 'incomplete-scan' } };
 }
 
 /**
@@ -932,9 +948,15 @@ async function scanWebmVideoMetadata(readRange, totalSize, options = {}) {
         }
         offset = next; // skip Cluster payloads using their validated EBML size
     }
-    return Object.keys(collectedMetadata).length > 0 && !finalizeVideoMetadata(collectedMetadata)
-        ? videoParserResult(collectedMetadata, 'resolved', { format: 'webm' })
-        : videoParserResult({}, 'empty-confirmed', { format: 'webm' });
+    if (Object.keys(collectedMetadata).length > 0 && !finalizeVideoMetadata(collectedMetadata)) {
+        return videoParserResult(collectedMetadata, 'resolved', { format: 'webm' });
+    }
+    // 宣言サイズまで走査できたかを最終状態へ反映する。届いていないのに
+    // empty-confirmed を返すと、来歴だけの動画が「メタデータなし確定」で固定される。
+    // サイズ未宣言（unknown-size）は totalSize まで読めた時点で完了とみなす。
+    const scanComplete = declaredSegmentEnd === null || segmentEnd >= declaredSegmentEnd;
+    const empty = videoEmptyStateAfterGate(scanComplete, 'incomplete-segment');
+    return videoParserResult({}, empty.state, { format: 'webm', ...empty.details });
 }
 
 function extractWebmVideoMetadata(input, options = {}) {
@@ -960,9 +982,13 @@ function extractWebmVideoMetadata(input, options = {}) {
             }
             childOffset = child.end;
         }
-        return Object.keys(collectedMetadata).length > 0 && !finalizeVideoMetadata(collectedMetadata)
-            ? videoParserResult(collectedMetadata, 'resolved', { format: 'webm' })
-            : null;
+        if (Object.keys(collectedMetadata).length === 0) return null;
+        if (!finalizeVideoMetadata(collectedMetadata)) {
+            return videoParserResult(collectedMetadata, 'resolved', { format: 'webm' });
+        }
+        // 来歴のみ。区間は最後まで読めているので、入力が完全なら「なし確定」。
+        // 判定は呼び出し側の最終状態へ委ねる（null = 続きの要素を走査する）。
+        return null;
     };
     while (offset < bytes.length) {
         if (++elementsVisited > WEBM_MAX_ELEMENTS) return videoParserResult({}, 'resource-limit', { format: 'webm', reason: 'element-limit' });
@@ -984,8 +1010,12 @@ function extractWebmVideoMetadata(input, options = {}) {
         }
         offset = top.end;
     }
-    if (!inputComplete) return videoParserResult({}, 'unresolved', { format: 'webm', reason: 'incomplete-input' });
-    return videoParserResult({}, segmentFound ? 'empty-confirmed' : 'unresolved', { format: 'webm' });
+    // MP4 と同じ規則: 走査が完了していると確認できたときだけ「なし確定」。
+    // 入力が途中で切れている場合は unresolved を保つ（再取得の余地を残す）。
+    const complete = inputComplete;
+    if (!segmentFound) return videoParserResult({}, 'unresolved', { format: 'webm' });
+    const empty = videoEmptyStateAfterGate(complete, 'incomplete-input');
+    return videoParserResult({}, empty.state, { format: 'webm', ...empty.details });
 }
 
 function detectVideoContainer(input) {

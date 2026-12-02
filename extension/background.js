@@ -352,7 +352,10 @@ const browserAPI = (() => {
 // 環境検出
 const isFirefox = typeof browser !== 'undefined';
 const isChrome = typeof chrome !== 'undefined' && !isFirefox;
-const PNG_SCANNER_CACHE_VERSION = 'png-scanner-v5';
+const PNG_SCANNER_CACHE_VERSION = 'png-scanner-v6';
+// 画素 LSB の署名だけを確認できた状態（通常メタデータは無い）。
+// 負キャッシュ（empty-confirmed）とは区別し、返却時も候補として扱う。
+const STEALTH_CANDIDATE_STATE = 'stealth-candidate';
 const CACHE_ENTRY_MARKER = 'aiMetaViewerCacheEntry';
 
 // 永続化LRUキャッシュクラス (browserAPI.storage.local使用)
@@ -598,7 +601,7 @@ class PersistentLRUCache {
 
 // 動画メタデータのキャッシュ版数。動画パーサの判定を変えたらこの値を上げる。
 // 旧版で保存されたエントリは読み出し時に捨てられ、次回表示で再解析される。
-const VIDEO_PARSER_CACHE_VERSION = 'video-parser-v2';
+const VIDEO_PARSER_CACHE_VERSION = 'video-parser-v3';
 
 // 永続キャッシュインスタンス
 const metadataCache = new PersistentLRUCache(2000);
@@ -920,7 +923,7 @@ const HTTP_OK_STATUS = 200;
 const HTTP_PARTIAL_CONTENT_STATUS = 206;
 
 // --- 解析の集約予算 ---
-const PARSER_CACHE_VERSION = 'parser-v2';
+const PARSER_CACHE_VERSION = 'parser-v3';
 // PNGの単一ファイルサイズ上限は撤廃したままにする。制御対象は同時性である。
 // content script は複数frame・複数tabから要求を送るため、Service Worker が
 // 唯一の集約点となる。以下の上限は必ずここで適用する。
@@ -1327,6 +1330,60 @@ function createReplayStream(bufferedChunks, reader) {
     };
 }
 
+// stealth 署名プローブ用に控える先頭バイトの上限（stream 経路）。
+const PNG_STREAM_PROBE_TAP_BYTES = 1024 * 1024;
+
+/**
+ * stream の先頭 bytes を上限付きで控えるラッパー。
+ * 署名プローブ（追補5 A'）は、既に流れている先頭 bytes だけで判定する。
+ * 追加の取得は行わず、上限を超えた分は捨てる。
+ * @param {Object} stream
+ * @param {number} limit
+ * @returns {Object} - stream 互換オブジェクト（headBytes 付き）
+ */
+function createHeadTapStream(stream, limit) {
+    const collected = [];
+    let total = 0;
+    const tap = chunk => {
+        if (total >= limit || !chunk || typeof chunk.length !== 'number') return;
+        const take = Math.min(chunk.length, limit - total);
+        if (take > 0) collected.push(chunk.subarray(0, take));
+        total += take;
+    };
+    return {
+        cancel: reason => (typeof stream.cancel === 'function' ? stream.cancel(reason) : Promise.resolve()),
+        cleanup: reason => (typeof stream.cleanup === 'function' ? stream.cleanup(reason) : Promise.resolve()),
+        getReader() {
+            const reader = stream.getReader();
+            return {
+                async read() {
+                    const record = await reader.read();
+                    if (record && record.done !== true && record.value) {
+                        const chunk = record.value instanceof Uint8Array
+                            ? record.value
+                            : new Uint8Array(record.value.buffer || record.value);
+                        tap(chunk);
+                    }
+                    return record;
+                },
+                cancel: reason => (typeof reader.cancel === 'function' ? reader.cancel(reason) : Promise.resolve()),
+                releaseLock: () => reader.releaseLock?.(),
+            };
+        },
+        /** 控えた先頭バイト（コピーを返す）。 */
+        headBytes() {
+            if (total === 0) return null;
+            const out = new Uint8Array(total);
+            let offset = 0;
+            for (const part of collected) {
+                out.set(part, offset);
+                offset += part.length;
+            }
+            return out;
+        },
+    };
+}
+
 /**
  * 全body stream の PNG 解析を集約ゲート配下で実行する。
  * ゲート枠を取得してから stream を開くため、枠待ちの間に転送を始めない。
@@ -1363,14 +1420,19 @@ async function runGatedPngStreamScan({ charge, context, openStream }) {
         clearTimeout(openTimer);
         openTimer = null;
         if (!stream) return null;
+        // 流れている先頭 bytes を控え、署名プローブに使う（追加取得なし）。
+        const tap = createHeadTapStream(stream, PNG_STREAM_PROBE_TAP_BYTES);
         const result = await scanPngMetadataStream(
-            withStallTimeout(stream, onStall, controller.signal),
+            withStallTimeout(tap, onStall, controller.signal),
             {
                 signal: controller.signal,
                 debugAllDetections: context?.debugAllDetections === true,
                 forceStealth: context?.forceStealth === true,
             }
         );
+        if (result && typeof result === 'object') {
+            result.streamHead = tap.headBytes();
+        }
         if (stalled) {
             const stallError = new Error(
                 `PNG stream stalled for more than ${PNG_STREAM_STALL_TIMEOUT_MS}ms.`
@@ -3061,15 +3123,19 @@ async function handleFetchVideoMetadata(videoUrl, signal, cacheUrl) {
                     return null;
                 }
                 if (rangeValidator) {
-                    const observedValidator = response.headers.get('etag');
-                    if (observedValidator && observedValidator !== rangeValidator.value) {
+                    // 検証子は種類ごとに比べる。ETag の欄に Last-Modified を入れて
+                    // 突き合わせると、同じ応答でも必ず不一致になってしまう。
+                    const observedValidator = response.headers.get(rangeValidator.kind);
+                    if (typeof observedValidator === 'string' && observedValidator.trim() &&
+                        observedValidator.trim() !== rangeValidator.value) {
                         rangeRepresentationChanged = true;
                         await cancelResponseBody(response);
                         return null;
                     }
                 } else if (fetchedRanges.length === 0) {
                     // この CDN は ETag を返さず Last-Modified だけを返す。
-                    // どちらも無い場合は Content-Range の total 一致で同一性を判定する。
+                    // どちらも無い場合は同一性なしとして扱い、Content-Range の
+                    // total 一致だけで判定する（取得は続行する）。
                     const etag = response.headers.get('etag');
                     const lastModified = response.headers.get('last-modified');
                     const strongEtag = typeof etag === 'string' && etag.trim() && !/^W\//i.test(etag.trim())
@@ -3078,8 +3144,8 @@ async function handleFetchVideoMetadata(videoUrl, signal, cacheUrl) {
                     const dateValidator = typeof lastModified === 'string' && lastModified.trim()
                         ? lastModified.trim()
                         : '';
-                    const value = strongEtag || dateValidator;
-                    if (value) rangeValidator = { value };
+                    if (strongEtag) rangeValidator = { kind: 'etag', value: strongEtag };
+                    else if (dateValidator) rangeValidator = { kind: 'last-modified', value: dateValidator };
                 }
                 if (range.total !== null) totalSize = range.total;
                 const body = await readVideoResponsePrefix(response, range.length, controller.signal);
@@ -3341,6 +3407,26 @@ async function handleFetchImageMetadata(imageUrl) {
             cachedMetadata: cachedMetadata
         });
 
+        if (cachedMetadata.cacheEntryState === STEALTH_CANDIDATE_STATE) {
+            // 署名プローブの候補。通常メタデータは無い（来歴が同居していれば
+            // そのまま返す）が、表示は成立させる。
+            return isFileScheme
+                ? {
+                    analysisState: 'resolved',
+                    success: true,
+                    metadata: cachedMetadata,
+                    parserState: 'resolved',
+                    stealthCandidate: true,
+                    cached: true,
+                }
+                : {
+                    success: true,
+                    metadata: cachedMetadata,
+                    analysisState: 'resolved',
+                    stealthCandidate: true,
+                    cached: true,
+                };
+        }
         if (cachedMetadata.cacheEntryState === 'empty-confirmed' ||
             cachedMetadata.cacheEntryState === 'unsupported-format') {
             if (!isFileScheme) return { success: true, metadata: {}, cached: true };
@@ -4996,12 +5082,15 @@ async function handleFetchImageMetadata(imageUrl) {
             // 追補5 A': 通常抽出で生成／workflow シグナルが得られなかった PNG に
             // 限り、既に取得済みのヘッドバイトだけで stealth 署名を確認する。
             // 追加の取得はせず、判定できなければ何もしない。
+            const probeBytes = buffer || scanResult.streamHead || null;
+            // 控えた先頭バイトは応答・キャッシュへ持ち込まない。
+            delete scanResult.streamHead;
             const stealthProbe = (() => {
-                if (forcedStealthScan || !buffer) return null;
+                if (forcedStealthScan || !probeBytes) return null;
                 if (hasDisplayableMetadata(scanResult.metadata)) return null;
                 if (typeof probeStealthSignature !== 'function') return null;
                 try {
-                    return probeStealthSignature(buffer);
+                    return probeStealthSignature(probeBytes);
                 } catch (error) {
                     return null;
                 }
@@ -5014,7 +5103,12 @@ async function handleFetchImageMetadata(imageUrl) {
                     : await metadataCache.set(
                         imageUrl,
                         scanResult.metadata,
-                        { scannerVersion: PNG_SCANNER_CACHE_VERSION },
+                        {
+                            scannerVersion: PNG_SCANNER_CACHE_VERSION,
+                            // 署名プローブで拾った候補は、キャッシュから返すときも
+                            // 候補として扱う（2回目以降もバッジを出す）。
+                            ...(stealthCandidate ? { parserState: STEALTH_CANDIDATE_STATE } : {}),
+                        },
                     );
                 if (!isFileScheme && cacheResult && cacheResult.reason === 'size-limit') {
                     scanResult.diagnostics = [
@@ -5057,6 +5151,12 @@ async function handleFetchImageMetadata(imageUrl) {
                 // stealth がある。バッジを出してモーダル経由の全文抽出へ繋ぐ
                 // （追補5 A'）。負キャッシュは書かない（バッジの再現性のため）。
                 if (stealthCandidate) {
+                    // 候補は「なし確定」ではない。キャッシュにも候補として残し、
+                    // 2 回目以降の表示でバッジが消えないようにする。
+                    await metadataCache.set(imageUrl, {}, {
+                        scannerVersion: PNG_SCANNER_CACHE_VERSION,
+                        parserState: STEALTH_CANDIDATE_STATE,
+                    });
                     const candidateResult = isFileScheme
                         ? createFileResult({
                             state: 'resolved',

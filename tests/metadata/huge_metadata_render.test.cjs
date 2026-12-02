@@ -176,8 +176,9 @@ function createDocument() {
 /**
  * ui.js をスタブ上で読み込み、クリップボードへ渡された文字列を記録する。
  */
-function loadUi() {
+function loadUi(handlers = {}) {
     const clipboard = [];
+    const dispatch = [];
     const document = createDocument();
     const context = {
         console,
@@ -200,7 +201,17 @@ function loadUi() {
         parseFloat,
         document,
         navigator: { clipboard: { writeText: async text => { clipboard.push(text); } } },
-        chrome: { runtime: { lastError: undefined, sendMessage: () => {} } },
+        chrome: {
+            runtime: {
+                lastError: undefined,
+                sendMessage(message, callback) {
+                    dispatch.push(message);
+                    const handler = handlers[message.action];
+                    const response = handler ? handler(message) : { success: false };
+                    if (typeof callback === 'function') setTimeout(() => callback(response), 0);
+                },
+            },
+        },
     };
     context.window = context;
     context.MetadataClassifier = MetadataClassifier;
@@ -208,7 +219,7 @@ function loadUi() {
     context.settings = {};
     vm.createContext(context);
     vm.runInContext(uiSource, context, { filename: 'ui.js' });
-    return { context, document, clipboard, body: document.body };
+    return { context, document, clipboard, dispatch, body: document.body };
 }
 
 // ---------------------------------------------------------------------------
@@ -268,8 +279,8 @@ function hugeMetadata() {
  * createModal は overlay を返すだけで body へは挿さない（呼び出し側の責務）。
  * テストでも実際の呼び出しと同じ順序で挿す。
  */
-async function openModal(context, document, metadata) {
-    const overlay = await context.createModal(metadata, null, {});
+async function openModal(context, document, metadata, imageUrl = null) {
+    const overlay = await context.createModal(metadata, imageUrl, {});
     document.body.appendChild(overlay);
     return overlay;
 }
@@ -421,4 +432,96 @@ test('raw sections render without wrapping, summary sections keep their wrapping
     assert.match(uiCss, /\.ai-meta-text-area\.ai-meta-text-area-raw\s*\{[^}]*white-space:\s*pre;/);
     assert.match(uiCss, /\.ai-meta-text-area\.ai-meta-text-area-raw\s*\{[^}]*overflow-x:\s*auto;/);
     assert.equal(/\.ai-meta-text-area\.ai-meta-text-area-raw\s*\{[^}]*break-all/.test(uiCss), false);
+});
+
+// ---------------------------------------------------------------------------
+// PR前 項目3: 上限で切り詰めたセクションは編集させない（コピーの不整合解消）
+// ---------------------------------------------------------------------------
+
+test('項目3: a display-limited section is read-only and copies the full source', async () => {
+    const { context, document, clipboard } = loadUi();
+    const metadata = hugeMetadata();
+    const overlay = await openModal(context, document, metadata);
+    const content = overlay.querySelector('.ai-meta-modal-content');
+    const rawSection = sectionNode(content, 'workflow');
+    const area = rawSection.querySelector('.ai-meta-text-area');
+    // 切り詰めているセクションは編集できない（編集すると保存文が欠ける）。
+    assert.notEqual(area.contentEditable, 'true');
+    assert.equal(area.dataset.displayLimited, 'true');
+    const copyBtn = rawSection.querySelectorAll('.ai-meta-copy-btn').find(node => node.textContent === 'Copy');
+    copyBtn.click();
+    await new Promise(resolve => setTimeout(resolve, 0));
+    assert.equal(clipboard[0], metadata.workflow);
+});
+
+test('項目3: a normal section stays editable and copies the edited text', async () => {
+    const { context, document, clipboard } = loadUi();
+    // A1111 の positive は編集可能なセクション（ComfyUI の要約は読み取り専用）。
+    const overlay = await openModal(context, document, {
+        parameters: 'a fox under snow\nSteps: 20, Sampler: Euler a',
+    });
+    const content = overlay.querySelector('.ai-meta-modal-content');
+    const section = sectionNode(content, 'positive');
+    const area = section.querySelector('.ai-meta-text-area');
+    assert.equal(area.contentEditable, 'true');
+    // 利用者が書き換えたら、コピーも編集後の本文に従う（従来どおり）。
+    area.textContent = 'edited prompt';
+    area.dispatch('input');
+    const copyBtn = section.querySelectorAll('.ai-meta-copy-btn').find(node => node.textContent === 'Copy');
+    copyBtn.click();
+    await new Promise(resolve => setTimeout(resolve, 0));
+    assert.equal(clipboard[0], 'edited prompt');
+});
+
+// ---------------------------------------------------------------------------
+// PR前 項目5: Other Settings も raw 表示（pre ＋横スクロール）
+// ---------------------------------------------------------------------------
+
+test('項目5: Other Settings renders with the raw (non-wrapping) class', async () => {
+    const { context, document } = loadUi();
+    const overlay = await openModal(context, document, {
+        generator: 'ComfyUI',
+        workflow: { nodes: [{ id: 1, type: 'CLIPTextEncode', widgets_values: ['a fox'] }] },
+        parameters: 'Version: ComfyUI',
+    });
+    const content = overlay.querySelector('.ai-meta-modal-content');
+    const other = sectionNode(content, 'other');
+    assert.ok(other, 'Other Settings section exists');
+    const area = other.querySelector('.ai-meta-text-area');
+    assert.equal(area.classList.contains('ai-meta-text-area-raw'), true);
+});
+
+// ---------------------------------------------------------------------------
+// PR前 項目5b: Stealth 結果も上限つき描画経路を通る
+// ---------------------------------------------------------------------------
+
+test('項目5b: the stealth result is rendered through the bounded path', async () => {
+    const hugePayload = '{"prompt":"' + 's'.repeat(90000) + '"}';
+    const { context, document } = loadUi({
+        probePngInfo: () => ({ success: true, format: 'png', colorType: 6, bitDepth: 8, stealthEligible: true }),
+        scanStealthMetadata: () => ({
+            success: true,
+            stealth: { key: 'Stealth PNG Info (Alpha)', value: hugePayload, compressed: false },
+        }),
+    });
+    const overlay = await openModal(context, document, {}, 'https://example.test/a.png');
+    const content = overlay.querySelector('.ai-meta-modal-content');
+    const stealth = sectionNode(content, 'stealth');
+    assert.ok(stealth, 'the stealth section is offered');
+    // PNG ヘッダの probe が返るまで待つ（トリガーは probe 後にマウントされる）。
+    await new Promise(resolve => setTimeout(resolve, 20));
+    const footer = overlay.querySelector('.ai-meta-modal-footer');
+    const trigger = footer.querySelectorAll('.ai-meta-copy-all-btn')
+        .find(node => node.textContent === 'Check stealth metadata');
+    assert.ok(trigger, 'the scan trigger is available');
+    trigger.click();
+    await new Promise(resolve => setTimeout(resolve, 20));
+    const area = stealth.querySelector('.ai-meta-text-area');
+    assert.ok(area, 'the payload is rendered');
+    const limit = context.AI_META_RENDER_LIMITS.sectionText;
+    assert.ok(area.textContent.length <= limit + 512,
+        `stealth payload render is bounded (${area.textContent.length})`);
+    assert.match(area.textContent, /display limited: showing the first 65536/);
+    // 保持しているデータは全文のまま。
+    assert.equal(area.aiMetaSourceText, hugePayload);
 });

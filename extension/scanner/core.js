@@ -165,7 +165,8 @@ function filterUrlsByCache(uniqueUrls, urlToImagesMap) {
             const meta = localMetadataCache.get(url);
             fetchResults.set(url, meta);
             processedCount += associatedImages.length;
-            if (meta && Object.keys(meta).length > 0) {
+            // 署名プローブの候補は中身が空でも「あり」側に数える。
+            if (meta && (Object.keys(meta).length > 0 || meta.stealthCandidate === true)) {
                 foundCount += associatedImages.length;
             }
             return false;
@@ -207,14 +208,27 @@ async function fetchMetadataBatch(urlsToFetch, urlToImagesMap, onProgress, isCan
                     imageUrl: url
                 });
 
-                const hasMetadata = response && response.success === true &&
-                    response.metadata && Object.keys(response.metadata).length > 0;
-                const verifiedNotFound = response && response.success === true &&
+                // 署名プローブで拾った候補は「メタデータなし確定」ではない。
+                // background が候補について負キャッシュしない判断を、ここでも守る。
+                const stealthCandidate = response?.success === true && response?.stealthCandidate === true;
+                const hasMetadata = stealthCandidate || (response && response.success === true &&
+                    response.metadata && Object.keys(response.metadata).length > 0);
+                const verifiedNotFound = !stealthCandidate && response && response.success === true &&
                     response.metadata && Object.keys(response.metadata).length === 0;
 
                 if (hasMetadata) {
-                    localMetadataCache.set(url, response.metadata);
-                    fetchResults.set(url, response.metadata);
+                    const cached = response.metadata && typeof response.metadata === 'object'
+                        ? response.metadata
+                        : {};
+                    if (stealthCandidate && cached.stealthCandidate !== true) {
+                        Object.defineProperty(cached, 'stealthCandidate', {
+                            value: true,
+                            enumerable: false,
+                            configurable: true,
+                        });
+                    }
+                    localMetadataCache.set(url, cached);
+                    fetchResults.set(url, cached);
                 } else if (verifiedNotFound) {
                     verifiedNotFoundUrls.add(url);
                     fetchResults.set(url, null);
@@ -241,7 +255,7 @@ async function fetchMetadataBatch(urlsToFetch, urlToImagesMap, onProgress, isCan
             processedCount += relatedImages.length;
 
             const resMeta = fetchResults.get(url);
-            if (resMeta && Object.keys(resMeta).length > 0) {
+            if (resMeta && (Object.keys(resMeta).length > 0 || resMeta.stealthCandidate === true)) {
                 foundCount += relatedImages.length;
             }
 
@@ -299,6 +313,7 @@ function buildCandidatesFromResults(images, fetchResults, urlToImagesMap) {
             }
         }
 
+        // 署名プローブの候補（中身は空）も一覧・ダウンローダの候補として扱う。
         if (bestMetadata) {
             if (!candidateUrls.has(bestUrl)) {
                 candidates.push({

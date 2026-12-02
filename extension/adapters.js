@@ -688,16 +688,21 @@ function mediaBoardStoreRecord(key, record) {
     // 同じ投稿には署名の違う URL が複数あり得る（API と投稿ページ、再取得）。
     // 新しい署名で上書きすると、進行中の解析が「URL が変わった」と判断して
     // 結果を捨ててしまうため、生きている既存レコードを優先する。
-    if (key) {
-        const existing = mediaBoardCache.get(key);
+    // エイリアス（id:／md5:）にも同じガードを掛ける。ここだけ無条件に書くと、
+    // 古い取得結果が新しい署名のレコードを上書きしてしまう。
+    const storeGuarded = storeKey => {
+        if (!storeKey) return false;
+        const existing = mediaBoardCache.get(storeKey);
         if (existing && existing.fileUrl && mediaBoardCachedFresh(existing)) {
             if (!record.md5 || !existing.md5 || existing.md5 === record.md5) return false;
         }
-        mediaBoardCache.set(key, record);
-    }
-    if (record.id) mediaBoardCache.set(`id:${record.id}`, record);
-    if (record.md5) mediaBoardCache.set(`md5:${record.md5}`, record);
-    return true;
+        mediaBoardCache.set(storeKey, record);
+        return true;
+    };
+    let stored = storeGuarded(key);
+    if (record.id) stored = storeGuarded(`id:${record.id}`) || stored;
+    if (record.md5) stored = storeGuarded(`md5:${record.md5}`) || stored;
+    return stored;
 }
 
 /** 一覧ページの tags（サイトのクエリをそのまま使う） */
@@ -827,7 +832,12 @@ function mediaBoardLookup(key, element, md5Hint = '') {
         await mediaBoardSettleListing();
         const primed = mediaBoardCache.get(key);
         if (mediaBoardCachedFresh(primed)) return primed;
-        if (mediaBoardGate('api') > 0) return null;
+        if (mediaBoardGate('api') > 0) {
+            // レート制限の待ち時間は「解決待ち」ではない。待機表示を固着させない
+            // ため、この投稿は今回あきらめる（次回の解析で再試行する）。
+            mediaBoardDebug('api gated', { key, waitMs: mediaBoardGate('api') });
+            return null;
+        }
         let response = null;
         try {
             response = await mediaBoardRunSerial(

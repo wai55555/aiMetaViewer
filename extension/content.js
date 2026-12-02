@@ -336,11 +336,6 @@ function logAdapterDiagnostics() {
 loadSettings().then(() => {
     contentSettingsReady = true;
     logAdapterDiagnostics();
-    try {
-        if (window.settings?.debugMode === true) {
-            console.log('[AI Meta Viewer] diagnostics build', 'diag-v2');
-        }
-    } catch (error) { /* ignore */ }
     debugLog('[AI Meta Viewer] Settings loaded:', settings);
 
     // 除外サイトチェック
@@ -818,7 +813,9 @@ async function checkImageMetadata(img, requestOptions = {}) {
                         ? 'hit-positive'
                         : 'hit-empty',
                 });
-                if (cachedMetadata && Object.keys(cachedMetadata).length > 0) {
+                // 署名プローブの候補は中身が空でも「表示あり」として扱う。
+                if (cachedMetadata && (Object.keys(cachedMetadata).length > 0 ||
+                    cachedMetadata.stealthCandidate === true)) {
                     metadata = cachedMetadata;
                     successUrl = url;
                     analysisOutcome = 'resolved';
@@ -861,22 +858,6 @@ async function checkImageMetadata(img, requestOptions = {}) {
                 });
                 const response = await sendMessageToBrave(message);
                 activeImageRequests.delete(img);
-                // file:// は失敗理由が見えにくいので、応答の中身をそのまま出す。
-                if (window.settings?.debugMode === true && url.startsWith('file://')) {
-                    try {
-                        console.log('[AI Meta Viewer] file response', JSON.stringify({
-                            build: 'diag-v2',
-                            success: response?.success === true,
-                            analysisState: response?.analysisState || null,
-                            format: response?.format || null,
-                            parserState: response?.parserState || null,
-                            parserReason: response?.parserReason || null,
-                            reason: response?.reason || null,
-                            diagnostics: response?.diagnostics || null,
-                            debugUnresolved: response?.debugUnresolved || null,
-                        }));
-                    } catch (error) { /* 診断の失敗は無視 */ }
-                }
 
                 const responseState = classifyResponse(response);
                 logImageDiagnostic('response', img, {
@@ -891,7 +872,18 @@ async function checkImageMetadata(img, requestOptions = {}) {
                         metadata.__debugDetection === undefined) {
                         metadata.__debugDetection = response.debug;
                     }
-                    if (!debugAllDetections) contentMetadataCache.set(url, metadata);
+                    if (!debugAllDetections) {
+                        // 候補（画素 LSB の署名のみ）は空のメタデータでも
+                        // ページ内キャッシュで「あり」として覚える（PR前 1b）。
+                        if (response?.stealthCandidate === true && metadata && typeof metadata === 'object') {
+                            Object.defineProperty(metadata, 'stealthCandidate', {
+                                value: true,
+                                enumerable: false,
+                                configurable: true,
+                            });
+                        }
+                        contentMetadataCache.set(url, metadata);
+                    }
                     successUrl = url;
                     analysisOutcome = 'resolved';
                     break; // 成功したらループを抜ける
@@ -1022,15 +1014,6 @@ async function checkImageMetadata(img, requestOptions = {}) {
 
     } catch (error) {
         analysisOutcome = 'failure';
-        try {
-            if (window.settings?.debugMode === true && String(src || '').startsWith('file://')) {
-                console.log('[AI Meta Viewer] file analysis threw', JSON.stringify({
-                    build: 'diag-v2',
-                    name: error?.name || null,
-                    message: String(error?.message || error || '').slice(0, 200),
-                }));
-            }
-        } catch (loggingError) { /* ignore */ }
         logContentAnalysisFailure({
             success: false,
             diagnostics: {

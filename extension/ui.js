@@ -396,6 +396,8 @@ function createSectionModel(id, name, kind, defaultOpen, text, extras = {}) {
         section.children = extras.children;
     }
     if (extras.editable === false) section.editable = false;
+    // raw 表示（折り返さない・横スクロール）にするセクション。
+    if (extras.rawText === true) section.rawText = true;
     return section;
 }
 
@@ -590,7 +592,7 @@ function buildDescriptionSections(source, generatorName) {
         if (otherText) {
             sections.push(createSectionModel(
                 'other', 'Other Settings', 'settings', false, otherText,
-                { dataFields: ['other'] }
+                { dataFields: ['other'], rawText: true }
             ));
         }
     }
@@ -925,7 +927,7 @@ function buildSectionsInternal(metadata) {
         if (otherText && otherText !== '{}') {
             sections.push(createSectionModel(
                 'other', 'Other Settings', 'settings', false, otherText,
-                { dataFields: ['other'] }
+                { dataFields: ['other'], rawText: true }
             ));
         }
         return sections;
@@ -1107,9 +1109,24 @@ function parseA1111Grid(parameters) {
             let value = part.substring(separator + 1).trim();
             if (!key || !value) return null;
             if (key.toLowerCase() === 'size') value = value.replace(/\s*x\s*/i, ' × ');
+            // seed の -1（未設定）は表示しない（D4）。
+            if (isSentinelGridValue(key, value)) return null;
             return { key, value };
         })
         .filter(Boolean);
+}
+
+/**
+ * Grid 行が「未設定」を表す番兵か（D4）。
+ * 判定は comfyui_parser の isSentinelValue に一本化する。
+ * @param {string} key
+ * @param {*} value
+ * @returns {boolean}
+ */
+function isSentinelGridValue(key, value) {
+    const parser = window.ComfyUIParser;
+    if (typeof parser?.isSentinelValue !== 'function') return false;
+    return parser.isSentinelValue(key, value);
 }
 
 /**
@@ -1170,6 +1187,7 @@ function buildComfyGrid(prompt) {
             const input = inputs[key];
             // 0 / false は有効値として残し、null と空文字だけを欠損扱いにする。
             if (seen.has(key) || input == null || input === '') continue;
+            if (isSentinelGridValue(key, input)) continue;
             seen.add(key);
             rows.push({ key, value: toDisplayText(input) });
         }
@@ -2005,7 +2023,11 @@ function createStealthSection(imageUrl, metadata) {
         if (result && result.stealth) {
             const found = document.createElement('div');
             found.className = 'ai-meta-text-area';
-            found.textContent = result.stealth.value;
+            // ペイロード全文をそのまま DOM へ入れない（上限＋トークン省略）。
+            // 保持しているデータは全文のまま。
+            const payload = typeof result.stealth.value === 'string' ? result.stealth.value : '';
+            found.textContent = buildSectionDisplayText(payload);
+            found.aiMetaSourceText = payload;
             body.appendChild(found);
             const meta = document.createElement('div');
             meta.className = 'ai-meta-char-label';
@@ -2370,6 +2392,10 @@ async function createModal(metadata, imageUrl = null, options = {}) {
         const sourceText = toDisplayText(text);
         const displayText = buildSectionDisplayText(sourceText);
         area.aiMetaSourceText = sourceText;
+        // 表示が元データより短い（切り詰め／トークン省略）場合、その本文を編集
+        // させると保存・コピーが欠けた文になる。上限が効いたセクションは
+        // 読み取り専用にし、コピーは常に元データを返す（PR前 項目3）。
+        const displayLossy = displayText !== sourceText;
         if (isRaw) area.classList.add('ai-meta-text-area-raw');
         if (highlight && displayText) appendHighlightedText(area, displayText);
         else area.textContent = displayText || 'None';
@@ -2377,11 +2403,12 @@ async function createModal(metadata, imageUrl = null, options = {}) {
         if (Array.isArray(dataFields) && dataFields.length > 0) {
             area.setAttribute('data-field', dataFields.join(','));
         }
-        if (editingEnabled && sectionEditable) {
+        if (editingEnabled && sectionEditable && !displayLossy) {
             area.contentEditable = 'true';
             // 利用者が本文を書き換えた場合だけ、コピーも編集後の本文に従う。
             area.addEventListener('input', () => { area.aiMetaEdited = true; });
         }
+        if (displayLossy) area.dataset.displayLimited = 'true';
         return area;
     };
 
@@ -2469,7 +2496,7 @@ async function createModal(metadata, imageUrl = null, options = {}) {
                     child.dataFields,
                     false,
                     sectionModelItem.editable !== false,
-                    sectionModelItem.kind === 'raw'
+                    sectionModelItem.kind === 'raw' || sectionModelItem.rawText === true
                 ));
                 body.appendChild(block);
             });
@@ -2479,7 +2506,7 @@ async function createModal(metadata, imageUrl = null, options = {}) {
                 sectionModelItem.dataFields,
                 sectionModelItem.highlight,
                 sectionModelItem.editable !== false,
-                sectionModelItem.kind === 'raw'
+                sectionModelItem.kind === 'raw' || sectionModelItem.rawText === true
             ));
         }
         section.appendChild(sectionHeader);
@@ -3468,7 +3495,10 @@ function enqueueVideoAnalysis(element) {
 
 function drainVideoAnalyses() {
     for (const [element, entry] of pendingVideoAnalyses) {
-        if (!element.isConnected || videoSelectedSources.get(element) !== entry.url ||
+        // 署名は再発行で変わる。開始前の再署名でキューを捨てないよう、
+        // 有効性も URL の同一性キーで判定する。
+        if (!element.isConnected ||
+            videoSourceKey(videoSelectedSources.get(element)) !== videoSourceKey(entry.url) ||
             videoAnalyzedSources.get(element) === videoSourceKey(entry.url)) {
             pendingVideoAnalyses.delete(element);
         }
@@ -3476,7 +3506,7 @@ function drainVideoAnalyses() {
     while (runningVideoAnalyses.size < VIDEO_ANALYSIS_MAX_CONCURRENT) {
         const candidates = Array.from(pendingVideoAnalyses.entries())
             .filter(([element, entry]) => !runningVideoAnalyses.has(element) && element.isConnected &&
-                videoSelectedSources.get(element) === entry.url &&
+                videoSourceKey(videoSelectedSources.get(element)) === videoSourceKey(entry.url) &&
                 videoAnalyzedSources.get(element) !== videoSourceKey(entry.url))
             .sort(([a], [b]) => distanceFromViewportCenter(a) - distanceFromViewportCenter(b));
         if (candidates.length === 0) return;
