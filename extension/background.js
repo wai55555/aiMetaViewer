@@ -5333,6 +5333,24 @@ async function handleFetchImageMetadata(imageUrl) {
                 });
             }
             if (metadataState === 'unresolved') {
+                try {
+                    if (settings?.debugMode === true) {
+                        console.log('[AI Meta Viewer] file unresolved', {
+                            format: detectedFormat,
+                            parserReason: parserReason || null,
+                            bufferBytes: buffer ? buffer.byteLength : 0,
+                            status: fileResponseStatus ?? null,
+                            bodyPresent: fileBodyPresent === true,
+                            webpStream: webpStreamResult
+                                ? {
+                                    state: webpStreamResult.state,
+                                    complete: webpStreamResult.complete === true,
+                                    keys: Object.keys(webpStreamResult.metadata || {}),
+                                }
+                                : null,
+                        });
+                    }
+                } catch (error) { /* 診断の失敗は無視 */ }
                 const error = new Error('Metadata parsing did not produce a complete representation.');
                 error.name = 'MetadataUnresolvedError';
                 error.format = detectedFormat;
@@ -5348,10 +5366,7 @@ async function handleFetchImageMetadata(imageUrl) {
                 });
             }
             if (metadataState === 'empty-confirmed' || metadataState === 'unsupported-format') {
-                await metadataCache.set(imageUrl, {}, {
-                    parserVersion: PARSER_CACHE_VERSION,
-                    parserState: metadataState,
-                });
+                // ローカルファイルの「空」は後から変わり得るので保存しない。
                 return createFileResult({
                     state: metadataState,
                     format: detectedFormat,
