@@ -340,7 +340,10 @@ async function mediaBoardReadRateLimit(response) {
         until = null;
     }
     try {
-        const body = typeof response?.clone === 'function' ? await response.clone().text() : '';
+        // 429 の本文は手掛かりが数文字入るだけなので、読む量に上限を置く。
+        const body = typeof response?.clone === 'function'
+            ? (await response.clone().text()).slice(0, MEDIA_BOARD_BODY_INSPECT_BYTES)
+            : '';
         if (body && body.includes('_tags-explicit-limit')) permanent = true;
     } catch (error) {
         // 本文が読めなくても待ち時間の判定は続行する。
@@ -353,7 +356,8 @@ function mediaBoardApplyBackoff(channel, ms, untilOverride = null) {
     const requested = Number(untilOverride) > Date.now() ? Number(untilOverride) : Date.now() + ms;
     const until = Math.max(Number(state[channel]) || 0, requested);
     state[channel] = until;
-    // 429 が再発するたびに、その経路の間隔を倍々で広げる（最大 8 秒）。
+    // 429 が再発するたびに、その経路の間隔を倍々で広げる（1000ms から
+    // 12000ms まで）。
     const penaltyKey = `${channel}Penalty`;
     const nextPenalty = Math.min(Math.max((Number(state[penaltyKey]) || 0) * 2, 1000), 12000);
     state[penaltyKey] = nextPenalty;
@@ -385,7 +389,26 @@ const MEDIA_BOARD_PAGE_FALLBACK_MAX = 120;
 let mediaBoardPageFallbackCount = 0;
 let mediaBoardPageFallbackUrl = '';
 
+// 応答本文の検査に読む上限（429 の本文と投稿ページ HTML）。
+const MEDIA_BOARD_BODY_INSPECT_BYTES = 64 * 1024;
+const MEDIA_BOARD_HTML_INSPECT_BYTES = 512 * 1024;
+// キャッシュは Service Worker が生きている間ずっと残る。上限を置いて古い
+// エントリから捨てる（挿入順 = 古い順）。
+const MEDIA_BOARD_CACHE_MAX_ENTRIES = 500;
 const mediaBoardCache = new Map();
+
+/**
+ * メディアボードの照合結果キャッシュへ書く。上限を超えたら最古を捨てる。
+ * @param {string} key
+ * @param {Object} value
+ */
+function mediaBoardCacheSet(key, value) {
+    if (!mediaBoardCache.has(key) && mediaBoardCache.size >= MEDIA_BOARD_CACHE_MAX_ENTRIES) {
+        const oldest = mediaBoardCache.keys().next();
+        if (!oldest.done) mediaBoardCache.delete(oldest.value);
+    }
+    mediaBoardCache.set(key, value);
+}
 let mediaBoardMatchLogged = false;
 
 /**
@@ -536,7 +559,7 @@ async function mediaBoardPageFallback(id, md5) {
     });
     // ログイン切れ等で別ページへ飛んだ場合は、その HTML を原本として扱わない。
     if (!response || !response.ok || response.redirected === true) return null;
-    const html = await response.text();
+    const html = (await response.text()).slice(0, MEDIA_BOARD_HTML_INSPECT_BYTES);
     if (typeof html !== 'string' || html.length === 0) return null;
 
     // 1) 原本リンク（#image-link / #highres）。属性順に依存しないようタグ単位で見る。
@@ -633,7 +656,9 @@ async function mediaBoardRunSerial(task, kind) {
     mediaBoardQueue.pending += 1;
     mediaBoardUpdateBusyPill();
     const run = mediaBoardQueue.chain.then(async () => {
-        let delay = MEDIA_BOARD_API_INTERVAL_MS;
+        // 429 で保存した追加間隔は API 経路でも効かせる。固定 350ms に戻すと
+        // バックオフ明けに同じ間隔で 429 を再発させる。
+        let delay = MEDIA_BOARD_API_INTERVAL_MS + mediaBoardPenalty('api');
         if (kind === 'page') {
             delay = MEDIA_BOARD_PAGE_MIN_DELAY_MS +
                 Math.random() * (MEDIA_BOARD_PAGE_MAX_DELAY_MS - MEDIA_BOARD_PAGE_MIN_DELAY_MS) +
@@ -696,7 +721,7 @@ function mediaBoardStoreRecord(key, record) {
         if (existing && existing.fileUrl && mediaBoardCachedFresh(existing)) {
             if (!record.md5 || !existing.md5 || existing.md5 === record.md5) return false;
         }
-        mediaBoardCache.set(storeKey, record);
+        mediaBoardCacheSet(storeKey, record);
         return true;
     };
     let stored = storeGuarded(key);
@@ -844,7 +869,7 @@ function mediaBoardLookup(key, element, md5Hint = '') {
             const limit = await mediaBoardReadRateLimit(response);
             if (limit.permanent) {
                 mediaBoardDebug('search limit reached', { key });
-                mediaBoardCache.set(key, { fileUrl: '', ext: '', at: Date.now(), failed: true });
+                mediaBoardCacheSet(key, { fileUrl: '', ext: '', at: Date.now(), failed: true });
                 return null;
             }
             mediaBoardApplyBackoff('api', MEDIA_BOARD_API_BACKOFF_MS, limit.until);
@@ -852,7 +877,13 @@ function mediaBoardLookup(key, element, md5Hint = '') {
         }
         mediaBoardDebug('api result', { key, ok: Boolean(response && response.ok), status: response && response.status });
         if (response && response.ok) {
-            const payload = await response.json();
+            let payload = null;
+            try {
+                payload = await response.json();
+            } catch (error) {
+                // 不正な JSON は取得失敗として扱い、下の失敗キャッシュへ流す。
+                mediaBoardDebug('api json invalid', { key });
+            }
             const post = Array.isArray(payload) ? payload[0] : payload?.data?.[0];
             if (post) {
                 const record = mediaBoardRecordFromPost(post, { id: postId, md5 });
@@ -861,7 +892,7 @@ function mediaBoardLookup(key, element, md5Hint = '') {
         }
         if (videoTagged) {
             mediaBoardDebug('page fallback skipped', { key, reason: 'video-tag' });
-            mediaBoardCache.set(key, { fileUrl: '', ext: '', at: Date.now(), failed: true });
+            mediaBoardCacheSet(key, { fileUrl: '', ext: '', at: Date.now(), failed: true });
             return null;
         }
         // API が知らない投稿は投稿ページから拾う（ログイン済みのセッションで取得）。
@@ -877,7 +908,7 @@ function mediaBoardLookup(key, element, md5Hint = '') {
             return fromPage;
         }
         // 取得できない結果も一定時間は保持し、同じ投稿を何度も叩かない。
-        mediaBoardCache.set(key, { fileUrl: '', ext: '', at: Date.now(), failed: true });
+        mediaBoardCacheSet(key, { fileUrl: '', ext: '', at: Date.now(), failed: true });
         return null;
     })().catch(() => null).finally(() => {
         mediaBoardPending.delete(key);
