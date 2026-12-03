@@ -1947,6 +1947,15 @@ function applyMetadataDisplayGate(result) {
 function mergeWebpStreamMetadata(metadata, result) {
     const merged = metadata && typeof metadata === 'object' ? metadata : {};
     if (!result || typeof result !== 'object') return merged;
+    // アニメーション WebP かどうかは表示に影響しないが、キャッシュの読み書きで
+    // skipAnimatedWebp の指定と突き合わせるため結果に残す。
+    if (result.webpAnimated === true) {
+        Object.defineProperty(merged, 'webpAnimated', {
+            value: true,
+            enumerable: false,
+            configurable: true,
+        });
+    }
     const alreadyPartial = merged.metadataPartial === true;
     const existingMetadataKeys = Object.keys(merged)
         .filter(key => key !== 'isIncomplete' && key !== 'requiresTailFetch');
