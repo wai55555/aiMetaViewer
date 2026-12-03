@@ -92,15 +92,15 @@
       "stealthInNormalScan": null,
       "forcedStealth": null,
       "ui": {
-        "stealthSection": "shown",
-        "press": "No stealth payload found in the pixel LSBs."
+        "stealthSection": "hidden: no display signal",
+        "press": "n/a"
       },
       "expect": {
         "normalMetadataKeys": [],
         "stealthInNormalScan": false,
         "eligible": true,
-        "stealthSection": "shown",
-        "press": "No stealth payload found in the pixel LSBs."
+        "stealthSection": "hidden: no display signal",
+        "press": "n/a"
       },
       "comfy": null,
       "problems": []

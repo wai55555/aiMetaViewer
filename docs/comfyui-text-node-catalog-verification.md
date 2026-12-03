@@ -239,11 +239,14 @@ Efficiency `LoRA Stacker`。作業ブランチ `comfyui-prompt-fallback`（workt
 | 分類 | 件数 | 代表 |
 | --- | --- | --- |
 | エンコーダ（役割は消費者が決める） | 12 | `CLIPTextEncode`, `CLIPTextEncodeSDXL`(g/l), `CLIPTextEncodeFlux`, `CLIPTextEncodeSD3`, `smZ CLIPTextEncode`, `CLIPTextEncode (NSP)`, `Text to Conditioning`, `CLIPTextEncodeSDXL+`, `CLIPTextEncodeWithWeight //Inspire` |
-| 純 STRING 保持者 | 13 | `PrimitiveString`(`value`), `Text Prompt (JPS)`, `StringConstant`, `DF_Text`(`Text`), rgthree Power Prompt 群, `PromptBuilder //Inspire` |
+| 純 STRING 保持者 | 14 | `PrimitiveString`(`value`), `PrimitiveStringMultiline`, `Text Prompt (JPS)`, `Text Multiline`, `StringConstant`, `StringConstantMultiline`, `DF_Text`(`Text`), `DF_Text_Box`, rgthree Power Prompt 群（4）, `PromptBuilder //Inspire`, `TextEncodeForSamplerParams` |
 | Wildcard（`prefer` = 展開結果優先） | 3 | `ImpactWildcardProcessor`, `ImpactWildcardEncode`, `WildcardEncode //Inspire` |
-| 連結（`role: concat`） | 6 | `Text Concatenate (JPS)`(named delimiter), `StringConcatenate`, `JoinStrings`, `JoinStringMulti`, WAS `Text Concatenate`(text_a..x), `SDPromptMerger` |
-| 出力スロット表（API形式） | 2 | `Efficient Loader`(1=+,2=−), `easy fullLoader`(4=+,5=−) |
+| 連結（`role: concat`） | 5 | `Text Concatenate (JPS)`(named delimiter), `StringConcatenate`, `JoinStrings`, `JoinStringMulti`, WAS `Text Concatenate`(text_a..x) |
+| 出力スロット表（API形式） | 3 | `Efficient Loader`(1=+,2=−), `easy fullLoader`(4=+,5=−), `ControlNetApplyAdvanced`(0=+,1=−) |
 | LoRA 表 | 3 | `Power Lora Loader (rgthree)`, `Lora Loader Stack (rgthree)`, `LoRA Stacker`(Efficiency) |
+
+数え方: 「純 STRING 保持者」は `fields` か `join` を持つ STRING 担体（`SDPromptMerger` は
+`fields`/`join` を持つ側なのでここには含めず、連結には数えない）。
 
 連結は「宣言順・そのノード自身の delimiter」で解決する。`delimiter` は trim しない
 （`' + '` のような前後空白付きの指定を保つ）。named delimiter
@@ -284,7 +287,7 @@ workflow 側は補助（モデル名など）に留まる。
 
 ```
 generator = ComfyUI
-positive  = 953 文字（13 + 187 + 190 populated_text を ", " で結合。node 5 の JPS 連結）
+positive  = 394 文字（13 + 187 + 190 populated_text と区切り ", " 2箇所。node 5 の JPS 連結）
 negative  = 300 文字（node 4）
 unconnected = 4件（実行グラフ上で未使用の Text Prompt (JPS) ×3 と その連結ノード）
 loras = 3件（Power Lora Loader の on:true のみ。old regex では 0 件だった）
@@ -305,7 +308,7 @@ parameters フォールバック = 発動せず（グラフから正負が取れ
 ### 8.7 テスト
 
 `node --test tests/metadata/*.test.cjs` → **193 pass / 0 fail**。
-P0 用に `tests/metadata/comfyui_prompt_resolution.test.cjs`（16ケース）を追加:
+P0 用に `tests/metadata/comfyui_prompt_resolution.test.cjs`（19ケース）を追加:
 JPS連結、wildcard の populated 優先、連結4形状と delimiter、`easy fullLoader` スロット、
 LoRA 3種と除外規則、汎用規則、NaN/Infinity 耐性、mode 2/4 除外、数値 widget の除外、
 複数出力間の LoRA 重複排除。

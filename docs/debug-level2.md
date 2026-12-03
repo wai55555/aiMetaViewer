@@ -22,8 +22,9 @@ Level 1 の論理抑制解除・`DEBUG` バッジ・キャッシュ bypass も�
 Level 2 は「取得の仕方を変える」だけでなく、**通常より明確に重い**。デバッグ用途以外では
 有効にしないこと。
 
-- **毎回フル取得**: Range を使わないため、ヘッダだけで済む画像でも本体全体をダウンロードする。
-  ページ内の画像枚数 × サイズ分の通信が発生する。
+- **毎回フル取得**: Range を使わないため、形式ごとの head budget（JPEG / AVIF / WebP / Safetensors）
+  ではなく本体を取得する。ただし無制限ではなく `FULL_FETCH_SIZE_LIMIT`（2MiB）で打ち切り、
+  WebP の深走査にも上限がある。ページ内の画像枚数 × 取得量の通信が発生する。
 - **キャッシュを使わない**: `debugAllDetections` と同じく永続キャッシュを bypass するため、
   同じ画像を再訪しても再取得・再走査になる（`PersistentLRUCache.get/set` が debug 中は無効）。
 - **同時実行が制限される**: PNG は full-body gate（同時本数・in-flight 予算）を通るため、

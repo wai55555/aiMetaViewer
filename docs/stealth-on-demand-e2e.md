@@ -90,7 +90,8 @@
 
 ### 3.2.1 ヘッダ取得に失敗した場合
 
-`file://` 直開きやローカルアクセス権限が無い状態では、64 bytes のヘッダ取得が失敗する。
+`file://` 直開きでも、拡張にローカルファイルへのアクセス権限（「ファイルの URL へのアクセスを許可」）が
+有効ならヘッダは読める。権限が無い状態や取得に失敗した場合に、64 bytes のヘッダ取得が失敗する。
 
 | # | 操作 | 期待結果 |
 | --- | --- | --- |
@@ -150,8 +151,8 @@
 
 ## 6. 自動化の状況
 
-- ユニット/統合: `node --test tests/metadata/*.test.cjs` → **215 pass / 0 fail**
-  （`stealth_on_demand.test.cjs` 5 件、`stealth_modal.test.cjs` 5 件、ComfyUI P0 19 件を含む）。
+- ユニット/統合: `node --test tests/metadata/*.test.cjs` → **498 pass / 0 fail**
+  （`stealth_on_demand.test.cjs` 5 件、`stealth_modal.test.cjs` 9 件、ComfyUI P0 19 件を含む）。
 - ブラウザ E2E の自動化: **未実施**。WSL2 から Windows Chrome の CDP ポートへ到達できないため
   （`docs/stealth-on-demand.md` §7 と同じ制約）。到達できない場合の代替は 2 つ:
   1. Windows 側の Node から `--remote-debugging-port=9222` の Chrome に接続して自動化する。

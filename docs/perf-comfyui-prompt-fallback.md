@@ -158,7 +158,7 @@ sections:
 
 ## 5. 回帰テスト
 
-`node --test tests/metadata/*.test.cjs` → **175 pass / 0 fail**（既存165 + 新規10）。
+`node --test tests/metadata/*.test.cjs` → **177 pass / 0 fail**（既存165 + 新規12）。
 
 新規ファイル:
 
@@ -169,7 +169,7 @@ sections:
   - `jpsEfficientLoaderMetadata()`（実画像の縮約27ノード。JPS連結 + Efficient Loader + SD Prompt Reader + parameters）
   - `efficientLoaderSlotMetadata()`（正負入れ替わり再現用の合成5ノード）
   - `structuredParametersMetadata()`（JSON parameters の負例）
-- `tests/metadata/comfyui_prompt_fallback.test.cjs`（10ケース）
+- `tests/metadata/comfyui_prompt_fallback.test.cjs`（12ケース）
   1. グラフ0件のときだけ fallback が立つ
   2. fallback セクションの由来表示と読み取り専用
   3. グラフにプロンプトがあれば fallback しない
@@ -189,8 +189,8 @@ sections:
   該当グラフは引き続き「グラフから0件 → parameters フォールバック」で救済される
   （`TextEncode` 名を持つノードだけは互換シムで従来どおり解決）。
   テーブル定義（別途調査中）を差し込む際は `registerTextResolver` を呼ぶだけでよい。
-- UI 形式のみの PNG（`prompt` チャンク無し）では `mode: 2/4`（mute/bypass）を見ていない。
-  bypass 済み分岐のテキストを拾う可能性が残る。
+- UI 形式・API 形式のどちらも `normalizeGraph` の共通経路で `mode: 2/4`（mute/bypass）を除外する
+  （UI workflow の `nodes` 配列と API prompt の辞書の両方）。
 - `extra.groupNodes`（サブグラフ）は展開していない。
 - 旧形式 UI ワークフローで `widget` 名を持たないノードは、型ごとの `widgets` 定義が必要
   （JPS の `Text Prompt (JPS)` など）。

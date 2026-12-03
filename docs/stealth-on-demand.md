@@ -101,7 +101,8 @@ Stealth 側が通常表示に出ない。フル展開は 1024² で 70ms 級、4
 - 動画、PNG 以外の形式ではセクション自体を表示しない。
 - `file://` の画像は Range を使わず先頭 64 bytes を読む（ローカル読み出しに Range は無い）。
   取得に失敗した場合は上表の「ヘッダ取得」表示になり、`Retry header check` で再試行できる。
-- 先頭 64 bytes を読めない状況（ローカルアクセス権限なし等）ではボタンは出ない。
+- 先頭 64 bytes を読めない状況（ローカルアクセス権限なし等）でもセクションは消さない。
+  理由と `Retry header check` を出し、押すと再取得する。
 
 ## 6. テスト
 
@@ -111,14 +112,18 @@ Stealth 側が通常表示に出ない。フル展開は 1024² で 70ms 級、4
   - 未検出時は `stealth` を返さない
   - compressed / RGB モードのフラグ
   - `parsePngIhdrInfo` の可否判定（RGBA / Gray+Alpha / RGB8 / RGB16 / Gray / 非PNG / 短い入力）
-- `tests/metadata/stealth_modal.test.cjs`（5 ケース）
+- `tests/metadata/stealth_modal.test.cjs`（9 ケース）
   - 対象外 PNG はセクションを消す
   - α PNG はボタンを出し、押下で結果を描画してボタンを消す
   - 失敗時は再試行ボタンを残す
   - 再表示はメモ化結果を使い、probe/scan を再送しない
   - 検出済みメタデータではセクションを出さない
+  - ヘッダ取得失敗時の理由表示と `Retry header check`
+  - 結果表示は本文先頭へスクロールして移動する
+  - 再試行ボタンはフッター左端に置く
+  - ペイロード描画後にボタンを残さない
 
-`node --test tests/metadata/*.test.cjs` → **215 pass / 0 fail**。
+`node --test tests/metadata/*.test.cjs` → **498 pass / 0 fail**。
 
 - `stealth_modal.test.cjs` は「ヘッダ取得に失敗したときは黙って消さず、理由と
   `Retry header check` を出す」ことも固定している（`file://` の取得制限を可視化するため）。
@@ -130,13 +135,13 @@ CDP ポート（127.0.0.1）へ到達できないため、自動の E2E は実�
 
 手順は **`docs/stealth-on-demand-e2e.md`** に、期待結果付きのチェックリストとして分離した。
 画像セットは `tests/e2e/stealth-on-demand/images/`（`node tests/e2e/stealth-on-demand/build.cjs`
-で再生成・自己検証。8 枚、合計 27KB）。チェックリストは次の 4 分類を必ず含む。
+で再生成・自己検証。8 枚、合計 約138KB（137,662 bytes））。チェックリストは次の 4 分類を必ず含む。
 
 | 分類 | 画像 | 期待 |
 | --- | --- | --- |
 | stealth + 通常メタデータ | `01-…alpha-with-metadata.png`, `08-…rgb-with-metadata.png` | セクション表示 → 押下でペイロード（Alpha / RGB 担体） |
 | 通常メタデータのみ | `02-normal-metadata-no-stealth.png` | セクション表示 → 押下で未検出 |
-| メタデータ無し | `03-no-metadata-alpha.png` | セクション表示 → 押下で未検出 |
+| メタデータ無し（負のコントロール） | `03-no-metadata-alpha.png` | バッジが出ない。モーダルも開けない（表示ゲートで空確定になるため） |
 | ComfyUI 発端 | `04-comfyui-api-prompt.png` | ComfyUI の正負 + 押下で未検出 |
 | 非表示の分岐 | `05`（検出済み）/ `06`（Gray8）/ `07`（RGB16） | セクションを出さない |
 

@@ -27,6 +27,7 @@ const {
     textChunk,
 } = require('../../metadata/phase3_helpers.cjs');
 const { summarize } = require('../../../extension/comfyui_parser.js');
+const MetadataClassifier = require('../../../extension/metadata_classifier.js');
 
 const OUT_DIR = path.join(__dirname, 'images');
 const CONTEXT = loadScannerContext();
@@ -154,8 +155,10 @@ const CASES = [
             normalMetadataKeys: [],
             stealthInNormalScan: false,
             eligible: true,
-            stealthSection: 'shown',
-            press: 'No stealth payload found in the pixel LSBs.',
+            // ペイロードも通常メタデータも無いので、表示ゲートで空確定になり
+            // バッジが出ず、モーダルも開けない（負のコントロール）。
+            stealthSection: 'hidden: no display signal',
+            press: 'n/a',
         },
     },
     {
@@ -298,9 +301,13 @@ function verify(testCase, buffer) {
     if (wantsPayload && !forcedStealth) problems.push('forced scan found no payload');
     if (!wantsPayload && expect.press !== 'n/a' && forcedStealth) problems.push('forced scan unexpectedly found a payload');
 
+    // 表示ゲート（background.js の applyMetadataDisplayGate と同じ規則）を
+    // 先に当てる。表示シグナルが無ければバッジは出ず、セクションにも到達しない。
+    const displaySignal = MetadataClassifier.hasDisplaySignal(normal.metadata || {}) ||
+        normal.stealthCandidate === true;
     const uiState = !ihdr?.stealthEligible
         ? 'hidden: not eligible'
-        : (detected ? 'hidden: already detected' : 'shown');
+        : (detected ? 'hidden: already detected' : (displaySignal ? 'shown' : 'hidden: no display signal'));
     if (uiState !== expect.stealthSection) problems.push(`stealth section ${uiState} != ${expect.stealthSection}`);
 
     if (wantsPayload && forcedStealth) {
