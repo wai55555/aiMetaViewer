@@ -648,14 +648,17 @@
      * @param {number} rows
      * @returns {Array<Uint8Array>|null}
      */
-    function unfilterPrefixRows(decoded, layout, rows, rowLength = null) {
-        const rowBytes = rowLength == null ? layout.rowBytes : rowLength;
+    function unfilterPrefixRows(decoded, layout, rows, keptRowLength = null) {
+        // keptRowLength はフィルタ種別バイトを含む、保持している1行の長さ。
+        // 画素として読めるのはその後ろ（keptRowLength - 1 バイト）だけ。
+        const stride = keptRowLength == null ? layout.rowBytes + 1 : keptRowLength;
+        const rowBytes = keptRowLength == null ? layout.rowBytes : Math.max(0, keptRowLength - 1);
         const bpp = layout.bytesPerPixel;
-        if (decoded.length < rows * rowBytes) return null;
+        if (rowBytes <= 0 || decoded.length < rows * stride) return null;
         const result = [];
         let previous = new Uint8Array(rowBytes);
         for (let y = 0; y < rows; y += 1) {
-            const start = y * rowBytes;
+            const start = y * stride;
             const filterType = decoded[start];
             if (!PNG_FILTER_TYPES.includes(filterType)) return null;
             const current = new Uint8Array(rowBytes);

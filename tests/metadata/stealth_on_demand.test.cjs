@@ -134,6 +134,8 @@ test('forceStealth flags compressed and RGB payloads', () => {
     const compressedResult = context.scanPngMetadataBuffer(exactArrayBuffer(compressed), { forceStealth: true });
     assert.ok(compressedResult.stealth, 'compressed payload should be reported');
     assert.equal(compressedResult.stealth.compressed, true);
+    // 展開後の本文も一致すること（誤った値でも compressed だけなら通ってしまう）。
+    assert.equal(compressedResult.stealth.value, 'compressed payload');
 
     const rgb = stealthPng(context, {
         text: '{"prompt":"rgb payload"}',
@@ -195,4 +197,33 @@ test('parsePngIhdrInfo gates the on-demand button', () => {
 
     const short = context.parsePngIhdrInfo(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0]));
     assert.equal(short, null);
+});
+
+test('parsePngIhdrInfo only offers layouts the scanner can read', () => {
+    const parser = loadParserContext();
+    const makeIhdr = (bitDepth, colorType, interlace = 0) => {
+        const bytes = new Uint8Array(33);
+        bytes.set([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a], 0);
+        const view = new DataView(bytes.buffer);
+        view.setUint32(8, 13);
+        bytes.set([0x49, 0x48, 0x44, 0x52], 12);
+        view.setUint32(16, 64);
+        view.setUint32(20, 64);
+        bytes[24] = bitDepth;
+        bytes[25] = colorType;
+        bytes[28] = interlace;
+        return bytes;
+    };
+
+    // 4:8 / 4:16 / 6:8 / 6:16 / 2:8 は対象。
+    for (const [bitDepth, colorType] of [[8, 4], [16, 4], [8, 6], [16, 6], [8, 2]]) {
+        assert.equal(parser.parsePngIhdrInfo(makeIhdr(bitDepth, colorType)).stealthEligible, true, `${colorType}:${bitDepth}`);
+    }
+    // LAYOUTS に無い組み合わせ（グレー+alpha の 1/2/4bit、RGB16、グレー）は対象外。
+    for (const [bitDepth, colorType] of [[1, 4], [2, 4], [4, 4], [16, 2], [8, 0]]) {
+        assert.equal(parser.parsePngIhdrInfo(makeIhdr(bitDepth, colorType)).stealthEligible, false, `${colorType}:${bitDepth}`);
+    }
+    // インターレース PNG は scanner が読めないので対象外。
+    assert.equal(parser.parsePngIhdrInfo(makeIhdr(8, 6, 1)).stealthEligible, false);
+    assert.equal(parser.parsePngIhdrInfo(makeIhdr(8, 6, 0)).stealthEligible, true);
 });

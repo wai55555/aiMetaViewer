@@ -110,9 +110,18 @@ function parsePngIhdrInfo(buffer) {
   const colorType = view[25];
   const hasAlpha = colorType === 4 || colorType === 6;
   const hasRgb = colorType === 2 || colorType === 6;
+  // インターレース PNG は scanner が画素を読めない（対象外）。IHDR の
+  // interlace バイトは 28 番目にあり、先頭 29 bytes 未満しか渡されなければ
+  // 判定できないので、その場合は従来どおり対象として扱う。
+  const interlace = view.length > 28 ? view[28] : 0;
   // scanner の対応レイアウト（LAYOUTS）に合わせる:
   // Alpha は 4/6 の 8/16bit、RGB は 8bit（2:8）を対象にする。
-  const stealthEligible = hasAlpha || (colorType === 2 && bitDepth === 8);
+  // 4:1 / 4:2 / 4:4 のように LAYOUTS に無い組み合わせは対象外にする
+  // （ボタンを出しても画素を読めず、必ず「未検出」になるため）。
+  const stealthEligible = interlace === 0 && (
+    (hasAlpha && (bitDepth === 8 || bitDepth === 16)) ||
+    (colorType === 2 && bitDepth === 8)
+  );
   return {
     format: 'png',
     width,
@@ -459,8 +468,13 @@ function extractExifMetadata(dataValue, options = {}) {
           } else if (tag === 0x9286) {
             const comment = parseExifUserComment(value.bytes, isLittleEndian);
             // UserComment は文字コード違いの自由記述でもある。生成記録の様式に
-            // 当たるものだけを parameters（生成情報の担体）へ入れる。
-            if (comment && looksLikeGenerationRecord(comment)) metadata.parameters = comment;
+            // 当たるものだけを parameters（生成情報の担体）へ入れ、それ以外は
+            // 値を捨てずに UserComment として残す（分類器では未分類の来歴になり、
+            // バッジも Stealth 抑制も起きない）。
+            if (comment) {
+              if (looksLikeGenerationRecord(comment)) metadata.parameters = comment;
+              else metadata.UserComment = comment;
+            }
           } else {
             let softwareEnd = value.bytes.length;
             while (softwareEnd > 0 && value.bytes[softwareEnd - 1] === 0) softwareEnd -= 1;

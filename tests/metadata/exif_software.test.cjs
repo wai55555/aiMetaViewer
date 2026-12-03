@@ -20,7 +20,8 @@ test('a free-text UserComment is not treated as generation parameters', () => {
     const context = loadParserContext();
     const metadata = context.extractExifPayload(tiffWithTags({ userComment: 'family photo' }));
     assert.equal(metadata.parameters, undefined);
-    assert.equal(metadata.parserState, 'empty-confirmed');
+    // 値は捨てずに UserComment として残す（分類器では未分類の来歴）。
+    assert.equal(metadata.UserComment, 'family photo');
 
     // 生成記録の様式に当たる自由記述は parameters として残る。
     const a1111 = context.extractExifPayload(tiffWithTags({
