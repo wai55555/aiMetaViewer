@@ -641,3 +641,80 @@ test('R10: the token note reports the original token length', () => {
     assert.match(rendered, /\[100000 characters\]/);
     assert.equal(rendered.includes('[65536 characters]'), false);
 });
+
+test('未決4: section truncation (not token elision) makes a section read-only', async () => {
+    const writes = [];
+    const { context, document } = loadUi({}, { settings: WRITE_SETTINGS, writes });
+    // 2,000 文字超のトークンを含めず、総量だけで上限を超える本文。
+    // トークン省略ではなくセクション切り詰めが発火する。
+    const longPositive = Array.from({ length: 12000 }, (_, index) => `tag${index}`).join(', ');
+    assert.ok(longPositive.length > context.AI_META_RENDER_LIMITS.sectionText);
+    assert.equal(Math.max(...longPositive.split(/[,\s]+/).map(part => part.length)) < 2000, true);
+
+    const overlay = await openModal(context, document, {
+        parameters: `${longPositive}\nSteps: 20, Sampler: Euler a`,
+    }, 'https://example.test/b.png');
+    const content = overlay.querySelector('.ai-meta-modal-content');
+    const area = sectionNode(content, 'positive').querySelector('.ai-meta-text-area');
+    assert.equal(area.dataset.displayLimited, 'true');
+    assert.ok(area.textContent.length <= context.AI_META_RENDER_LIMITS.sectionText + 512);
+    assert.equal(area.contentEditable, 'inherit', 'the section is read-only');
+
+    clickUpdateAndDownload(overlay);
+    await new Promise(resolve => setTimeout(resolve, 10));
+    assert.equal(writes[0].metadata.positive, longPositive);
+});
+
+test('長いトークンの省略境界（2000 / 2001 文字）', () => {
+    const { context } = loadUi();
+    const boundary = context.AI_META_RENDER_LIMITS;
+    void boundary;
+    const at2000 = 'x'.repeat(2000);
+    const at2001 = 'x'.repeat(2001);
+    assert.equal(context.buildSectionDisplayText(at2000), at2000);
+    assert.notEqual(context.buildSectionDisplayText(at2001), at2001);
+    assert.match(context.buildSectionDisplayText(at2001), /\[2001 characters\]/);
+});
+
+test('未決4: Copy and Copy All keep children that the render budget skipped', async () => {
+    const { context, document, clipboard } = loadUi();
+    // 1 セクションの子ブロック合計が 65,536 文字を超える（各 30,000 文字 × 4）。
+    const texts = ['a', 'b', 'c', 'd'].map((letter, childIndex) =>
+        Array.from({ length: 6000 }, (_, index) => `${letter}${childIndex}_${index}`).join(' '));
+    const prompt = {};
+    const outputs = [];
+    texts.forEach((text, index) => {
+        const encoderId = String(100 + index);
+        const samplerId = String(200 + index);
+        const saveId = String(300 + index);
+        prompt[encoderId] = { class_type: 'CLIPTextEncode', inputs: { text: `${text}${index}` } };
+        prompt[samplerId] = {
+            class_type: 'KSampler',
+            inputs: { seed: index + 1, positive: [encoderId, 0], steps: 20 },
+        };
+        prompt[saveId] = { class_type: 'SaveImage', inputs: { images: [samplerId, 0] } };
+        outputs.push(`${text}${index}`);
+    });
+
+    const overlay = await openModal(context, document, { prompt }, 'https://example.test/c.png');
+    const content = overlay.querySelector('.ai-meta-modal-content');
+    const section = sectionNode(content, 'comfySummaryPositive');
+    assert.ok(section);
+    // 描画されていない子がある（注記だけのブロック）。
+    assert.equal(section.textContent.includes('not rendered'), true);
+
+    const copyButton = section.querySelector('.ai-meta-copy-btn');
+    copyButton.click();
+    const copied = clipboard[clipboard.length - 1];
+    assert.ok(copied.length > 0, 'copy produced a payload');
+    for (const [index, childText] of outputs.entries()) {
+        assert.equal(copied.includes(childText), true, `child ${index} is copied in full`);
+    }
+
+    const copyAll = content.parentNode.querySelector('.ai-meta-copy-all-btn');
+    copyAll.click();
+    const all = clipboard[clipboard.length - 1];
+    for (const [index, childText] of outputs.entries()) {
+        assert.equal(all.includes(childText), true, `child ${index} is in Copy All Data`);
+    }
+});

@@ -136,3 +136,42 @@ test('existing generator detection rules remain unchanged', () => {
     // 根拠（A1111 の本文）が無い parameters では名乗らない。
     assert.equal(detectGenerator({ parameters: 'Version: ComfyUI' }), 'ComfyUI');
 });
+
+test('a non-JSON Comment is not attributed to NovelAI', () => {
+    // A1111 の平文 Comment が NovelAI と誤判定されない。
+    assert.equal(detectGenerator({ Comment: 'a plain text comment' }), '');
+    assert.equal(detectGenerator({ Comment: 'a plain text comment', parameters: 'a\nSteps: 20' }), 'Stable Diffusion WebUI');
+    // NovelAI の JSON Comment は従来どおり。
+    assert.match(detectGenerator({ Comment: '{"prompt":"cat","steps":28}' }), /^NovelAI/);
+});
+
+test('structured carriers win over a NovelAI mention in Description', () => {
+    assert.equal(detectGenerator({ workflow: '{}', Description: 'exported from NovelAI' }), 'ComfyUI');
+    assert.equal(
+        detectGenerator({ sui_image_params: { prompt: 'x' }, Description: 'NovelAI' }),
+        'SwarmUI'
+    );
+    assert.equal(detectGenerator({ Description: 'NovelAI image' }), 'NovelAI');
+});
+
+test('parameters that merely mention ComfyUI are not attributed to ComfyUI', () => {
+    assert.equal(detectGenerator({ parameters: 'a prompt mentioning ComfyUI\nSteps: 20' }), 'Stable Diffusion WebUI');
+    assert.equal(detectGenerator({ parameters: 'ComfyUI' }), '');
+    // 実際の書き出し（Version: ComfyUI）は従来どおり。
+    assert.equal(detectGenerator({ parameters: 'x\nSteps: 20, Version: ComfyUI' }), 'ComfyUI');
+});
+
+test('a graph with a non-JSON Comment still fills the grid', () => {
+    const metadata = {
+        Comment: 'Photo by Alice',
+        prompt: {
+            '1': { class_type: 'CLIPTextEncode', inputs: { text: 'graph positive' } },
+            '2': { class_type: 'KSampler', inputs: { seed: 7, steps: 20, positive: ['1', 0] } },
+            '3': { class_type: 'SaveImage', inputs: { images: ['2', 0] } },
+        },
+    };
+    const grid = buildGrid(metadata);
+    assert.ok(grid.some(row => row.key === 'Steps' && row.value === '20'), 'grid follows the graph');
+    const sections = buildSections(metadata);
+    assert.ok(sections.some(section => section.id === 'comfySummaryPositive'));
+});

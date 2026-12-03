@@ -450,7 +450,8 @@
             // is only `Version: ComfyUI`, and a `Description`/`Comment` counts
             // because the decided rule lists it. Dates, Software, encoder tags
             // and container structure do not (REQ-G4).
-            hasGenerationCarrier: entries.some(entry => isStealthCarrierKey(entry.key)),
+            // 空の値は担体ではない（`{parameters: ''}` で画素走査を止めない）。
+            hasGenerationCarrier: entries.some(entry => entry.reason !== 'empty' && isStealthCarrierKey(entry.key)),
             toolNames,
         };
     }

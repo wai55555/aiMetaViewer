@@ -36,13 +36,15 @@ function checkbox() {
     };
 }
 
-function loadOptionsPage(elements, stored = {}) {
+function loadOptionsPage(elements, stored = {}, { readyState = 'complete' } = {}) {
     const readyHandlers = [];
+    const loaded = [];
     const context = {
         console,
         setTimeout,
         clearTimeout,
         document: {
+            readyState,
             getElementById: id => elements[id] || null,
             querySelectorAll: () => [],
             querySelector: () => null,
@@ -67,7 +69,12 @@ function loadOptionsPage(elements, stored = {}) {
     context.window = context;
     vm.createContext(context);
     vm.runInContext(optionsSource, context, { filename: 'options.js' });
-    return { context, ready: () => readyHandlers.forEach(handler => handler()) };
+    return {
+        context,
+        readyHandlers,
+        loaded,
+        ready: () => readyHandlers.forEach(handler => handler()),
+    };
 }
 
 function flush() {
@@ -162,4 +169,22 @@ test('the labels state the level and the exclusivity', () => {
     // The static HTML fallback must match the locale text.
     assert.match(optionsHtml, /data-i18n="labelDebugAllDetections">Enable Full-Detection Debug \(Level 1\)</);
     assert.match(optionsHtml, /data-i18n="labelDebugForceFullFetch">Force Full Fetch \(Level 2\)</);
+});
+
+test('the DOMContentLoaded wiring runs when the document is still loading', async () => {
+    // readyState を持つ document では、即時実行ではなく DOMContentLoaded の
+    // 登録経路を通る。ここを通さないと、初期化の配線が壊れても気づけない。
+    const elements = {
+        debugMode: checkbox(),
+        debugAllDetections: checkbox(),
+        debugForceFullFetch: checkbox(),
+        ignoredSoftware: { value: '' },
+        saveBtn: { addEventListener: () => {}, click: () => {} },
+    };
+    const page = loadOptionsPage(elements, { ignoredSoftware: ['Loaded Tool'] }, { readyState: 'loading' });
+    assert.equal(page.readyHandlers.length >= 1, true, 'the init handler is registered');
+    assert.equal(elements.ignoredSoftware.value, '', 'nothing runs before DOMContentLoaded');
+    page.ready();
+    await flush();
+    assert.equal(elements.ignoredSoftware.value, 'Loaded Tool', 'the handler loads the settings');
 });

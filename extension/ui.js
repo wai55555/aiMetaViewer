@@ -143,26 +143,19 @@ function detectGenerator(metadata) {
     }
 
     // NovelAI
-    // Comment キーが存在する、または Description に NovelAI 特有のパターンがある場合
-    if (source.Comment) {
+    // Comment が NovelAI の JSON 記録である場合。A1111 の平文 Comment などを
+    // NovelAI と誤認しないよう、JSON として読めたときだけ名乗る。
+    const novelAiComment = source.Comment ? parseCommentObject(source.Comment) : null;
+    if (novelAiComment) {
         let version = '';
-        try {
-            const json = JSON.parse(source.Comment);
-            // inputフィールドなどからバージョンを探すヒューリスティック
-            // 例: "NovelAI Diffusion V4.5 1229B44F"
-            const jsonStr = JSON.stringify(json);
-            const match = jsonStr.match(/NovelAI Diffusion V([\d.]+)/);
-            if (match) {
-                version = ` V${match[1]}`;
-            }
-        } catch (e) { }
+        // inputフィールドなどからバージョンを探すヒューリスティック
+        // 例: "NovelAI Diffusion V4.5 1229B44F"
+        const jsonStr = JSON.stringify(novelAiComment);
+        const match = jsonStr.match(/NovelAI Diffusion V([\d.]+)/);
+        if (match) {
+            version = ` V${match[1]}`;
+        }
         return `NovelAI${version}`;
-    }
-
-    // Description のみでは NovelAI と判定しない（Midjourneyと区別するため）
-    // ただし、Description に "NovelAI" という文字列が含まれている場合は例外
-    if (typeof source.Description === 'string' && source.Description.includes('NovelAI')) {
-        return 'NovelAI';
     }
 
     // Tensor.art
@@ -173,10 +166,12 @@ function detectGenerator(metadata) {
     }
 
     // ComfyUI
-    // workflowまたはgeneration_dataキーが存在する場合（Tensor.artでない場合）
-    // または parameters 内に ComfyUI という文字列が含まれている場合
+    // workflow／generation_data、または ComfyUI の saver が書く
+    // `Version: ComfyUI` 設定行、またはグラフ形式の prompt。
+    // `ComfyUI` という文字列を含むだけの parameters では名乗らない。
+    const parametersText = typeof source.parameters === 'string' ? source.parameters : '';
     if (source.workflow || source.generation_data ||
-        (typeof source.parameters === 'string' && source.parameters.includes('ComfyUI'))) {
+        /\bVersion:\s*ComfyUI\b/i.test(parametersText)) {
         return 'ComfyUI';
     }
     if (window.ComfyUIParser?.normalizeGraph(source.prompt)) {
@@ -219,6 +214,11 @@ function detectGenerator(metadata) {
     if (typeof source.parameters === 'string' &&
         /(?:Negative prompt:|(?:^|\n)\s*Steps:\s*\d)/.test(source.parameters)) {
         return 'Stable Diffusion WebUI';
+    }
+    // 構造化された担体をすべて見た後の最後の手掛かりとしてだけ、
+    // Description の "NovelAI" を採用する。
+    if (typeof source.Description === 'string' && source.Description.includes('NovelAI')) {
+        return 'NovelAI';
     }
     return '';
 }
@@ -807,8 +807,7 @@ function metadataRoute(source, generatorName) {
 function buildSectionsInternal(metadata) {
     const source = metadata && typeof metadata === 'object' ? { ...metadata } : {};
     delete source.__debugDetection;
-    const hasNovelAIComment = Boolean(source.Comment);
-    const generatorName = hasNovelAIComment ? 'NovelAI' : detectGenerator(source);
+    const generatorName = detectGenerator(source);
     const sections = [];
     const parametersText = typeof source.parameters === 'string' ? source.parameters.trim() : '';
     const structuredParameters = parametersText !== '' && /^[{[]/.test(parametersText);
@@ -1249,7 +1248,7 @@ function buildComfyGrid(prompt) {
 function buildGridInternal(metadata) {
     const source = metadata && typeof metadata === 'object' ? { ...metadata } : {};
     delete source.__debugDetection;
-    const generatorName = source.Comment ? 'NovelAI' : detectGenerator(source);
+    const generatorName = detectGenerator(source);
     const route = metadataRoute(source, generatorName);
     // A1111 の担体（グラフでも JSON でもない parameters／parameters_settings）は
     // 生成元が名乗れなくても A1111 として読む。
@@ -2120,9 +2119,11 @@ function createStealthSection(imageUrl, metadata) {
         // REQ-G6: 「既にメタデータがあるので走査しなかった」と言えるのは、
         // 生成系キーを持つ場合だけ。来歴・日時だけなら空の画像と同じ導線にする。
         const classifier = metadataClassifier();
-        const hasGenerationCarrier = classifier && typeof classifier.hasStealthGenerationCarrier === 'function'
-            ? classifier.hasStealthGenerationCarrier(metadata)
-            : true;
+        // 分類器が無いときに「生成情報あり」と決めつけない。来歴だけの画像に
+        // 「すでにメタデータがある」という文言を出さないため。
+        const hasGenerationCarrier = Boolean(classifier &&
+            typeof classifier.hasStealthGenerationCarrier === 'function' &&
+            classifier.hasStealthGenerationCarrier(metadata));
         setStatus(hasGenerationCarrier
             ? 'This image already has metadata, so the pixel LSBs were not scanned. '
                 + 'Scanning reads the image again and can take a moment for large PNGs.'
@@ -2473,6 +2474,8 @@ async function createModal(metadata, imageUrl = null, options = {}) {
         const section = document.createElement('div');
         section.className = 'ai-meta-section';
         section.dataset.sectionId = sectionModelItem.id;
+        // 子ブロックが描画予算で省かれた場合でも、コピーは元テキストを返す。
+        const childAreas = [];
         const defaultOpen = getInitialSectionState(
             sectionModelItem.id,
             sectionModelItem.defaultOpen
@@ -2521,10 +2524,23 @@ async function createModal(metadata, imageUrl = null, options = {}) {
         copyBtn.setAttribute('data-tooltip', 'Copy to clipboard');
         copyBtn.addEventListener('click', event => {
             event.stopPropagation();
-            const areas = Array.from(section.querySelectorAll('.ai-meta-text-area'));
-            copyToClipboard(areas.map(readCopyText).join('\n'), copyBtn);
+            copyToClipboard(readSectionCopyText(), copyBtn);
         });
         sectionHeader.appendChild(copyBtn);
+
+        // コピー本文は DOM ではなく保持している元テキストから組み立てる。
+        // 描画予算で DOM を持たない子ブロックも全文がコピーされる（文書2 3.3）。
+        const readSectionCopyText = () => {
+            if (sectionModelItem.children && sectionModelItem.children.length > 0) {
+                return sectionModelItem.children.map((child, index) => {
+                    const area = childAreas[index];
+                    return area ? readCopyText(area) : toDisplayText(child.text);
+                }).join('\n');
+            }
+            const area = section.querySelector('.ai-meta-text-area');
+            return area ? readCopyText(area) : toDisplayText(sectionModelItem.text);
+        };
+        section.aiMetaCopyText = readSectionCopyText;
 
         const body = document.createElement('div');
         body.className = 'ai-meta-section-body';
@@ -2553,6 +2569,7 @@ async function createModal(metadata, imageUrl = null, options = {}) {
                     budgetLeft
                 );
                 budgetLeft -= childArea.textContent.length;
+                childAreas.push(childArea);
                 block.appendChild(childArea);
                 body.appendChild(block);
             });
@@ -2743,7 +2760,10 @@ async function createModal(metadata, imageUrl = null, options = {}) {
         const text = Array.from(content.querySelectorAll('.ai-meta-section:not(.ai-meta-grid)')).map(section => {
             const label = section.querySelector('.ai-meta-section-label');
             const areas = Array.from(section.querySelectorAll('.ai-meta-text-area'));
-            return `${label ? label.textContent : ''}:\n${areas.map(readCopyText).join('\n')}`;
+            const payload = typeof section.aiMetaCopyText === 'function'
+                ? section.aiMetaCopyText()
+                : areas.map(readCopyText).join('\n');
+            return `${label ? label.textContent : ''}:\n${payload}`;
         }).join('\n\n');
         copyToClipboard(text.trim(), copyAllBtn);
     };
@@ -3626,7 +3646,20 @@ function videoSourceKey(value) {
     if (!text) return '';
     const md5 = text.match(/[0-9a-f]{32}/i);
     if (md5) return md5[0].toLowerCase();
-    return text.split('?')[0];
+    // クエリで動画が切り替わる URL（`/play.mp4?id=1`）があるため、クエリは
+    // 落とさない。再発行で変わる署名パラメータだけを取り除く。
+    let parsed;
+    try {
+        parsed = new URL(text);
+    } catch (error) {
+        return text;
+    }
+    const signatureParameter = /^(?:expires?|exp|signature|sig|token|policy|key-pair-id|hash|e|st|auth|auth_key|x-amz-.+|x-goog-.+|response-content-.+)$/i;
+    for (const name of [...parsed.searchParams.keys()]) {
+        if (signatureParameter.test(name)) parsed.searchParams.delete(name);
+    }
+    parsed.hash = '';
+    return parsed.toString();
 }
 
 async function runVideoAnalysis(element, url) {

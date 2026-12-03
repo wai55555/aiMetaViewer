@@ -89,7 +89,7 @@ test('the export name follows the original file name but stays filesystem-safe',
     assert.equal(longName.slice(-5), '.json');
 });
 
-test('the export is handed to the browser download attribute with the media-derived name', () => {
+test('the export is handed to the browser download attribute with the media-derived name', async () => {
     // 疑似 DOM: <a> の download 属性とクリック、Blob の中身だけを見る。
     const created = [];
     class FakeLink {
@@ -151,6 +151,11 @@ test('the export is handed to the browser download attribute with the media-deri
     assert.equal(anchor.style.display, 'none');
     assert.equal(body.children.length, 0, 'the temporary anchor is removed again');
     assert.equal(blobArgs.type, 'application/json');
+    // 保存される中身そのものを読む（type だけの一致では中身の回帰を検出できない）。
+    const savedText = await blobArgs.text();
+    assert.equal(savedText, entry.text);
+    const savedJson = JSON.parse(savedText);
+    assert.deepEqual(savedJson, JSON.parse(entry.text));
     assert.equal(scheduled.length, 1, 'the blob URL is released later, not immediately');
     scheduled[0].callback();
     assert.deepEqual(revoked, ['blob:https://example.com/fake']);

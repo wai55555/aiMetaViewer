@@ -396,3 +396,20 @@ test('revealing the result never scrolls the page itself', async () => {
     assert.equal(content.scrollTop, 0);
     assert.equal(body.scrollTop, 1200, 'the page keeps its scroll position');
 });
+
+test('a PNG whose layout the extractor cannot read is treated as out of scope', async () => {
+    // PNG だが stealthEligible が false（グレースケール等）。format だけを見て
+    // ボタンを出す回帰を検出する。
+    const { context, body, dispatch } = loadUi({
+        probePngInfo: () => ({
+            success: true, format: 'png', colorType: 0, bitDepth: 8,
+            hasAlpha: false, hasRgb: false, stealthEligible: false,
+        }),
+    });
+    const { block, footer, content, positive } = mountStealth(context, body, 'https://example.com/gray.png', {});
+    await flush();
+    assertOrder(content, [positive], 'only the other sections remain');
+    assert.equal(footer.children.length, 1, 'no trigger is offered');
+    assert.ok(block);
+    assert.equal(dispatch.some(call => call.action === 'scanStealthMetadata'), false);
+});

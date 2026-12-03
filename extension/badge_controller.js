@@ -295,6 +295,8 @@ function showSiteStatusBusy(message) {
     }
     const element = ensureSiteStatusElement();
     if (!element) return;
+    // 429 の待機カウントダウン表示中は上書きしない（待機が消えて見える）。
+    if (siteStatusTimer != null) return;
     clearSiteStatusTimer();
     element.textContent = message;
     element.style.opacity = '0.6';
@@ -364,7 +366,13 @@ function attachBadgeClickHandler(badge) {
         e.stopPropagation();
         if (badge._modalCreationInFlight) return;
 
+        // モーダルに渡す4点は await の前にまとめて読む。待機中に
+        // updateBadgeInPlace() が走っても、metadata と URL／種別の組が
+        // 食い違わない。
         const currentMetadata = badge._metadata;
+        const originalUrl = badge._originalUrl;
+        const mediaType = badge._mediaType;
+        const postId = badge._postId;
         if (!currentMetadata || !document.body) return;
 
         badge._modalCreationInFlight = true;
@@ -379,9 +387,9 @@ function attachBadgeClickHandler(badge) {
         try {
             await ensureLazyUiModule();
             applyRichBadgePresentation(badge);
-            const modal = await createModal(currentMetadata, badge._originalUrl, {
-                mediaType: badge._mediaType,
-                postId: badge._postId,
+            const modal = await createModal(currentMetadata, originalUrl, {
+                mediaType,
+                postId,
             }); // ui.js
             if (document.body) document.body.appendChild(modal);
         } catch (error) {

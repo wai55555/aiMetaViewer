@@ -108,7 +108,16 @@ test('source contract disables video editing and metadata-writing while image fl
     assert.match(uiSource, /if \(mediaType !== 'video' && modalSettings\.advancedModeEnabled/);
     assert.match(uiSource, /async function createModal\(metadata, imageUrl = null, options = \{\}\)/);
     const badgeSource = fs.readFileSync(path.join(repoRoot, 'extension/badge_controller.js'), 'utf8');
-    assert.match(badgeSource, /createModal\(currentMetadata, badge\._originalUrl, \{[\s\S]{0,120}mediaType: badge\._mediaType,[\s\S]{0,80}postId: badge\._postId,/);
+    // モーダルに渡す4点は await の前にまとめて読む（待機中の更新で
+    // metadata と URL／種別の組が食い違わないようにする）。
+    const snapshot = badgeSource.slice(
+        badgeSource.indexOf('const currentMetadata = badge._metadata;'),
+        badgeSource.indexOf('await ensureLazyUiModule();')
+    );
+    assert.match(snapshot, /const originalUrl = badge\._originalUrl;/);
+    assert.match(snapshot, /const mediaType = badge\._mediaType;/);
+    assert.match(snapshot, /const postId = badge\._postId;/);
+    assert.match(badgeSource, /createModal\(currentMetadata, originalUrl, \{[\s\S]{0,80}mediaType,[\s\S]{0,60}postId,/);
     assert.match(uiSource, /mediaType !== 'video' && modalSettings\.advancedModeEnabled/);
 });
 
