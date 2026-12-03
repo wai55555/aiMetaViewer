@@ -173,16 +173,17 @@ test('the adapter paces automatic analysis of gallery thumbnails', () => {
 
 test('video posts on list pages resolve to the mp4 original from the poster', () => {
     const adapter = findAdapter(loadAdapters('aibooru.online'));
-    const poster = `https://cdn.example-cdn.test/180x180/4b/f9/${MD5}.jpg`;
+    // dir は md5 の先頭 2 文字ずつ（1c/46）。
+    const poster = `https://cdn.example-cdn.test/180x180/1c/46/${MD5}.jpg`;
     const videoPost = imageStub({ src: poster, tags: '1girl animated highres video solo' });
 
     assert.deepEqual([...adapter.videoCandidates(videoPost)], [
-        `https://cdn.example-cdn.test/original/4b/f9/${MD5}.mp4`,
-        `https://cdn.example-cdn.test/original/4b/f9/${MD5}.webm`,
+        `https://cdn.example-cdn.test/original/1c/46/${MD5}.mp4`,
+        `https://cdn.example-cdn.test/original/1c/46/${MD5}.webm`,
     ], 'the poster cannot tell mp4 from webm, so both are offered in order');
     assert.equal(
         adapter.videoOriginal(videoPost),
-        `https://cdn.example-cdn.test/original/4b/f9/${MD5}.mp4`
+        `https://cdn.example-cdn.test/original/1c/46/${MD5}.mp4`
     );
     // 一覧のポスターはタグ推定なので画像解析は止めない（gif / zip を巻き込まない）。
     assert.equal(adapter.isAnalysisExcluded(videoPost), false);
@@ -197,19 +198,19 @@ test('video posts on list pages resolve to the mp4 original from the poster', ()
 
 test('video posts on post pages use the container file-url', () => {
     const adapter = findAdapter(loadAdapters('aibooru.online'));
-    const mp4 = `https://cdn.example-cdn.test/original/4b/f9/${MD5}.mp4`;
+    const mp4 = `https://cdn.example-cdn.test/original/1c/46/${MD5}.mp4`;
     const video = imageStub({ src: mp4, fileUrl: mp4, tags: 'animated video' });
     assert.deepEqual([...adapter.videoCandidates(video)], [mp4], 'the container URL is exact');
     assert.equal(adapter.videoOriginal(video), mp4);
     assert.equal(adapter.isAnalysisExcluded(video), true);
 
     // webm の投稿ページは webm だけを返す（余計な 404 を出さない）。
-    const webm = `https://cdn.example-cdn.test/original/4b/f9/${MD5}.webm`;
+    const webm = `https://cdn.example-cdn.test/original/1c/46/${MD5}.webm`;
     const webmVideo = imageStub({ src: webm, fileUrl: webm, tags: 'animated video' });
     assert.deepEqual([...adapter.videoCandidates(webmVideo)], [webm]);
 
     // 画像の data-file-url は動画経路に流さない。
-    const png = `https://cdn.example-cdn.test/original/4b/f9/${MD5}.png`;
+    const png = `https://cdn.example-cdn.test/original/1c/46/${MD5}.png`;
     const image = imageStub({ src: png, fileUrl: png });
     assert.equal(adapter.videoOriginal(image), '');
     assert.equal(adapter.isAnalysisExcluded(image), false);

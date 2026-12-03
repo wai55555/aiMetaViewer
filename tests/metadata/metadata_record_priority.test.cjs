@@ -335,3 +335,61 @@ test('REQ-S1: verified value nodes still resolve through the resolver table', ()
     const summary = summarize({ prompt: graph });
     assert.deepEqual(summary.positive.map(entry => entry.text), ['prompt via PrimitiveString']);
 });
+
+test('REQ-C2: the record fills a grid field the graph does not carry', () => {
+    // グラフは seed と steps を持つが cfg を持たない。記録の cfg で補完する。
+    const summary = summarize({
+        prompt: {
+            '1': { class_type: 'CLIPTextEncode', inputs: { text: 'graph positive' } },
+            '2': { class_type: 'CLIPTextEncode', inputs: { text: 'graph negative' } },
+            '3': {
+                class_type: 'KSampler',
+                inputs: { seed: 7, steps: 20, positive: ['1', 0], negative: ['2', 0] },
+            },
+            '4': { class_type: 'SaveImage', inputs: { images: ['3', 0] } },
+        },
+        generation_data: { prompt: 'record positive', negativePrompt: 'record negative', cfg: 6.5, steps: 30 },
+    });
+    const rows = Object.fromEntries(summary.grid.map(row => [row.key, row.value]));
+    assert.equal(rows.Steps, '20', 'the graph wins for a field it has');
+    assert.equal(rows.CFG, '6.5', 'the record fills the field the graph lacks');
+    assert.equal(rows.Seed, '7');
+});
+
+test('REQ-L2: sentinel detection covers the seed-family keys, not just seed', () => {
+    assert.equal(ComfyUIParser.isSentinelValue('seed', '-1'), true);
+    assert.equal(ComfyUIParser.isSentinelValue('Seed', '-1'), true, 'case does not matter');
+    assert.equal(ComfyUIParser.isSentinelValue('noise_seed', -1), true);
+    assert.equal(ComfyUIParser.isSentinelValue('seedvalue', '-1'), true);
+    // -1 以外の値は従来どおり表示する。
+    assert.equal(ComfyUIParser.isSentinelValue('seed', '-2'), false);
+    assert.equal(ComfyUIParser.isSentinelValue('seed', '0'), false);
+    // seed 系以外の -1 は正当な値（LoRA 強度など）。
+    assert.equal(ComfyUIParser.isSentinelValue('CFG', '-1'), false);
+    assert.equal(ComfyUIParser.isSentinelValue('LoRA', '-1'), false);
+});
+
+test('REQ-S1: an image with both carriers shows exactly two raw sections', () => {
+    // API prompt と workflow を持つ後処理グラフ。生の表示は複製を作らず 2 つだけ。
+    const postProcess = {
+        '1': { class_type: 'LoadImage', inputs: { image: 'clip.png' } },
+        '2': { class_type: 'VHS_VideoCombine', inputs: { images: ['1', 0], frame_rate: 12 } },
+    };
+    const workflow = {
+        nodes: [
+            { id: 1, type: 'LoadImage', widgets_values: ['clip.png'], inputs: [] },
+            { id: 2, type: 'VHS_VideoCombine', widgets_values: [12], inputs: [{ name: 'images', link: 1 }] },
+        ],
+        links: [[1, 1, 0, 2, 0, 'IMAGE']],
+    };
+    const sections = buildSections({ prompt: postProcess, workflow });
+    const rawSections = sections.filter(section => /^raw/.test(section.id) || section.id === 'workflow');
+    // vm 側の配列なので、こちらの Array へ写してから比較する。
+    assert.deepEqual(
+        Array.from(rawSections, section => section.id).sort(),
+        ['rawApiPrompt', 'workflow'],
+        'one section per carrier, nothing else'
+    );
+    // どちらも表示の根拠になる（workflow シグナル）。
+    assert.equal(MetadataClassifier.hasDisplaySignal({ workflow }), true);
+});

@@ -83,5 +83,5 @@ test('an EXIF with a missing next-IFD pointer still resolves completely', () => 
     });
     assert.equal(result.parserState, 'resolved');
     assert.equal(result.metadataPartial, undefined, 'a bogus next-IFD pointer is not truncation');
-    assert.match(String(result.parameters || ''), /Steps: 8/);
+    assert.equal(result.parameters, 'Steps: 8, Seed: 1');
 });

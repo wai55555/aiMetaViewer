@@ -589,3 +589,30 @@ test('a probe candidate is downgraded when the forced scan finds nothing', () =>
         /if \(!forcedStealthScan \|\| stealthCandidate\) \{[\s\S]{0,260}parserState: 'empty-confirmed'/
     );
 });
+
+test('the display gate drops the three software-only variants', () => {
+    const gate = loadBackgroundGate();
+    for (const software of ['Adobe Photoshop', 'GIMP', 'Paint.NET']) {
+        const metadata = { Software: software };
+        assert.equal(gate.hasDisplayableMetadata(metadata), false, `${software} alone is not displayable`);
+        const gated = gate.applyMetadataDisplayGate({
+            success: true,
+            analysisState: 'resolved',
+            parserState: 'resolved',
+            metadata,
+        });
+        assert.deepEqual(Object.keys(gated.metadata), [], `${software} alone is emptied`);
+        assert.equal(gated.analysisState, 'confirmed-empty');
+
+        // parameters が同居すれば表示できる（Software は来歴に留まる）。
+        const withRecord = { Software: software, parameters: 'a prompt\nSteps: 20, Sampler: Euler a' };
+        assert.equal(gate.hasDisplayableMetadata(withRecord), true, `${software} with a record is displayable`);
+        const kept = gate.applyMetadataDisplayGate({
+            success: true,
+            analysisState: 'resolved',
+            parserState: 'resolved',
+            metadata: withRecord,
+        });
+        assert.equal(kept.metadata.Software, software);
+    }
+});

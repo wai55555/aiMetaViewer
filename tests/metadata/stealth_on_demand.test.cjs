@@ -227,3 +227,18 @@ test('parsePngIhdrInfo only offers layouts the scanner can read', () => {
     assert.equal(parser.parsePngIhdrInfo(makeIhdr(8, 6, 1)).stealthEligible, false);
     assert.equal(parser.parsePngIhdrInfo(makeIhdr(8, 6, 0)).stealthEligible, true);
 });
+
+test('the signature probe matches the compressed payload signature', () => {
+    const context = loadScannerContext();
+    const payload = zlib.deflateSync(Buffer.from('{"prompt":"compressed pixels"}', 'utf8'));
+    const png = stealthPng(context, {
+        payload,
+        signature: 'stealth_pngcomp',
+        beforeIdat: [textChunk(context, 'Software', 'NovelAI')],
+    });
+    const probe = context.probeStealthSignature(exactArrayBuffer(png));
+    assert.ok(probe, 'the compressed signature is probed');
+    assert.equal(probe.signature, 'stealth_pngcomp');
+    assert.equal(probe.compressed, true);
+    assert.equal(probe.bitLength, payload.length * 8);
+});

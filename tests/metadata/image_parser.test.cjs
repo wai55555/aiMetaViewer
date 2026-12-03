@@ -510,3 +510,28 @@ test('a next-IFD pointer inside the TIFF header is treated as invalid', () => {
     assert.equal(result.parserState, 'invalid');
     assert.equal(result.parserReason, 'invalid-ifd-pointer-range');
 });
+
+test('the WebP stream scanner decides at the VP8X animation flag', () => {
+    const context = parserContext();
+    // VP8X のフラグ bit1 が animation。その後に重い ANIM/ANMF が続く形にする。
+    const vp8x = riffChunk('VP8X', Buffer.from([0x02, 0x00, 0x00, 0x00, 0xff, 0xff, 0xff, 0x00, 0xff, 0xff, 0xff]));
+    const anim = riffChunk('ANIM', Buffer.alloc(6));
+    const webp = makeWebp([vp8x, anim, riffChunk('ANMF', Buffer.alloc(64 * 1024))]);
+
+    const scanner = context.createWebpMetadataStreamScanner({ skipAnimated: true });
+    // VP8X までを渡した時点で判定が終わる（後続の ANMF を読まない）。
+    const prefixLength = 12 + vp8x.length;
+    scanner.push(webp.subarray(0, prefixLength));
+    const snapshot = scanner.snapshot();
+    assert.equal(snapshot.state, 'unsupported-format');
+    assert.equal(snapshot.complete, true);
+    assert.equal(snapshot.bytesRead, prefixLength, 'nothing past the VP8X chunk is read');
+
+    // フラグを立てない同じ形は、対象として読み進める。
+    const still = riffChunk('VP8X', Buffer.from([0x00, 0x00, 0x00, 0x00, 0xff, 0xff, 0xff, 0x00, 0xff, 0xff, 0xff]));
+    const stillWebp = makeWebp([still, riffChunk('VP8 ', Buffer.alloc(16))]);
+    const stillScanner = context.createWebpMetadataStreamScanner({ skipAnimated: true });
+    stillScanner.push(stillWebp);
+    const stillSnapshot = stillScanner.snapshot();
+    assert.notEqual(stillSnapshot.state, 'unsupported-format');
+});

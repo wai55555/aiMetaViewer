@@ -174,7 +174,9 @@ test('unregistered node types stay unresolved instead of being guessed', () => {
     assert.deepEqual(result.unconnected, []);
 });
 
-test('encoder name variants outside the table keep their previous behaviour', () => {
+test('built-in encoder name variants resolve through the resolver table', () => {
+    // smZ / NSP はどちらも BUILTIN_TEXT_RESOLVERS の組み込みエントリ。
+    // ここでは表の経路で解決できることを固定する（互換シムは別テスト）。
     const result = summarize({ prompt: {
         '1': { class_type: 'smZ CLIPTextEncode', inputs: { text: 'smz prompt' } },
         '2': { class_type: 'CLIPTextEncode (NSP)', inputs: { text: 'nsp prompt' } },
@@ -204,4 +206,24 @@ test('parseA1111Parameters handles the marker variants', () => {
         negative: 'neg text',
         settings: 'Steps: 20, Seed: 1',
     });
+});
+
+test('the legacy encoder shim only covers CLIPTextEncode-like types', () => {
+    // 表に無いが命名規則から CLIPTextEncode 系と分かる型だけ、従来の
+    // フィールド順で解決する（未知の型は推測しない）。
+    const result = summarize({ prompt: {
+        '1': { class_type: 'Custom CLIPTextEncode XL', inputs: { text: 'shim prompt' } },
+        '2': { class_type: 'KSampler', inputs: { seed: 1, positive: ['1', 0] } },
+        '3': { class_type: 'SaveImage', inputs: { images: ['2', 0] } },
+    } });
+    assert.deepEqual(result.positive.map(entry => entry.text), ['shim prompt']);
+
+    // TextEncode を含まない未知ノードは、たとえ text を持っていても
+    // テキスト担体としては扱わない（汎用キー経由でのみ拾う）。
+    const unknown = summarize({ prompt: {
+        '1': { class_type: 'Some Unknown Node', inputs: { text: 'generic text' } },
+        '2': { class_type: 'KSampler', inputs: { seed: 1, positive: ['1', 0] } },
+        '3': { class_type: 'SaveImage', inputs: { images: ['2', 0] } },
+    } });
+    assert.deepEqual(unknown.positive.map(entry => entry.text), ['generic text']);
 });

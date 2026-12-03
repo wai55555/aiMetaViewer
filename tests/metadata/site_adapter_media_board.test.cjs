@@ -1027,3 +1027,29 @@ test('updating a cached entry keeps it from being evicted first', () => {
     assert.equal(keys.includes('a'), true, 'the refreshed entry survives');
     assert.equal(keys.includes('b'), false, 'the untouched oldest entry is evicted');
 });
+
+test('lookups are paced by the declared intervals', async () => {
+    const { adapter, context } = loadAdapters(HOSTS[0], {
+        pathname: '/ja/posts/AZrKYmJ63M5',
+        posts: [],
+    });
+    // 遅延を捨てずに記録する（実時間は待たない）。
+    const delays = [];
+    const originalSetTimeout = context.setTimeout;
+    context.setTimeout = (callback, ms) => {
+        delays.push(ms);
+        return originalSetTimeout(callback, 0);
+    };
+    context.Math.random = () => 0;
+
+    adapter.resolve(listThumb());
+    await flush();
+    const api = delays.filter(ms => ms === 350);
+    assert.equal(api.length >= 1, true, `the API lookup waits its interval: ${JSON.stringify(delays)}`);
+
+    delays.length = 0;
+    await vm.runInContext(`mediaBoardPageFallback("AZrKYmJ63M5", "${MD5}")`, context);
+    const min = readInternals(context, 'MEDIA_BOARD_PAGE_MIN_DELAY_MS');
+    const page = delays.filter(ms => ms >= min);
+    assert.equal(page.length >= 1, true, `the page fetch waits at least ${min}ms: ${JSON.stringify(delays)}`);
+});
