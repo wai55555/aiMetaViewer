@@ -288,3 +288,151 @@ test('the service worker checks the frame URL before injecting the UI files', ()
         'mismatch must return before injection'
     );
 });
+
+test('a timed-out module request counts towards the retry cooldown', async () => {
+    const context = loadRuntime();
+    let clock = 0;
+    let sendCount = 0;
+    const client = context.createLazyModuleClient({
+        moduleName: 'ui',
+        sendMessage: () => {
+            sendCount += 1;
+            return new Promise(() => {}); // never answers
+        },
+        isReady: () => false,
+        getUrl: () => 'https://example.test/hanging',
+        now: () => clock,
+        requestTimeoutMs: 5,
+    });
+
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+        await assert.rejects(client.ensure(), /Lazy module injection failed/);
+    }
+    assert.equal(client.failureCount(), 3);
+
+    clock += 1000;
+    await assert.rejects(client.ensure(), error => {
+        assert.equal(error.suppressed, true);
+        return true;
+    });
+    assert.equal(sendCount, 3, 'the cooldown suppresses further requests');
+
+    clock += 30000;
+    await assert.rejects(client.ensure(), /Lazy module injection failed/);
+    assert.equal(sendCount, 4, 'the cooldown re-opens retries');
+});
+
+test('a rejected module message counts as a failure', async () => {
+    const context = loadRuntime();
+    let clock = 0;
+    let sendCount = 0;
+    const client = context.createLazyModuleClient({
+        moduleName: 'ui',
+        sendMessage: async () => {
+            sendCount += 1;
+            throw new Error('message port closed');
+        },
+        isReady: () => false,
+        getUrl: () => 'https://example.test/rejecting',
+        now: () => clock,
+    });
+
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+        await assert.rejects(client.ensure(), /message port closed/);
+    }
+    clock += 1000;
+    await assert.rejects(client.ensure(), error => {
+        assert.equal(error.suppressed, true);
+        return true;
+    });
+    assert.equal(sendCount, 3);
+});
+
+test('a failure started before a navigation does not exhaust the new page budget', async () => {
+    const context = loadRuntime();
+    let url = 'https://example.test/before';
+    let clock = 0;
+    let sendCount = 0;
+    const pending = [];
+    const client = context.createLazyModuleClient({
+        moduleName: 'ui',
+        sendMessage: () => {
+            sendCount += 1;
+            return new Promise(resolve => pending.push(resolve));
+        },
+        isReady: () => false,
+        getUrl: () => url,
+        now: () => clock,
+    });
+
+    const tick = () => new Promise(resolve => setImmediate(resolve));
+    const settle = async (index, response) => {
+        const attempt = client.ensure();
+        await tick();
+        pending[index](response);
+        await assert.rejects(attempt, /Lazy module injection failed/);
+    };
+
+    await settle(0, { success: false });
+    await settle(1, { success: false });
+    assert.equal(client.failureCount(), 2);
+
+    const third = client.ensure();
+    await tick();
+    url = 'https://example.test/after';
+    pending[2]({ success: false });
+    await assert.rejects(third, /Lazy module injection failed/);
+    assert.equal(client.failureCount(), 3, 'the failure belongs to the page it started on');
+
+    const fourth = client.ensure();
+    await tick();
+    assert.equal(sendCount, 4, 'the new page is not under an inherited cooldown');
+    pending[3]({ success: true });
+    await fourth;
+    assert.equal(client.failureCount(), 0);
+});
+
+test('the race timer is cleared on both success and failure', async () => {
+    const context = loadRuntime();
+    const timers = new Map();
+    let nextId = 0;
+    context.setTimeout = (fn, ms) => {
+        nextId += 1;
+        timers.set(nextId, { fn, ms, cleared: false, fired: false });
+        return nextId;
+    };
+    context.clearTimeout = id => {
+        const timer = timers.get(id);
+        if (timer) timer.cleared = true;
+    };
+
+    const successful = context.createLazyModuleClient({
+        moduleName: 'ui',
+        sendMessage: async () => ({ success: true }),
+        isReady: () => false,
+        getUrl: () => 'https://example.test/success',
+        requestTimeoutMs: 8000,
+    });
+    const successTick = new Promise(resolve => setImmediate(resolve));
+    await successful.ensure();
+    await successTick;
+    assert.equal(timers.size, 1);
+    assert.equal([...timers.values()].every(timer => timer.cleared), true, 'success clears the race timer');
+
+    timers.clear();
+    nextId = 0;
+    const failing = context.createLazyModuleClient({
+        moduleName: 'ui',
+        sendMessage: () => new Promise(() => {}),
+        isReady: () => false,
+        getUrl: () => 'https://example.test/failure',
+        requestTimeoutMs: 8000,
+    });
+    const attempt = failing.ensure();
+    await new Promise(resolve => setImmediate(resolve));
+    const [timer] = [...timers.values()];
+    timer.fired = true;
+    timer.fn();
+    await assert.rejects(attempt, /Lazy module injection failed/);
+    assert.equal(timer.cleared, true, 'a timed-out attempt clears its own timer');
+});

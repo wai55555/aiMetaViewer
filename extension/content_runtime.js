@@ -154,19 +154,22 @@
                 suppressed.suppressed = true;
                 return Promise.reject(suppressed);
             }
+            // 失敗回数は「要求を始めたときの URL」に紐づける。ナビゲーション後に
+            // 旧 URL の要求が失敗しても、新 URL の失敗回数へは引き継がれない。
+            const requestUrl = getUrl();
+            let timeoutId = null;
             inFlight = Promise.resolve()
                 .then(() => Promise.race([
                     sendMessage({ action: 'ensureModule', module: moduleName }),
-                    new Promise((resolve, reject) => setTimeout(
-                        () => reject(injectionFailedError()),
-                        requestTimeoutMs
-                    )),
+                    new Promise((resolve, reject) => {
+                        timeoutId = setTimeout(
+                            () => reject(injectionFailedError()),
+                            requestTimeoutMs
+                        );
+                    }),
                 ]))
                 .then((response) => {
                     if (!response || response.success !== true) {
-                        failures += 1;
-                        lastFailureAt = now();
-                        failureUrl = getUrl();
                         throw injectionFailedError();
                     }
                     loaded = true;
@@ -174,7 +177,18 @@
                     lastFailureAt = 0;
                     return response;
                 })
+                .catch((error) => {
+                    // タイムアウトと sendMessage 自体の reject も失敗として数える。
+                    // 数えないとクールダウンに到達せず、応答しない Service Worker
+                    // に対して毎回タイムアウト分待ち続けることになる。
+                    failures += 1;
+                    lastFailureAt = now();
+                    failureUrl = requestUrl;
+                    throw error instanceof Error ? error : injectionFailedError();
+                })
                 .finally(() => {
+                    if (timeoutId != null) clearTimeout(timeoutId);
+                    timeoutId = null;
                     inFlight = null;
                 });
             return inFlight;
