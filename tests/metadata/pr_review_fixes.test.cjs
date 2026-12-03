@@ -806,7 +806,12 @@ function loadPngProbe(options = {}) {
     const fetches = [];
     const head = options.head || pngHeaderBytes();
     const parserContext = loadParserContext();
+    const clock = options.now || { value: Date.now() };
+    class DateStub extends Date {
+        static now() { return clock.value; }
+    }
     const context = vm.createContext({
+        Date: DateStub,
         console,
         Map,
         Object,
@@ -829,6 +834,7 @@ function loadPngProbe(options = {}) {
         readHeadBytes: async () => (typeof options.head === 'function' ? options.head() : head),
         fetch: async (url, fetchOptions) => {
             fetches.push({ url, options: fetchOptions });
+            if (options.fetch) return options.fetch(url, fetchOptions);
             return { ok: true, status: 200, url };
         },
     });
@@ -837,6 +843,7 @@ function loadPngProbe(options = {}) {
         probePngInfo: vm.runInContext('probePngInfo', context),
         rememberPngInfoProbe: vm.runInContext('rememberPngInfoProbe', context),
         fetches,
+        clock,
     };
 }
 
@@ -948,3 +955,28 @@ function tiffWithSubIfdPointer({ pointer = null, description = null, subIfdDescr
 
 void pngChunk;
 void textChunk;
+
+test('a failed probe is remembered briefly instead of refetched on every open', async () => {
+    let attempts = 0;
+    const probe = loadPngProbe({
+        fetch: async () => {
+            attempts += 1;
+            return { ok: false, status: 403 };
+        },
+    });
+    const url = 'https://example.test/denied.png';
+    const first = await probe.probePngInfo(url);
+    assert.equal(first.success, false);
+    assert.equal(first.status, 403);
+
+    // 開き直しても、しばらくは再取得しない。
+    const second = await probe.probePngInfo(url);
+    assert.equal(second.status, 403);
+    assert.equal(probe.fetches.length, 1, 'the failure is reused while it is fresh');
+
+    // 期限が切れたら取り直す（権限や配信が回復した場合に備える）。
+    probe.clock.value += 31 * 1000;
+    await probe.probePngInfo(url);
+    assert.equal(probe.fetches.length, 2, 'the failure expires and is probed again');
+    void attempts;
+});

@@ -1560,6 +1560,9 @@ function getAnalysisContext(imageUrl) {
 const PNG_INFO_PROBE_BYTES = 64;
 const PNG_INFO_PROBE_TIMEOUT_MS = 8000;
 const PNG_INFO_PROBE_CACHE_LIMIT = 512;
+// 失敗（401/403・タイムアウト等）は短時間だけ覚える。同じ URL のモーダルを
+// 開き直すたびに取りに行かないようにしつつ、権限や配信の回復後には再試行する。
+const PNG_INFO_PROBE_FAILURE_TTL_MS = 30 * 1000;
 const pngInfoProbeCache = new Map();
 // file:// は拡張子が実体を表す。PNG でないと分かるファイルは probe しない
 // （stealth は PNG 専用で、取得しても意味が無い。それ以上に、ローカルファイルの
@@ -1577,7 +1580,7 @@ const NON_PNG_LOCAL_FILE = /\.(?:jpe?g|jfif|pjpeg|jpe|webp|gif|avif|bmp|dib|tiff
  */
 async function probePngInfo(imageUrl) {
     if (typeof imageUrl !== 'string' || imageUrl.length === 0) return { success: false };
-    const cached = pngInfoProbeCacheable(imageUrl) ? pngInfoProbeCache.get(imageUrl) : undefined;
+    const cached = pngInfoProbeCacheable(imageUrl) ? readPngInfoProbe(imageUrl) : undefined;
     if (cached) return cached;
 
     // file:// はローカル読み出しなので Range に意味がなく、ヘッダを付けると
@@ -1606,7 +1609,7 @@ async function probePngInfo(imageUrl) {
             ...(isLocalFileUrl ? {} : { headers: { Range: `bytes=0-${PNG_INFO_PROBE_BYTES - 1}` } }),
         });
         if (!response.ok && response.status !== HTTP_PARTIAL_CONTENT_STATUS) {
-            return { success: false, status: response.status };
+            return rememberPngInfoProbe(imageUrl, { success: false, status: response.status });
         }
         const head = await readHeadBytes(response, PNG_INFO_PROBE_BYTES);
         const info = typeof parsePngIhdrInfo === 'function' ? parsePngIhdrInfo(head) : null;
@@ -1615,7 +1618,10 @@ async function probePngInfo(imageUrl) {
             : { success: true, format: 'not-png' };
         return rememberPngInfoProbe(imageUrl, result);
     } catch (error) {
-        return { success: false, errorType: error?.name === 'AbortError' ? 'timeout' : 'unknown' };
+        return rememberPngInfoProbe(imageUrl, {
+            success: false,
+            errorType: error?.name === 'AbortError' ? 'timeout' : 'unknown',
+        });
     } finally {
         clearTimeout(timer);
     }
@@ -1644,8 +1650,25 @@ function rememberPngInfoProbe(imageUrl, result) {
         const oldest = pngInfoProbeCache.keys().next().value;
         if (oldest !== undefined) pngInfoProbeCache.delete(oldest);
     }
-    pngInfoProbeCache.set(imageUrl, result);
+    // 失敗だけ有効期限を持たせる（成功した判定は変わらない）。
+    const expiresAt = result && result.success === false ? Date.now() + PNG_INFO_PROBE_FAILURE_TTL_MS : 0;
+    pngInfoProbeCache.set(imageUrl, { result, expiresAt });
     return result;
+}
+
+/**
+ * probe キャッシュを読む（失敗エントリは期限切れなら捨てる）。
+ * @param {string} imageUrl
+ * @returns {Object|undefined}
+ */
+function readPngInfoProbe(imageUrl) {
+    const entry = pngInfoProbeCache.get(imageUrl);
+    if (!entry) return undefined;
+    if (entry.expiresAt && entry.expiresAt <= Date.now()) {
+        pngInfoProbeCache.delete(imageUrl);
+        return undefined;
+    }
+    return entry.result;
 }
 
 /**
