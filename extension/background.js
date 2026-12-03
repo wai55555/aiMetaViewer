@@ -1982,6 +1982,32 @@ function applyMetadataDisplayGate(result) {
 }
 
 /**
+ * not-found になった PNG のネガティブキャッシュを書く。
+ *
+ * 通常の走査では常に書く。強制走査では、走査前が署名候補だった場合だけ書く
+ * （候補を残すと、再訪のたびにバッジだけが出て走査しても「なし」になる）。
+ * 走査で payload が見つかった場合はここへ来ない（候補はそのまま維持される）。
+ *
+ * @param {string} imageUrl
+ * @param {{forcedStealthScan:boolean, stealthCandidate:boolean,
+ *   cachedStateBeforeScan:(string|undefined), cache:(Object|null)}} options
+ * @returns {Promise<boolean>} 書いたら true
+ */
+async function cachePngNotFoundState(imageUrl, options = {}) {
+    const { forcedStealthScan, stealthCandidate, cachedStateBeforeScan } = options;
+    const cache = options.cache === undefined ? metadataCache : options.cache;
+    const wasCandidate = cachedStateBeforeScan === STEALTH_CANDIDATE_STATE;
+    if (forcedStealthScan && stealthCandidate !== true && !wasCandidate) return false;
+    if (!cache) return false;
+    await cache.set(imageUrl, {}, {
+        scannerVersion: PNG_SCANNER_CACHE_VERSION,
+        parserState: 'empty-confirmed',
+        animatedWebp: false,
+    });
+    return true;
+}
+
+/**
  * キャッシュ済みの結果を、要求されたアニメーション WebP の指定で使い回せるか。
  *
  * キャッシュは URL だけをキーにしているため、`skipAnimatedWebp` の指定が
@@ -3547,9 +3573,13 @@ async function handleFetchImageMetadata(imageUrl) {
     }
 
     // 1. キャッシュチェック (Async)
-    let cachedMetadata = requestContext?.forceStealth === true
-        ? undefined
-        : await metadataCache.get(imageUrl);
+    // 強制走査でも、走査前のキャッシュ状態だけは見ておく（署名候補だった
+    // 画像を、走査で中身が読めなかった時点で候補から外すため）。
+    const cachedBeforeScan = await metadataCache.get(imageUrl);
+    const cachedStateBeforeScan = cachedBeforeScan && typeof cachedBeforeScan === 'object'
+        ? cachedBeforeScan.cacheEntryState
+        : undefined;
+    let cachedMetadata = requestContext?.forceStealth === true ? undefined : cachedBeforeScan;
     const isSafetensorsUrl = imageUrl.toLowerCase().includes('.safetensors') || imageUrl.toLowerCase().includes('format=safetensor');
     const cachedParserState = cachedMetadata?.cacheEntryState;
     const cacheState = cachedMetadata === undefined
@@ -5357,13 +5387,11 @@ async function handleFetchImageMetadata(imageUrl) {
                 // 時点で候補を取り下げる（残すと再訪のたびにバッジだけが出る）。
                 // PNG と分かっているのでアニメーション WebP ではない。明示しないと
                 // skip 指定の要求で「不明」として毎回取り直しになる。
-                if (!forcedStealthScan || stealthCandidate) {
-                    await metadataCache.set(imageUrl, {}, {
-                        scannerVersion: PNG_SCANNER_CACHE_VERSION,
-                        parserState: 'empty-confirmed',
-                        animatedWebp: false,
-                    });
-                }
+                await cachePngNotFoundState(imageUrl, {
+                    forcedStealthScan,
+                    stealthCandidate,
+                    cachedStateBeforeScan,
+                });
                 if (isFileScheme) {
                     return createFileResult({
                         state: 'empty-confirmed',

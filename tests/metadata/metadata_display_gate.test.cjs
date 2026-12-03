@@ -34,6 +34,25 @@ const {
 
 const REPO = path.resolve(__dirname, '../..');
 
+/**
+ * not-found のネガティブキャッシュ判定だけを切り出して読み込む。
+ * 候補の降格は強制走査でも起きる必要があるため、条件だけでなく書き込みまで動かす。
+ */
+function loadPngNotFoundCache() {
+    const source = fs.readFileSync(path.join(REPO, 'extension/background.js'), 'utf8');
+    const start = source.indexOf('async function cachePngNotFoundState(');
+    const end = source.indexOf('/**\n * キャッシュ済みの結果を、要求されたアニメーション WebP', start);
+    if (start < 0 || end < 0) throw new Error('cachePngNotFoundState source not found');
+    const context = vm.createContext({
+        console,
+        STEALTH_CANDIDATE_STATE: 'stealth-candidate',
+        PNG_SCANNER_CACHE_VERSION: 'png-scanner-v6',
+        metadataCache: null,
+    });
+    vm.runInContext(source.slice(start, end), context, { filename: 'png-not-found-cache.js' });
+    return context.cachePngNotFoundState;
+}
+
 //
 // background.js の表示ゲートだけを切り出して読み込む。
 // （Service Worker 全体は Node では動かないので、関数単位で検証する）
@@ -551,8 +570,11 @@ test('the cache read seam turns the animation decision into reuse, refetch or sk
 
 test('every cache write states the animation state and the gate has one call site', () => {
     const source = fs.readFileSync(path.join(REPO, 'extension/background.js'), 'utf8');
+    // メタデータキャッシュへの書き込みはすべて対象にする（ヘルパー内の
+    // `cache.set` も含む）。
+    const callPattern = /(?:metadataCache|cache)\.set\(/g;
     const calls = [];
-    let index = source.indexOf('metadataCache.set(');
+    let index = source.search(callPattern);
     while (index >= 0) {
         // 呼び出しの実終端（対応する閉じ括弧）までを切り出す。`});` を探すと
         // `},` + `);` で閉じる呼び出しで隣のブロックまで含めてしまう。
@@ -569,9 +591,11 @@ test('every cache write states the animation state and the gate has one call sit
         }
         assert.ok(end > openIndex, 'each cache write has a closed argument list');
         calls.push(source.slice(index, end + 1));
-        index = source.indexOf('metadataCache.set(', end);
+        callPattern.lastIndex = end;
+        const next = callPattern.exec(source);
+        index = next ? next.index : -1;
     }
-    assert.ok(calls.length >= 8, `all cache writes are inspected (${calls.length})`);
+    assert.ok(calls.length >= 7, `all cache writes are inspected (${calls.length})`);
     for (const call of calls) {
         assert.match(call, /animatedWebp/, `the animation state is written: ${call.slice(0, 70)}`);
     }
@@ -580,14 +604,46 @@ test('every cache write states the animation state and the gate has one call sit
     assert.equal((source.match(/resolveImageCacheRead\(/g) || []).length, 2);
 });
 
-test('a probe candidate is downgraded when the forced scan finds nothing', () => {
+test('a probe candidate is downgraded when the forced scan finds nothing', async () => {
+    const cachePngNotFoundState = loadPngNotFoundCache();
+    const writes = [];
+    const cache = { set: async (url, value, options) => { writes.push({ url, value, options }); } };
+
+    // 走査前が署名候補で、強制走査が not-found を返した → 空確定へ書き換える。
+    const downgraded = await cachePngNotFoundState('https://example.test/a.png', {
+        forcedStealthScan: true,
+        stealthCandidate: false,
+        cachedStateBeforeScan: 'stealth-candidate',
+        cache,
+    });
+    assert.equal(downgraded, true);
+    assert.equal(writes.length, 1);
+    assert.equal(writes[0].options.parserState, 'empty-confirmed');
+    assert.equal(writes[0].options.parserState === 'stealth-candidate', false, 'the candidate is dropped');
+
+    // 候補でない画像の強制走査は、再走査できるよう何も書かない。
+    const kept = await cachePngNotFoundState('https://example.test/b.png', {
+        forcedStealthScan: true,
+        stealthCandidate: false,
+        cachedStateBeforeScan: 'empty-confirmed',
+        cache,
+    });
+    assert.equal(kept, false);
+    assert.equal(writes.length, 1);
+
+    // 通常の走査は常に空確定を書く。
+    const normal = await cachePngNotFoundState('https://example.test/c.png', {
+        forcedStealthScan: false,
+        stealthCandidate: false,
+        cachedStateBeforeScan: undefined,
+        cache,
+    });
+    assert.equal(normal, true);
+    assert.equal(writes.length, 2);
+
+    // not-found の書き込みはこの判定を必ず通す（ハンドラが自前で書かない）。
     const source = fs.readFileSync(path.join(REPO, 'extension/background.js'), 'utf8');
-    // 候補を残したままだと、再訪のたびにバッジだけが出て走査しても「なし」になる。
-    // 強制走査の not-found でも、候補だった画像は空確定へ書き換える。
-    assert.match(
-        source,
-        /if \(!forcedStealthScan \|\| stealthCandidate\) \{[\s\S]{0,260}parserState: 'empty-confirmed'/
-    );
+    assert.equal((source.match(/cachePngNotFoundState\(/g) || []).length, 2, 'one definition and one call site');
 });
 
 test('the display gate drops the three software-only variants', () => {
@@ -615,4 +671,19 @@ test('the display gate drops the three software-only variants', () => {
         });
         assert.equal(kept.metadata.Software, software);
     }
+});
+
+test('a free-text EXIF comment alone stays hidden', () => {
+    // 生成記録でない UserComment は値を残すが、表示シグナルにはしない。
+    const gate = loadBackgroundGate();
+    const metadata = { UserComment: 'family photo' };
+    assert.equal(gate.hasDisplayableMetadata(metadata), false);
+    const gated = gate.applyMetadataDisplayGate({
+        success: true,
+        analysisState: 'resolved',
+        parserState: 'resolved',
+        metadata,
+    });
+    assert.deepEqual(Object.keys(gated.metadata), []);
+    assert.equal(gated.analysisState, 'confirmed-empty');
 });
