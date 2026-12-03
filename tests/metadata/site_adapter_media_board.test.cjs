@@ -88,7 +88,19 @@ function loadAdapters(hostname, {
             calls.push({ url, credentials: options?.credentials });
             if (String(url).includes('sankakuapi.com')) {
                 const status = apiStatus === null ? (ok ? 200 : 404) : apiStatus;
-                return { ok: status >= 200 && status < 300, status, json: async () => posts };
+                // 実 API と同じく tags で絞る。個別照会（id:／md5:）に無関係な
+                // 投稿を返すと、別投稿の原本が割り当たる回帰を見逃す。
+                const tags = (() => {
+                    try {
+                        return new URL(String(url)).searchParams.get('tags') || '';
+                    } catch (error) {
+                        return '';
+                    }
+                })();
+                const selected = /^(?:id|md5):/.test(tags)
+                    ? posts.filter(post => tags === `id:${post.id}` || tags === `md5:${post.md5}`)
+                    : posts;
+                return { ok: status >= 200 && status < 300, status, json: async () => selected };
             }
             // 投稿ページの取得（フォールバック）
             const status = pageStatus === null ? 200 : pageStatus;
@@ -681,7 +693,7 @@ function pageAnchor(href) {
     return { getAttribute: name => (name === 'href' ? href : null) };
 }
 
-test('an unrelated image does not borrow the page original', () => {
+test('an unrelated image does not borrow the page original', async () => {
     const { adapter, context, calls } = loadAdapters(HOSTS[0], { pathname: '/ja/posts/AZrKYmJ63M5' });
     const original = `https://s.sankakucomplex.com/data/d4/30/${MD5}.png?e=1&m=page`;
     context.document.getElementById = id => (id === 'image-link' ? pageAnchor(original) : null);
@@ -695,7 +707,12 @@ test('an unrelated image does not borrow the page original', () => {
         closest: () => null,
     };
     assert.equal(adapter.resolve(avatar), null, 'the page original is not assigned');
-    assert.equal(calls.length, 0);
+    // 待機列が流れた後も、借り受けも別投稿の記録も残らない。
+    await flush();
+    assert.equal(adapter.resolve(avatar), null, 'still not assigned after the queue settles');
+    assert.equal(calls.length, 1, 'only the avatar lookup ran');
+    assert.match(calls[0].url, new RegExp(`tags=md5%3A${OTHER_MD5}`));
+    assert.equal(calls.some(call => call.url.includes(MD5)), false, 'the post was never requested for the avatar');
 
     // 逆に、リンクの内側に無くても同じ MD5 を持つ画像はその原本。
     const main = {
@@ -717,8 +734,8 @@ test('a video element still uses the page original when it is not wrapped', () =
     assert.equal(adapter.resolve(video), null, 'the image path never gets a video URL');
 });
 
-test('a post page with a DOM original is analysed even when the API fails', async () => {
-    const { adapter } = loadAdapters(HOSTS[0], { ok: false, pathname: '/ja/posts/AZrKYmJ63M5' });
+test('a post page with a DOM original is analysed without the API', async () => {
+    const { adapter, calls } = loadAdapters(HOSTS[0], { ok: false, pathname: '/ja/posts/AZrKYmJ63M5' });
     const original = `https://s.sankakucomplex.com/data/d4/30/${MD5}.png?e=1&m=page`;
     const anchor = pageAnchor(original);
     const img = {
@@ -732,6 +749,8 @@ test('a post page with a DOM original is analysed even when the API fails', asyn
     assert.equal(adapter.isAnalysisExcluded(img), false, 'the DOM original is analysed');
     assert.equal(adapter.resolve(img), original);
     await flush();
+    // API は失敗する設定だが、そもそも 1 度も呼ばれない（DOM 原本で完結する）。
+    assert.deepEqual(calls, [], 'no lookup is needed for the DOM original');
 
     // 動画ポストのポスターは従来どおり画像として解析しない。
     const videoAnchor = pageAnchor(`https://s.sankakucomplex.com/data/d4/30/${MD5}.mp4?e=1&m=page`);
@@ -752,15 +771,116 @@ test('another post URL found in the page HTML is not stored as the original', as
         `<script>window.__X = {"file_url":"https://s.example-cdn.test/data/ab/cd/${OTHER_MD5}.png"};</script>`,
         '</body></html>',
     ].join('');
-    const { adapter } = loadAdapters(HOSTS[0], {
+    const { adapter, calls } = loadAdapters(HOSTS[0], {
         posts: [],
-        pathname: '/ja/posts?tags=x',
+        pathname: '/ja/posts',
+        search: '?tags=x',
         pageHtml,
     });
     const thumb = listThumb();
-    adapter.resolve(thumb);
+    assert.equal(adapter.resolve(thumb), null);
     await flush();
     await flush();
     await flush();
     assert.equal(adapter.resolve(thumb), null, 'a URL that is not this post is never adopted');
+    // 一覧ページの条件が効いていること（事前取得が走る）。
+    assert.equal(calls.some(call => call.url.includes('/keyset?')), true, 'the listing is primed');
+    assert.equal(
+        calls.some(call => /tags=(?:id%3A|md5%3A)/.test(call.url)),
+        true,
+        'the post was looked up individually'
+    );
+});
+
+test('a second VIDEO element on a post page does not borrow the page original', async () => {
+    const { adapter, context, calls } = loadAdapters(HOSTS[0], { pathname: '/ja/posts/AZrKYmJ63M5' });
+    const original = `https://s.sankakucomplex.com/data/d4/30/${MD5}.mp4?e=1&m=page`;
+    context.document.getElementById = id => (id === 'image-link' ? pageAnchor(original) : null);
+
+    // 本文の動画（MD5 が一致する）はその原本。
+    const main = {
+        tagName: 'VIDEO',
+        isConnected: true,
+        currentSrc: `https://v.sankakucomplex.com/data/preview/d4/30/sample-${MD5}.webp`,
+        src: '',
+        closest: () => null,
+    };
+    assert.deepEqual([...adapter.videoCandidates(main)], [original]);
+    assert.equal(adapter.videoOriginal(main), original);
+
+    // 関連動画のプレビュー等（MD5 が違う）には割り当てない。
+    const related = {
+        tagName: 'VIDEO',
+        isConnected: true,
+        currentSrc: `https://v.sankakucomplex.com/data/preview/aa/bb/sample-${OTHER_MD5}.webp`,
+        src: '',
+        closest: () => null,
+    };
+    assert.deepEqual([...adapter.videoCandidates(related)], [], 'no original for another video');
+    assert.equal(adapter.videoOriginal(related), '', 'no original for another video');
+
+    // 未ロードで MD5 が読めない VIDEO は従来どおりページの原本を使う。
+    const unloaded = { tagName: 'VIDEO', isConnected: true, currentSrc: '', src: '', closest: () => null };
+    assert.deepEqual([...adapter.videoCandidates(unloaded)], [original]);
+
+    // 待機列が流れた後も、本文の原本が別動画へ割り当たらない。
+    return flush().then(() => {
+        assert.equal(adapter.videoOriginal(related), '', 'still no original for another video');
+        assert.equal(calls.some(call => call.url.includes(MD5)), false, 'the post was never requested for the other video');
+    });
+});
+
+test('an uppercase MD5 in the thumbnail still resolves the DOM original', async () => {
+    const upper = MD5.toUpperCase();
+    const { adapter, context, calls } = loadAdapters(HOSTS[0], { pathname: '/ja/posts/AZrKYmJ63M5' });
+    const original = `https://s.sankakucomplex.com/data/d4/30/${MD5}.png?e=1&m=page`;
+    context.document.getElementById = id => (id === 'image-link' ? pageAnchor(original) : null);
+    const anchor = pageAnchor(original);
+    const thumb = {
+        tagName: 'IMG',
+        isConnected: true,
+        currentSrc: `https://v.sankakucomplex.com/data/preview/d4/30/sample-${upper}.png?e=1`,
+        src: '',
+        closest: selector => (selector === '#image-link, #highres' ? anchor : null),
+    };
+    assert.equal(adapter.resolve(thumb), original, 'the DOM original is used for an uppercase md5');
+
+    // 表記ゆれでキャッシュキーが分かれないこと（同じ投稿は 1 回だけ照会する）。
+    const listing = loadAdapters(HOSTS[0], { pathname: '/' });
+    const upperThumb = listThumb({
+        src: `https://v.sankakucomplex.com/data/preview/d4/30/sample-${upper}.avif?e=1`,
+        id: null,
+    });
+    const lowerThumb = listThumb({
+        src: `https://v.sankakucomplex.com/data/preview/d4/30/sample-${MD5}.avif?e=1`,
+        id: null,
+    });
+    assert.equal(listing.adapter.resolve(upperThumb), null);
+    await flush();
+    assert.equal(listing.adapter.resolve(lowerThumb), apiPost().file_url, 'the same entry is reused');
+    assert.equal(listing.calls.length, 1, 'the post is looked up once');
+    void calls;
+});
+
+test('a signed href without an extension is not returned as an image URL', () => {
+    const { adapter, context } = loadAdapters(HOSTS[0], { pathname: '/ja/posts/AZrKYmJ63M5' });
+    const original = `https://s.sankakucomplex.com/data/d4/30/${MD5}?e=1&m=page`;
+    context.document.getElementById = id => (id === 'image-link' ? pageAnchor(original) : null);
+    const anchor = pageAnchor(original);
+    const img = {
+        tagName: 'IMG',
+        isConnected: true,
+        currentSrc: `https://v.sankakucomplex.com/data/preview/d4/30/sample-${MD5}.webp`,
+        src: '',
+        closest: selector => (selector === '#image-link, #highres' ? anchor : null),
+    };
+    assert.equal(adapter.resolve(img), null, 'an unclassified original is not analysed as an image');
+    const video = {
+        tagName: 'VIDEO',
+        isConnected: true,
+        currentSrc: `https://v.sankakucomplex.com/data/preview/d4/30/sample-${MD5}.webp`,
+        src: '',
+        closest: selector => (selector === '#image-link, #highres' ? anchor : null),
+    };
+    assert.deepEqual([...adapter.videoCandidates(video)], [], 'and not as a video either');
 });

@@ -456,11 +456,18 @@ function mediaBoardPostId(element) {
     return match ? match[1] : '';
 }
 
-/** サムネイル URL から MD5 を読む */
+/**
+ * サムネイル URL から MD5 を読む。
+ *
+ * 返す値は小文字にそろえる。URL 側は大文字で書かれることがあり、比較
+ * （原本 href の照合）とキャッシュキー（`md5:`）の両方で同じ表記を使う。
+ * @param {Element} element
+ * @returns {string} 32 桁の小文字 hex。読めなければ空文字
+ */
 function mediaBoardMd5(element) {
     const value = String(element?.currentSrc || element?.src || '');
     const match = value.match(/\/data\/(?:preview|sample)\/(?:[0-9a-f]{2}\/){2}(?:sample-)?([0-9a-f]{32})/i);
-    return match ? match[1] : '';
+    return match ? match[1].toLowerCase() : '';
 }
 
 /** 探索キー（投稿 ID 優先、無ければ MD5） */
@@ -501,15 +508,23 @@ function mediaBoardSignedFromDom(element) {
     const href = mediaBoardDecode(anchor.getAttribute('href'));
     if (!/^https?:\/\/[^/]+\/data\//i.test(href)) return null;
     // 文書全体から拾った原本リンクは、その要素の原本だと確認できる場合だけ使う。
-    // 動画はポスターがリンクの内側に無く、ページに 1 本しかない原本がその動画なので
-    // 従来どおりページのリンクを使う。静止画は MD5 の一致を条件にする
-    // （アバターや関連画像に本文の原本を割り当てないため）。
-    if (!inline && String(element.tagName || '').toUpperCase() !== 'VIDEO') {
+    // MD5 が読めるなら一致を必須にする（IMG のアバターや、本文以外の VIDEO
+    // 要素に本文の原本を割り当てない）。MD5 が読めない場合だけ、従来どおり
+    // ページのリンクを VIDEO に限って使う（ポスターはリンクの内側に無い）。
+    if (!inline) {
         const md5 = mediaBoardMd5(element);
-        if (!md5 || !href.toLowerCase().includes(md5)) return null;
+        if (md5) {
+            if (!href.toLowerCase().includes(md5)) return null;
+        } else if (String(element.tagName || '').toUpperCase() !== 'VIDEO') {
+            return null;
+        }
     }
     const ext = (href.match(/\.([a-z0-9]+)(?:[?#]|$)/i) || [])[1];
-    return { fileUrl: href, ext: String(ext || '').toLowerCase() };
+    const normalizedExt = String(ext || '').toLowerCase();
+    // 拡張子が読めない URL は画像か動画か決められない。画像経路へ流すと
+    // 動画を画像として取得してしまうので、分類が付くまで返さない。
+    if (!normalizedExt) return null;
+    return { fileUrl: href, ext: normalizedExt };
 }
 
 /** 旧 UI のロケール接頭辞（/ja/ 等）。無ければ新 UI とみなす */
