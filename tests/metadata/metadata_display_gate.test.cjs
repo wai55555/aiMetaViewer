@@ -49,6 +49,7 @@ function loadBackgroundGate() {
         hasDisplayableMetadata: context.hasDisplayableMetadata,
         applyMetadataDisplayGate: context.applyMetadataDisplayGate,
         resolveAnimatedWebpCacheUse: context.resolveAnimatedWebpCacheUse,
+        resolveImageCacheRead: context.resolveImageCacheRead,
     };
 }
 
@@ -514,4 +515,55 @@ test('blank carrier values do not suppress the pixel scan or show a badge', () =
     // 中身のある担体は従来どおり。
     assert.equal(classifier.hasDisplaySignal({ parameters: 'a prompt\nSteps: 20' }), true);
     assert.equal(classifier.hasStealthGenerationCarrier({ parameters: 'a prompt\nSteps: 20' }), true);
+});
+
+test('the cache read seam turns the animation decision into reuse, refetch or skip', () => {
+    const gate = loadBackgroundGate();
+    const read = gate.resolveImageCacheRead;
+
+    // キャッシュ無しはそのまま miss。
+    assert.deepEqual({ ...read(undefined, true) }, { cachedMetadata: undefined, skipResult: null });
+
+    // アニメーションと分かっている結果を skip 要求で読むと、空確定を返す。
+    const skipped = read({ cacheEntryAnimatedWebp: true }, true);
+    assert.equal(skipped.cachedMetadata, undefined);
+    const skipResult = skipped.skipResult;
+    assert.equal(skipResult.success, true);
+    assert.deepEqual(Object.keys(skipResult.metadata), []);
+    assert.equal(skipResult.analysisState, 'confirmed-empty');
+    assert.equal(skipResult.parserState, 'unsupported-format');
+    assert.equal(skipResult.cached, true);
+
+    // 静止画と分かっている結果は使い回す（PNG の空確定 negative も同じ）。
+    const entry = { cacheEntryAnimatedWebp: false, cacheEntryState: 'empty-confirmed' };
+    assert.equal(read(entry, true).cachedMetadata, entry);
+
+    // 不明な旧エントリは取り直す。
+    const unknown = { cacheEntryState: 'empty-confirmed' };
+    assert.equal(read(unknown, true).cachedMetadata, undefined);
+
+    // skip を要さない要求では、skip 用の空エントリを取り直す。
+    const skippedEntry = { cacheEntryAnimatedWebp: true, cacheEntryReason: 'animated-webp-skipped' };
+    assert.equal(read(skippedEntry, false).cachedMetadata, undefined);
+    // アニメーションと分かっていても、skip を要さない要求では使い回す。
+    assert.equal(read({ cacheEntryAnimatedWebp: true }, false).cachedMetadata !== undefined, true);
+});
+
+test('every cache write states the animation state and the gate has one call site', () => {
+    const source = fs.readFileSync(path.join(REPO, 'extension/background.js'), 'utf8');
+    const calls = [];
+    let index = source.indexOf('metadataCache.set(');
+    while (index >= 0) {
+        const end = source.indexOf('});', index);
+        assert.ok(end > index, 'each cache write has a closed argument object');
+        calls.push(source.slice(index, end));
+        index = source.indexOf('metadataCache.set(', index + 1);
+    }
+    assert.ok(calls.length >= 8, `all cache writes are inspected (${calls.length})`);
+    for (const call of calls) {
+        assert.match(call, /animatedWebp/, `the animation state is written: ${call.slice(0, 70)}`);
+    }
+    // 下位ヘルパは定義 1 箇所と、判定の入口 1 箇所からのみ使う。
+    assert.equal((source.match(/resolveAnimatedWebpCacheUse\(/g) || []).length, 2);
+    assert.equal((source.match(/resolveImageCacheRead\(/g) || []).length, 2);
 });

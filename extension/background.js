@@ -1972,6 +1972,32 @@ function resolveAnimatedWebpCacheUse(cachedMetadata, skipAnimatedWebp) {
     return { reuse: true, skip: false };
 }
 
+/**
+ * 解析前のキャッシュ判定。アニメーション WebP の指定を反映したうえで、
+ * 「そのまま使う」「取り直す」「空として打ち切る」のどれかを返す。
+ *
+ * @param {Object|undefined} cachedMetadata - キャッシュから読んだ値
+ * @param {boolean} skipAnimatedWebp - 今回の要求の指定
+ * @returns {{cachedMetadata:(Object|undefined), skipResult:(Object|null)}}
+ */
+function resolveImageCacheRead(cachedMetadata, skipAnimatedWebp) {
+    if (cachedMetadata === undefined) return { cachedMetadata: undefined, skipResult: null };
+    const use = resolveAnimatedWebpCacheUse(cachedMetadata, skipAnimatedWebp);
+    if (use.skip) {
+        return {
+            cachedMetadata: undefined,
+            skipResult: {
+                success: true,
+                metadata: {},
+                analysisState: 'confirmed-empty',
+                parserState: 'unsupported-format',
+                cached: true,
+            },
+        };
+    }
+    return { cachedMetadata: use.reuse ? cachedMetadata : undefined, skipResult: null };
+}
+
 function mergeWebpStreamMetadata(metadata, result) {
     const merged = metadata && typeof metadata === 'object' ? metadata : {};
     if (!result || typeof result !== 'object') return merged;
@@ -3296,6 +3322,8 @@ async function handleFetchVideoMetadata(videoUrl, signal, cacheUrl) {
             await metadataCache.set(cacheUrl, metadata, {
                 parserState: 'resolved',
                 videoParserVersion: VIDEO_PARSER_CACHE_VERSION,
+                // 動画はアニメーション WebP ではない。
+                animatedWebp: false,
             });
             return { success: true, analysisState: 'resolved', metadata, format: parserResult.format || 'video' };
         }
@@ -3308,6 +3336,7 @@ async function handleFetchVideoMetadata(videoUrl, signal, cacheUrl) {
             await metadataCache.set(cacheUrl, cachedMetadata, {
                 parserState: state,
                 videoParserVersion: VIDEO_PARSER_CACHE_VERSION,
+                animatedWebp: false,
             });
             return { success: true, analysisState: 'confirmed-empty', metadata: {}, parserState: state, format: parserResult.format || 'video' };
         }
@@ -3498,17 +3527,9 @@ async function handleFetchImageMetadata(imageUrl) {
     debugLog({ category: 'cache', phase: 'background', event: 'cache-lookup', cacheState, urlId });
 
     if (cachedMetadata !== undefined) {
-        const cacheUse = resolveAnimatedWebpCacheUse(cachedMetadata, skipAnimatedWebp);
-        if (cacheUse.skip) {
-            return {
-                success: true,
-                metadata: {},
-                analysisState: 'confirmed-empty',
-                parserState: 'unsupported-format',
-                cached: true,
-            };
-        }
-        if (!cacheUse.reuse) cachedMetadata = undefined;
+        const cacheRead = resolveImageCacheRead(cachedMetadata, skipAnimatedWebp);
+        if (cacheRead.skipResult) return cacheRead.skipResult;
+        cachedMetadata = cacheRead.cachedMetadata;
     }
 
     if (cachedMetadata !== undefined) {
@@ -5297,10 +5318,13 @@ async function handleFetchImageMetadata(imageUrl) {
                     return candidateResult;
                 }
                 // IENDまで到達したnot-foundだけを、版数付きnegative cacheへ保存する。
+                // PNG と分かっているのでアニメーション WebP ではない。明示しないと
+                // skip 指定の要求で「不明」として毎回取り直しになる。
                 if (!forcedStealthScan) {
                     await metadataCache.set(imageUrl, {}, {
                         scannerVersion: PNG_SCANNER_CACHE_VERSION,
                         parserState: 'empty-confirmed',
+                        animatedWebp: false,
                     });
                 }
                 if (isFileScheme) {
