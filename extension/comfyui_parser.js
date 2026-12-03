@@ -105,10 +105,10 @@
         { type: 'CLIPTextEncode', fields: ['text'], widgets: ['text'] },
         { type: 'CLIPTextEncodeSDXL', fields: ['text_g', 'text_l'], widgets: ['width', 'height', 'crop_w', 'crop_h', 'target_width', 'target_height', 'text_g', 'text_l'] },
         { type: 'CLIPTextEncodeSDXLRefiner', fields: ['text'], widgets: ['ascore', 'width', 'height', 'text'] },
-        { type: 'CLIPTextEncodeFlux', fields: ['clip_l', 't5xxl'] },
-        { type: 'CLIPTextEncodeSD3', fields: ['clip_l', 'clip_g', 't5xxl'] },
+        { type: 'CLIPTextEncodeFlux', fields: ['clip_l', 't5xxl'], widgets: ['clip_l', 't5xxl', 'guidance'] },
+        { type: 'CLIPTextEncodeSD3', fields: ['clip_l', 'clip_g', 't5xxl'], widgets: ['clip_l', 'clip_g', 't5xxl', 'empty_padding'] },
         { type: 'CLIPTextEncodePixArtAlpha', fields: ['text'] },
-        { type: 'CLIPTextEncodeHunyuanDiT', fields: ['bert', 'mt5xl'] },
+        { type: 'CLIPTextEncodeHunyuanDiT', fields: ['bert', 'mt5xl'], widgets: ['bert', 'mt5xl'] },
         // class_type strings, not Python class names: Inspire appends
         // " //Inspire" and essentials registers the SDXL encoder as
         // "CLIPTextEncodeSDXL+".
@@ -202,8 +202,56 @@
         if (typeof value !== 'string') return value;
         const text = value.trim();
         if (!text || (text[0] !== '{' && text[0] !== '[')) return null;
-        try { return JSON.parse(text); } catch (_) { /* fall through */ }
-        try { return JSON.parse(relaxNonFiniteJson(text)); } catch (_) { return null; }
+        try { return JSON.parse(quoteUnsafeIntegers(relaxNonFiniteJson(text))); } catch (_) { /* fall through */ }
+        try { return JSON.parse(text); } catch (_) { return null; }
+    }
+
+    // Seed などの 64bit 整数は JSON.parse の Number 変換で精度を落とす
+    // （9007199254740993 -> 9007199254740992）。文字列内を避けて安全整数を
+    // 超える整数リテラルだけを引用符で包み、値の桁をそのまま残す。
+    const INTEGER_TOKEN = /^-?\d+/;
+
+    function quoteUnsafeIntegers(text) {
+        if (!/\d{16}/.test(text)) return text;
+        let out = '';
+        let inString = false;
+        let escaped = false;
+        let index = 0;
+        while (index < text.length) {
+            const char = text[index];
+            if (inString) {
+                out += char;
+                if (escaped) escaped = false;
+                else if (char === '\\') escaped = true;
+                else if (char === '"') inString = false;
+                index += 1;
+                continue;
+            }
+            if (char === '"') {
+                inString = true;
+                out += char;
+                index += 1;
+                continue;
+            }
+            if (char === '-' || (char >= '0' && char <= '9')) {
+                const token = INTEGER_TOKEN.exec(text.slice(index));
+                if (token) {
+                    const literal = token[0];
+                    const trailing = text[index + literal.length] || '';
+                    const number = Number(literal);
+                    if (!Number.isSafeInteger(number) && trailing !== '.' && trailing !== 'e' && trailing !== 'E') {
+                        out += `"${literal}"`;
+                    } else {
+                        out += literal;
+                    }
+                    index += literal.length;
+                    continue;
+                }
+            }
+            out += char;
+            index += 1;
+        }
+        return out;
     }
 
     function display(value) {
@@ -381,6 +429,65 @@
         return '';
     }
 
+    // Primitive value nodes (PrimitiveInt/Float/String, ...) keep their payload
+    // in widgets_values or in a plain scalar input. Reading it is what makes a
+    // linked seed/steps value visible instead of vanishing with the link.
+    const SCALAR_INPUT_KEYS = ['value', 'seed', 'int', 'number', 'noise_seed'];
+    const MAX_SCALAR_LINK_DEPTH = 8;
+
+    function scalarFromInputs(inputs) {
+        if (!inputs || typeof inputs !== 'object') return '';
+        for (const key of SCALAR_INPUT_KEYS) {
+            if (!Object.prototype.hasOwnProperty.call(inputs, key)) continue;
+            const raw = inputs[key];
+            if (Array.isArray(raw)) continue;
+            const text = display(raw);
+            if (text) return text;
+        }
+        return '';
+    }
+
+    function linkedScalar(graph, raw, depth = 0) {
+        if (!graph || !Array.isArray(raw) || raw.length < 1) return '';
+        if (depth >= MAX_SCALAR_LINK_DEPTH) return '';
+        const node = graph.nodes.get(String(raw[0]));
+        if (!node) return '';
+        const direct = scalarFromInputs(node.inputs);
+        if (direct) return direct;
+        if (Array.isArray(node.raw?.widgets_values)) {
+            for (const value of node.raw.widgets_values.slice(0, 8)) {
+                const text = display(value);
+                if (text) return text;
+            }
+        }
+        for (const value of Object.values(node.inputs || {})) {
+            if (!Array.isArray(value) || value.length < 1) continue;
+            const text = linkedScalar(graph, value, depth + 1);
+            if (text) return text;
+        }
+        return '';
+    }
+
+    /**
+     * `inputValue` のリンク解決版。API／UI 形式のリンク `[nodeId, slot]` を
+     * 上流の値ノードまで辿る（REQ: リンク経由の数値も Grid に出す）。
+     * @param {{nodes: Map}} graph
+     * @param {object} node
+     * @param {...string} names
+     * @returns {string}
+     */
+    function inputValueFrom(graph, node, ...names) {
+        const direct = inputValue(node, ...names);
+        if (direct) return direct;
+        for (const name of names) {
+            const raw = node.inputs?.[name];
+            if (!Array.isArray(raw)) continue;
+            const text = linkedScalar(graph, raw);
+            if (text) return text;
+        }
+        return '';
+    }
+
     function consumeGraphWork(budget) {
         if (budget.remaining <= 0) {
             budget.exhausted = true;
@@ -442,6 +549,10 @@
     // prompt instead of several fragments.
     //
     const MAX_TEXT_DEPTH = 16;
+    // 連結を繰り返すグラフでは同じ部分木が何度も評価される。結果を経路を
+    // またいで再利用し、合成文字列の長さと評価回数にも上限を置く。
+    const MAX_TEXT_WORK = 20000;
+    const MAX_RESOLVED_TEXT_LENGTH = 65536;
 
     //
     // LoRA tables (catalogue §3.10). Same rule as text: only verified
@@ -570,7 +681,8 @@
     // (REQ-S1). Verified value nodes are resolved by TEXT_RESOLVERS instead.
     const GENERIC_TEXT_KEYS = new Set(['text', 'prompt', 'string']);
 
-    const NON_TEXT_VALUE = /^(?:-?\d+(?:\.\d+)?|true|false)$/i;
+    // 数値リテラル（指数表記・先頭ドット・符号付きを含む）はプロンプトではない。
+    const NON_TEXT_VALUE = /^(?:[-+]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][-+]?\d+)?|true|false)$/i;
 
     function genericTextField(node) {
         const inputs = node.inputs || {};
@@ -629,23 +741,46 @@
     }
 
     function resolveNodeText(node, ctx) {
+        if (ctx.memo && ctx.memo.has(node.id)) {
+            const cached = ctx.memo.get(node.id);
+            for (const id of cached.consumed) ctx.consumed.add(id);
+            return cached.text;
+        }
+        const consumedBefore = new Set(ctx.consumed);
+        const text = computeNodeText(node, ctx);
+        if (ctx.memo) {
+            const consumed = [...ctx.consumed].filter(id => !consumedBefore.has(id));
+            ctx.memo.set(node.id, { text, consumed });
+        }
+        return text;
+    }
+
+    function computeNodeText(node, ctx) {
         const graph = ctx.graph;
         const resolver = node.resolver || null;
         const fields = resolver ? null : legacyEncoderFields(node);
         if (!resolver && !fields) return '';
         if (ctx.seen.has(node.id) || ctx.depth >= MAX_TEXT_DEPTH) return '';
+        if (ctx.work && ctx.work.remaining <= 0) return '';
+        if (ctx.work) ctx.work.remaining -= 1;
         ctx.seen.add(node.id);
         ctx.depth += 1;
         try {
             if (resolver && resolver.role === 'concat') {
                 const values = [];
+                const delimiter = delimiterFor(node, resolver, ctx);
+                let length = 0;
                 for (const part of resolverParts(node, resolver)) {
                     const value = resolveLinkedField(graph, node, part, ctx);
-                    if (value) values.push(value);
+                    if (!value) continue;
+                    if (values.length > 0) length += delimiter.length;
+                    if (values.length > 0 && length + value.length > MAX_RESOLVED_TEXT_LENGTH) break;
+                    length += value.length;
+                    values.push(value);
                 }
                 if (values.length === 0) return '';
                 ctx.consumed.add(node.id);
-                return values.join(delimiterFor(node, resolver, ctx));
+                return values.join(delimiter);
             }
             const values = [];
             for (const field of (resolver ? resolver.fields : fields)) {
@@ -654,16 +789,28 @@
             }
             if (values.length === 0) return '';
             ctx.consumed.add(node.id);
-            if (resolver && resolver.prefer) return values[0];
-            return values.join(resolver ? resolver.join : '\n');
+            const joined = resolver && resolver.prefer
+                ? values[0]
+                : values.join(resolver ? resolver.join : '\n');
+            return joined.length > MAX_RESOLVED_TEXT_LENGTH
+                ? joined.slice(0, MAX_RESOLVED_TEXT_LENGTH)
+                : joined;
         } finally {
             ctx.depth -= 1;
             ctx.seen.delete(node.id);
         }
     }
 
-    function createTextContext(graph) {
-        return { graph, depth: 0, seen: new Set(), consumed: new Set() };
+    function createTextContext(graph, state) {
+        const shared = state || { memo: new Map(), work: { remaining: MAX_TEXT_WORK } };
+        return {
+            graph,
+            depth: 0,
+            seen: new Set(),
+            consumed: new Set(),
+            memo: shared.memo,
+            work: shared.work,
+        };
     }
 
     const PORT_SEMANTICS = [
@@ -702,6 +849,8 @@
         ['Efficient Loader', ['other', 'positive', 'negative', 'other', 'other', 'other', 'other']],
         // PIPE_LINE, MODEL, VAE, CLIP, positive, negative, LATENT
         ['easy fullLoader', ['other', 'other', 'other', 'other', 'positive', 'negative', 'other']],
+        // CONDITIONING (positive), CONDITIONING (negative)
+        ['ControlNetApplyAdvanced', ['positive', 'negative']],
     ];
     BUILTIN_OUTPUT_SLOTS.forEach(([type, slots]) => registerOutputSlots(type, slots));
 
@@ -725,10 +874,14 @@
                 return links.filter(link => portSemantic(link.name) === semantic);
             }
             if (declared && NON_PROMPT_OUTPUT.test(declared)) return [];
-            // Generic "CONDITIONING" outputs on nodes that expose exactly one
-            // port per side keep their declared order.
-            if (conditioningLinks.length > 1 && slot < conditioningLinks.length) {
-                return [conditioningLinks[slot]];
+            // A generic "CONDITIONING" output can still be resolved when the
+            // node's own schema is verified (ControlNetApplyAdvanced, the
+            // efficiency loaders, ...). The slot table is what makes that
+            // safe; a bare link position never is (catalogue §0.3).
+            const declaredSlots = OUTPUT_SLOTS.get(normalizeResolverType(node?.type));
+            if (declaredSlots && hasSlot &&
+                (declaredSlots[slot] === 'positive' || declaredSlots[slot] === 'negative')) {
+                return links.filter(link => portSemantic(link.name) === declaredSlots[slot]);
             }
             return links;
         }
@@ -758,22 +911,34 @@
         return [];
     }
 
-    function textNodesFrom(graph, startId, outputSlot, budget, portName = '') {
+    // Loaders such as Efficiency Nodes' `Efficient Loader` / `easy fullLoader`
+    // carry the conditioning text as a widget literal (`positive` /
+    // `negative`) when no encoder is wired in. The literal is only read for
+    // the port the consumer asked for, so the two sides never swap.
+    function portLiteralText(node, portName) {
+        if (portName !== 'positive' && portName !== 'negative') return '';
+        const raw = node.inputs?.[portName];
+        if (raw == null || Array.isArray(raw)) return '';
+        return display(raw);
+    }
+
+    function textNodesFrom(graph, startId, outputSlot, budget, portName = '', textState = null) {
         const found = [];
         const seen = new Set();
         const foundSeen = new Set();
         const promptNodeIds = new Set();
-        const stack = [{ id: String(startId), outputSlot, portName }];
+        const state = textState || { memo: new Map(), work: { remaining: MAX_TEXT_WORK } };
+        const stack = [{ id: String(startId), outputSlot, portName, zeroed: false }];
         while (stack.length && seen.size < MAX_NODES && consumeGraphWork(budget)) {
             const current = stack.pop();
             const id = current.id;
-            const visitKey = `${id}\0${current.outputSlot == null ? '*' : String(current.outputSlot)}`;
+            const visitKey = `${id}\0${current.outputSlot == null ? '*' : String(current.outputSlot)}\0${current.zeroed ? 1 : 0}`;
             if (seen.has(visitKey) || !graph.nodes.has(id)) continue;
             seen.add(visitKey);
             const node = graph.nodes.get(id);
             let text = '';
             if (isTextCarrier(node)) {
-                const ctx = createTextContext(graph);
+                const ctx = createTextContext(graph, state);
                 text = resolveNodeText(node, ctx);
                 for (const consumedId of ctx.consumed) promptNodeIds.add(consumedId);
             } else {
@@ -784,12 +949,28 @@
             }
             if (text) {
                 promptNodeIds.add(id);
-                if (!addUniqueBounded(found, foundSeen, { label: node.title, text }, budget)) break;
+                const entry = { label: node.title, text };
+                // ConditioningZeroOut discards the conditioning it receives:
+                // the text stays visible, but not as an effective prompt.
+                if (current.zeroed) entry.zeroed = true;
+                if (!addUniqueBounded(found, foundSeen, entry, budget)) break;
                 continue;
             }
-            for (const link of inboundForOutput(graph, id, current.outputSlot, current.portName)) {
+            const zeroed = current.zeroed || /^ConditioningZeroOut$/i.test(node.type);
+            const links = inboundForOutput(graph, id, current.outputSlot, current.portName);
+            if (links.length === 0) {
+                const literal = portLiteralText(node, current.portName);
+                if (literal) {
+                    promptNodeIds.add(id);
+                    const entry = { label: node.title, text: literal };
+                    if (zeroed) entry.zeroed = true;
+                    if (!addUniqueBounded(found, foundSeen, entry, budget)) break;
+                    continue;
+                }
+            }
+            for (const link of links) {
                 if (!consumeGraphWork(budget)) break;
-                stack.push({ id: link.originId, outputSlot: link.originSlot, portName: '' });
+                stack.push({ id: link.originId, outputSlot: link.originSlot, portName: '', zeroed });
             }
         }
         if (stack.length && seen.size >= MAX_NODES) budget.exhausted = true;
@@ -817,6 +998,9 @@
             limited: graph.limited || outputs.length > MAX_SUMMARY_OUTPUTS,
             hasGenerationAnchor,
         };
+        // Resolution results are shared across every output/sampler of this
+        // graph so a repeated subtree is evaluated once.
+        const textState = { memo: new Map(), work: { remaining: MAX_TEXT_WORK } };
         const gridSeen = new Set();
         const addGrid = (key, value) => {
             const text = display(value);
@@ -883,12 +1067,21 @@
                         if (!consumeGraphWork(budget)) break;
                         if (entry.port !== port) continue;
                         const link = entry.link;
-                        const traversal = textNodesFrom(graph, link.originId, link.originSlot, budget, port);
+                        const traversal = textNodesFrom(graph, link.originId, link.originSlot, budget, port, textState);
                         for (const id of traversal.promptNodeIds) connectedPromptIds.add(id);
                         const entries = traversal.entries;
                         const destination = port === 'positive' ? positive : negative;
                         const destinationSeen = port === 'positive' ? positiveSeen : negativeSeen;
                         for (const entry of entries) {
+                            if (entry.zeroed) {
+                                // ゼロ化された条件付けは有効なプロンプトではない。
+                                // 消さずに、ゼロ化されたことが分かる形で残す。
+                                if (!addUniqueBounded(result.unconnected, resultSeen.unconnected, {
+                                    label: `${entry.label} (ConditioningZeroOut)`,
+                                    text: entry.text,
+                                }, budget)) break;
+                                continue;
+                            }
                             if (!addUniqueBounded(destination, destinationSeen, entry, budget)) break;
                         }
                         if (budget.exhausted) break;
@@ -898,7 +1091,7 @@
                 const addSamplerValue = (keys, label) => {
                     for (const key of keys) {
                         if (!consumeGraphWork(budget)) return;
-                        const value = inputValue(sampler, key);
+                        const value = inputValueFrom(graph, sampler, key);
                         if (value) addGrid(label || key, value);
                     }
                 };
@@ -925,7 +1118,7 @@
                 const node = graph.nodes.get(id);
                 if (!node) continue;
                 if (MODEL_TYPE.test(node.type)) {
-                    const model = inputValue(node, 'ckpt_name', 'model_name', 'unet_name', 'model', 'filename');
+                    const model = inputValueFrom(graph, node, 'ckpt_name', 'model_name', 'unet_name', 'model', 'filename');
                     if (model) {
                         addUniqueBounded(result.models, resultSeen.models, { label, text: model }, budget);
                         addGrid('Model', model);
@@ -975,7 +1168,7 @@
             if (!carrier && !reachableFromOutputs.has(node.id)) continue;
             let text = '';
             if (carrier) {
-                const ctx = createTextContext(graph);
+                const ctx = createTextContext(graph, textState);
                 text = resolveNodeText(node, ctx);
             } else {
                 text = genericTextField(node);
@@ -1194,12 +1387,39 @@
         return { positive, negative, grid, models, loras };
     }
 
+    // A1111 settings are comma separated, but quoted values carry commas of
+    // their own (`Lora hashes: "a: h1, b: h2"`). Split only on commas that
+    // sit outside quotes and are followed by another `Key:` field.
+    function splitA1111Settings(text) {
+        const parts = [];
+        let start = 0;
+        let quote = '';
+        for (let index = 0; index < text.length; index += 1) {
+            const char = text[index];
+            if (quote) {
+                if (char === quote) quote = '';
+                continue;
+            }
+            if (char === '"' || char === "'") {
+                quote = char;
+                continue;
+            }
+            if (char !== ',') continue;
+            const rest = text.slice(index + 1).trimStart();
+            if (!/^[A-Za-z][^:]*:/.test(rest)) continue;
+            parts.push(text.slice(start, index));
+            start = index + 1;
+        }
+        parts.push(text.slice(start));
+        return parts;
+    }
+
     function a1111GridRows(parameters) {
         if (typeof parameters !== 'string') return [];
         const index = parameters.indexOf('Steps:');
         if (index < 0) return [];
         const text = parameters.substring(index).replace(/,\s*$/, '');
-        return text.split(/,\s*(?=[A-Za-z][^:]*:)/)
+        return splitA1111Settings(text)
             .map(part => {
                 const separator = part.indexOf(':');
                 if (separator < 0) return null;

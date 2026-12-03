@@ -75,7 +75,7 @@ function plainClipTextEncodeMetadata() {
 }
 
 /**
- * Reduced graph of the analysed PNG (18 of the 42 executed nodes).
+ * Reduced graph of the analysed PNG (27 of the 42 executed nodes).
  *
  * The prompt text never reaches a CLIPTextEncode: it is concatenated by
  * "Text Concatenate (JPS)" and consumed by "Efficient Loader" STRING ports,

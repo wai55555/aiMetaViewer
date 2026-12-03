@@ -94,6 +94,8 @@ test('LoRA loaders keep only enabled, non-zero entries', () => {
 test('LoRA grid rows stay deduplicated', () => {
     const result = summarize(fixtures.loraMetadata());
     const gridLoras = result.grid.filter(row => row.key === 'LoRA').map(row => row.value);
+    // 行が 1 件も出なくなっても `0 === 0` で通らないよう、期待値も固定する。
+    assert.deepEqual(gridLoras, ['split.safetensors (model 0.6, clip 0.4)']);
     assert.equal(new Set(gridLoras).size, gridLoras.length);
 });
 
