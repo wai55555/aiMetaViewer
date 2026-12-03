@@ -492,13 +492,22 @@ function mediaBoardDecode(value) {
  */
 function mediaBoardSignedFromDom(element) {
     if (!element || typeof element.closest !== 'function') return null;
-    const anchor = element.closest('#image-link, #highres') ||
+    const inline = element.closest('#image-link, #highres');
+    const anchor = inline ||
         (typeof document.getElementById === 'function'
             ? (document.getElementById('image-link') || document.getElementById('highres'))
             : null);
     if (!anchor || typeof anchor.getAttribute !== 'function') return null;
     const href = mediaBoardDecode(anchor.getAttribute('href'));
     if (!/^https?:\/\/[^/]+\/data\//i.test(href)) return null;
+    // 文書全体から拾った原本リンクは、その要素の原本だと確認できる場合だけ使う。
+    // 動画はポスターがリンクの内側に無く、ページに 1 本しかない原本がその動画なので
+    // 従来どおりページのリンクを使う。静止画は MD5 の一致を条件にする
+    // （アバターや関連画像に本文の原本を割り当てないため）。
+    if (!inline && String(element.tagName || '').toUpperCase() !== 'VIDEO') {
+        const md5 = mediaBoardMd5(element);
+        if (!md5 || !href.toLowerCase().includes(md5)) return null;
+    }
     const ext = (href.match(/\.([a-z0-9]+)(?:[?#]|$)/i) || [])[1];
     return { fileUrl: href, ext: String(ext || '').toLowerCase() };
 }
@@ -578,9 +587,15 @@ async function mediaBoardPageFallback(id, md5) {
     }
     const isOriginalLike = url => /\.(?:png|jpe?g|gif|webp|mp4|webm|m4v|mov|mkv)(?:[?#]|$)/i.test(url) &&
         !/\/(?:preview|sample)\//i.test(url);
-    const candidates = anchorHrefs.filter(Boolean).concat(htmlUrls.filter(isOriginalLike));
-    const chosen = candidates.find(href => (!md5 || href.toLowerCase().includes(md5)) && isOriginalLike(href)) ||
-        candidates.find(isOriginalLike) || null;
+    // `#image-link` / `#highres` はその投稿ページ自身の原本。HTML 全体から拾う URL は
+    // サイドバー等の別投稿のこともあるため、要求した投稿の MD5 を含むときだけ採る。
+    const anchorCandidates = anchorHrefs.filter(Boolean).filter(isOriginalLike);
+    const scrapedCandidates = htmlUrls.filter(isOriginalLike);
+    const candidates = anchorCandidates.concat(scrapedCandidates);
+    const chosen = anchorCandidates[0] ||
+        (md5
+            ? scrapedCandidates.find(href => href.toLowerCase().includes(md5)) || null
+            : null);
     if (typeof mediaBoardDebug === 'function') {
         const hosts = [...new Set(candidates.map(url => {
             const match = url.match(/^https?:\/\/([^/]+)/i);
@@ -1205,6 +1220,8 @@ window.SiteAdapters = [
         // 原本の解決待ちかどうか（UI 側で Analyzing を出すために使う）。
         isAnalysisPending: (element) => {
             if (!mediaBoardKey(element)) return false;
+            // DOM に原本リンクがあるなら解決済み（API の完了を待たない）。
+            if (mediaBoardSignedFromDom(element)) return false;
             const record = mediaBoardResolveElement(element);
             // 解決済み（画像・動画）も、解決不能と確定したものも「待機中」ではない。
             if (record && (record.fileUrl || record.failed === true)) return false;
@@ -1214,6 +1231,10 @@ window.SiteAdapters = [
         isAnalysisExcluded: (element) => {
             // 投稿として認識できる要素だけが対象（広告やナビの画像はそのまま解析する）。
             if (!mediaBoardKey(element)) return false;
+            // DOM の原本リンクで確定しているなら、API の成否に関わらず解析する。
+            // 動画ポストのポスターだけは画像として解析しない。
+            const fromDom = mediaBoardSignedFromDom(element);
+            if (fromDom) return MEDIA_BOARD_VIDEO_EXT.test(`.${fromDom.ext}`);
             const record = mediaBoardResolveElement(element);
             // 原本が未確定のうちはプレビューを解析しない。1 往復の無駄と
             // 「中身が無い」結果を避け、原本が確定したら再解析で拾う。

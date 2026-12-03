@@ -672,3 +672,95 @@ test('a pending post shows Analyzing instead of silently doing nothing', () => {
     // アダプターは解決失敗でも Analyzing を片付ける。
     assert.match(adaptersSource, /window\.__aiMetaViewerAnalysisSettled\?\.\(element\);/);
 });
+
+/* ------------------------------------------------------------------ 原本の権威 */
+
+const OTHER_MD5 = 'ffffffffffffffffffffffffffffffff';
+
+function pageAnchor(href) {
+    return { getAttribute: name => (name === 'href' ? href : null) };
+}
+
+test('an unrelated image does not borrow the page original', () => {
+    const { adapter, context, calls } = loadAdapters(HOSTS[0], { pathname: '/ja/posts/AZrKYmJ63M5' });
+    const original = `https://s.sankakucomplex.com/data/d4/30/${MD5}.png?e=1&m=page`;
+    context.document.getElementById = id => (id === 'image-link' ? pageAnchor(original) : null);
+
+    // 本文の外にある画像（アバター等）。リンクの内側にも無く MD5 も違う。
+    const avatar = {
+        tagName: 'IMG',
+        isConnected: true,
+        currentSrc: `https://v.sankakucomplex.com/data/preview/aa/bb/sample-${OTHER_MD5}.png`,
+        src: '',
+        closest: () => null,
+    };
+    assert.equal(adapter.resolve(avatar), null, 'the page original is not assigned');
+    assert.equal(calls.length, 0);
+
+    // 逆に、リンクの内側に無くても同じ MD5 を持つ画像はその原本。
+    const main = {
+        tagName: 'IMG',
+        isConnected: true,
+        currentSrc: `https://v.sankakucomplex.com/data/preview/d4/30/sample-${MD5}.png?e=1`,
+        src: '',
+        closest: () => null,
+    };
+    assert.equal(adapter.resolve(main), original);
+});
+
+test('a video element still uses the page original when it is not wrapped', () => {
+    const { adapter, context } = loadAdapters(HOSTS[0], { pathname: '/ja/posts/AZrKYmJ63M5' });
+    const original = `https://s.sankakucomplex.com/data/d4/30/${MD5}.mp4?e=1&m=page`;
+    context.document.getElementById = id => (id === 'image-link' ? pageAnchor(original) : null);
+    const video = { tagName: 'VIDEO', isConnected: true, closest: () => null };
+    assert.deepEqual([...adapter.videoCandidates(video)], [original]);
+    assert.equal(adapter.resolve(video), null, 'the image path never gets a video URL');
+});
+
+test('a post page with a DOM original is analysed even when the API fails', async () => {
+    const { adapter } = loadAdapters(HOSTS[0], { ok: false, pathname: '/ja/posts/AZrKYmJ63M5' });
+    const original = `https://s.sankakucomplex.com/data/d4/30/${MD5}.png?e=1&m=page`;
+    const anchor = pageAnchor(original);
+    const img = {
+        tagName: 'IMG',
+        isConnected: true,
+        currentSrc: `https://v.sankakucomplex.com/data/preview/d4/30/sample-${MD5}.webp`,
+        src: '',
+        closest: selector => (selector === '#image-link, #highres' ? anchor : null),
+    };
+    assert.equal(adapter.isAnalysisPending(img), false, 'not waiting for the API');
+    assert.equal(adapter.isAnalysisExcluded(img), false, 'the DOM original is analysed');
+    assert.equal(adapter.resolve(img), original);
+    await flush();
+
+    // 動画ポストのポスターは従来どおり画像として解析しない。
+    const videoAnchor = pageAnchor(`https://s.sankakucomplex.com/data/d4/30/${MD5}.mp4?e=1&m=page`);
+    const poster = {
+        tagName: 'IMG',
+        isConnected: true,
+        currentSrc: `https://v.sankakucomplex.com/data/preview/d4/30/sample-${MD5}.webp`,
+        src: '',
+        closest: selector => (selector === '#image-link, #highres' ? videoAnchor : null),
+    };
+    assert.equal(adapter.isAnalysisExcluded(poster), true);
+});
+
+test('another post URL found in the page HTML is not stored as the original', async () => {
+    const pageHtml = [
+        '<html><body>',
+        // サイドバー等、別投稿の原本らしい URL（要求した投稿の MD5 を含まない）。
+        `<script>window.__X = {"file_url":"https://s.example-cdn.test/data/ab/cd/${OTHER_MD5}.png"};</script>`,
+        '</body></html>',
+    ].join('');
+    const { adapter } = loadAdapters(HOSTS[0], {
+        posts: [],
+        pathname: '/ja/posts?tags=x',
+        pageHtml,
+    });
+    const thumb = listThumb();
+    adapter.resolve(thumb);
+    await flush();
+    await flush();
+    await flush();
+    assert.equal(adapter.resolve(thumb), null, 'a URL that is not this post is never adopted');
+});
