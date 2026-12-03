@@ -4984,6 +4984,12 @@ async function handleFetchImageMetadata(imageUrl) {
 
         const detectedFormat = pngStreamInput ? 'png' : detectImageFormat(buffer);
         if (isFileScheme) fileFormat = detectedFormat;
+        // 解析で型が分かったので、PNG でないなら stealth probe の答えも決まる。
+        // これを probe キャッシュへ先に置くと、モーダルを開いたときの
+        // 「先頭 64 bytes の再取得」が丸ごと無くなる（ローカル／リモート共通）。
+        if (detectedFormat && detectedFormat !== 'png') {
+            rememberPngInfoProbe(imageUrl, { success: true, format: 'not-png' });
+        }
         if (detectedFormat === 'png') {
             if (isFileScheme) filePhase = 'scanner';
             const analysisContext = getAnalysisContext(imageUrl);

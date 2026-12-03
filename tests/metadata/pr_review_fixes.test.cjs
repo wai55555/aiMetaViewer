@@ -286,6 +286,23 @@ test('the PNG header probe keeps HTTP URLs on the Range path', async () => {
     assert.equal(fetches.length, 1, 'remote URLs are still probed (the server decides the type)');
 });
 
+test('a remote non-PNG never costs a probe request (analysis primed the answer)', async () => {
+    const { probePngInfo, rememberPngInfoProbe, fetches } = loadPngProbe();
+    // 解析で jpeg と分かった時点で、probe の答えも決まっている。
+    rememberPngInfoProbe('https://example.test/gallery/a.jpeg', { success: true, format: 'not-png' });
+    const result = await probePngInfo('https://example.test/gallery/a.jpeg');
+    assert.equal(result.format, 'not-png');
+    assert.deepEqual(fetches, [], 'no Range request is issued for an image already known to be non-PNG');
+});
+
+test('the analysis primes the probe cache for every non-PNG format', () => {
+    // 解析直後（detectedFormat 確定後）に同じ判定を先置きしていること。
+    assert.match(
+        backgroundSource,
+        /if \(detectedFormat && detectedFormat !== 'png'\) \{\s*rememberPngInfoProbe\(imageUrl, \{ success: true, format: 'not-png' \}\);/
+    );
+});
+
 // ---------------------------------------------------------------------------
 // 項目4: WebM の未完了時の状態
 // ---------------------------------------------------------------------------
@@ -707,7 +724,11 @@ function loadPngProbe() {
         },
     });
     vm.runInContext(backgroundSource.slice(start, end), context, { filename: 'png-probe.js' });
-    return { probePngInfo: vm.runInContext('probePngInfo', context), fetches };
+    return {
+        probePngInfo: vm.runInContext('probePngInfo', context),
+        rememberPngInfoProbe: vm.runInContext('rememberPngInfoProbe', context),
+        fetches,
+    };
 }
 
 /**
