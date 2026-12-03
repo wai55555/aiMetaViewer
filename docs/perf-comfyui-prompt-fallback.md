@@ -158,7 +158,7 @@ sections:
 
 ## 5. 回帰テスト
 
-`node --test tests/metadata/*.test.cjs` → **527 pass / 0 fail**（当時の追加分は 12 ケース）。
+`node --test tests/metadata/*.test.cjs` → **529 pass / 0 fail**（当時の追加分は 12 ケース）。
 
 新規ファイル:
 
