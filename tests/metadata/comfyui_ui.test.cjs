@@ -161,6 +161,25 @@ test('the video identity key keeps the query that selects the video', () => {
         key('https://example.test/clip.mp4?expires=1796087410&signature=AAAABBBBCCCCDDDD'),
         key('https://example.test/clip.mp4?expires=1796088999&signature=EEEEFFFFGGGGHHHH')
     );
+    // 長い不透明な値（再発行で変わる署名）は、汎用名でも取り除く。
+    // 32 桁 hex の連続を含めない（md5 判定に先取りされない）ための不透明値。
+    const opaqueA = 'Zz9Yy8Xx7Ww6Vv5Uu4Tt3Ss2Rr1Qq0Pp';
+    const opaqueB = 'Pp0Qq1Rr2Ss3Tt4Uu5Vv6Ww7Xx8Yy9Zz';
+    assert.equal(
+        key(`https://example.test/play.mp4?token=${opaqueA}`),
+        key(`https://example.test/play.mp4?token=${opaqueB}`)
+    );
+    assert.equal(
+        key(`https://example.test/play.mp4?key=${opaqueA}`),
+        key(`https://example.test/play.mp4?key=${opaqueB}`)
+    );
+    assert.equal(
+        key(`https://example.test/play.mp4?hash=${opaqueA}`),
+        key(`https://example.test/play.mp4?hash=${opaqueB}`)
+    );
+    // 短い選択値は残るので、同じパスでも別の動画は別キー。
+    assert.notEqual(key('https://example.test/play.mp4?token=a'), key('https://example.test/play.mp4?token=b'));
+
     // md5 を含む URL は従来どおり md5 で比較する。
     const md5 = 'd4308efcd331eb032d2b36b83e48fced';
     assert.equal(

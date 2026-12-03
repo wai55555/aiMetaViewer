@@ -276,7 +276,9 @@ test('a concatenation result is capped at the same length as a direct encoder', 
         '2': { class_type: 'KSampler', inputs: { seed: 1, positive: ['1', 0] } },
         '3': { class_type: 'SaveImage', inputs: { images: ['2', 0] } },
     } });
-    assert.equal(result.positive[0].text.length, 65536);
+    const text = result.positive[0].text;
+    assert.equal(text.length, 65536);
+    assert.equal(/^y+$/.test(text), true, 'the concatenation content is kept');
 });
 
 test('a depth-limited result is not reused by a shallower path', () => {
@@ -298,4 +300,9 @@ test('a depth-limited result is not reused by a shallower path', () => {
 
     const result = summarize({ prompt: nodes });
     assert.deepEqual(result.negative.map(entry => entry.text), ['shared prompt']);
+    // positive は深さ上限で打ち切られ、'tail' 16 個（79 文字）になる。
+    assert.equal(result.positive.length, 1);
+    const truncated = result.positive[0].text;
+    assert.equal(truncated, Array.from({ length: 16 }, () => 'tail').join(' '));
+    assert.equal(truncated.length, 79);
 });

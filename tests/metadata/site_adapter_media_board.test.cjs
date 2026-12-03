@@ -835,13 +835,13 @@ test('an uppercase MD5 in the thumbnail still resolves the DOM original', async 
     const { adapter, context, calls } = loadAdapters(HOSTS[0], { pathname: '/ja/posts/AZrKYmJ63M5' });
     const original = `https://s.sankakucomplex.com/data/d4/30/${MD5}.png?e=1&m=page`;
     context.document.getElementById = id => (id === 'image-link' ? pageAnchor(original) : null);
-    const anchor = pageAnchor(original);
+    // リンクの内側には無い形にして、MD5 照合の経路を通す。
     const thumb = {
         tagName: 'IMG',
         isConnected: true,
         currentSrc: `https://v.sankakucomplex.com/data/preview/d4/30/sample-${upper}.png?e=1`,
         src: '',
-        closest: selector => (selector === '#image-link, #highres' ? anchor : null),
+        closest: () => null,
     };
     assert.equal(adapter.resolve(thumb), original, 'the DOM original is used for an uppercase md5');
 

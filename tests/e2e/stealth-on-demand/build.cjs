@@ -305,6 +305,10 @@ function verify(testCase, buffer) {
     }
 
     const forcedStealth = forced.stealth || null;
+    // 期待の書き忘れ・誤記を素通りさせない。
+    if (expect.forced !== 'payload' && expect.forced !== null) {
+        problems.push(`forced expectation must be 'payload' or null, got ${JSON.stringify(expect.forced)}`);
+    }
     // 強制スキャンの期待は、画面に結果を出さないケースでも必ず検証する。
     if (expect.forced === 'payload' && !forcedStealth) {
         problems.push('forced scan found no payload');
