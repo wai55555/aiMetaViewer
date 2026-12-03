@@ -129,6 +129,7 @@ const CASES = [
             eligible: true,
             stealthSection: 'shown',
             press: `payload: Stealth PNG Info (Alpha) · ${ALPHA_PAYLOAD}`,
+            forced: 'payload',
         },
     },
     {
@@ -143,6 +144,7 @@ const CASES = [
             eligible: true,
             stealthSection: 'shown',
             press: 'No stealth payload found in the pixel LSBs.',
+            forced: null,
         },
     },
     {
@@ -159,6 +161,7 @@ const CASES = [
             // バッジが出ず、モーダルも開けない（負のコントロール）。
             stealthSection: 'hidden: no display signal',
             press: 'n/a',
+            forced: null,
         },
     },
     {
@@ -176,6 +179,7 @@ const CASES = [
             eligible: true,
             stealthSection: 'shown',
             press: 'No stealth payload found in the pixel LSBs.',
+            forced: null,
             comfy: { positive: [COMFY_POSITIVE], negative: [COMFY_NEGATIVE], loras: [COMFY_LORA] },
         },
     },
@@ -191,6 +195,7 @@ const CASES = [
             eligible: true,
             stealthSection: 'hidden: already detected',
             press: 'n/a',
+            forced: 'payload',
         },
     },
     {
@@ -205,6 +210,7 @@ const CASES = [
             eligible: false,
             stealthSection: 'hidden: not eligible',
             press: 'n/a',
+            forced: null,
         },
     },
     {
@@ -219,6 +225,7 @@ const CASES = [
             eligible: false,
             stealthSection: 'hidden: not eligible',
             press: 'n/a',
+            forced: null,
         },
     },
     {
@@ -237,6 +244,7 @@ const CASES = [
             eligible: true,
             stealthSection: 'shown',
             press: `payload: Stealth PNG Info (RGB) · ${RGB_PAYLOAD}`,
+            forced: 'payload',
         },
     },
 ];
@@ -297,9 +305,14 @@ function verify(testCase, buffer) {
     }
 
     const forcedStealth = forced.stealth || null;
+    // 強制スキャンの期待は、画面に結果を出さないケースでも必ず検証する。
+    if (expect.forced === 'payload' && !forcedStealth) {
+        problems.push('forced scan found no payload');
+    }
+    if (expect.forced === null && forcedStealth) {
+        problems.push('forced scan unexpectedly found a payload');
+    }
     const wantsPayload = expect.press.startsWith('payload:');
-    if (wantsPayload && !forcedStealth) problems.push('forced scan found no payload');
-    if (!wantsPayload && expect.press !== 'n/a' && forcedStealth) problems.push('forced scan unexpectedly found a payload');
 
     // 表示ゲート（background.js の applyMetadataDisplayGate と同じ規則）を
     // 先に当てる。表示シグナルが無ければバッジは出ず、セクションにも到達しない。

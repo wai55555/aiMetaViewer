@@ -151,7 +151,7 @@ LoRA は引き続き0件になる。
 回帰テスト追加: `tests/metadata/comfyui_prompt_fallback.test.cjs`
 「table keys are class_type strings, not Python class names」で
 `//Inspire` と `CLIPTextEncodeSDXL+` を解決し、Python クラス名が
-positive/negative に昇格しないことを確認。**176 pass / 0 fail**。
+positive/negative に昇格しないことを確認。**524 pass / 0 fail**（スイート全体）。
 
 ## 5. 次段（P0）に必要なデータ仕様（実装は承認後）
 
@@ -307,7 +307,7 @@ parameters フォールバック = 発動せず（グラフから正負が取れ
 
 ### 8.7 テスト
 
-`node --test tests/metadata/*.test.cjs` → **193 pass / 0 fail**。
+`node --test tests/metadata/*.test.cjs` → **524 pass / 0 fail**。
 P0 用に `tests/metadata/comfyui_prompt_resolution.test.cjs`（19ケース）を追加:
 JPS連結、wildcard の populated 優先、連結4形状と delimiter、`easy fullLoader` スロット、
 LoRA 3種と除外規則、汎用規則、NaN/Infinity 耐性、mode 2/4 除外、数値 widget の除外、

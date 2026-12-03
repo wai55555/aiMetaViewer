@@ -38,7 +38,8 @@
         "stealthInNormalScan": false,
         "eligible": true,
         "stealthSection": "shown",
-        "press": "payload: Stealth PNG Info (Alpha) · {\"prompt\":\"e2e alpha payload\",\"steps\":28}"
+        "press": "payload: Stealth PNG Info (Alpha) · {\"prompt\":\"e2e alpha payload\",\"steps\":28}",
+        "forced": "payload"
       },
       "comfy": null,
       "problems": []
@@ -71,7 +72,8 @@
         "stealthInNormalScan": false,
         "eligible": true,
         "stealthSection": "shown",
-        "press": "No stealth payload found in the pixel LSBs."
+        "press": "No stealth payload found in the pixel LSBs.",
+        "forced": null
       },
       "comfy": null,
       "problems": []
@@ -100,7 +102,8 @@
         "stealthInNormalScan": false,
         "eligible": true,
         "stealthSection": "hidden: no display signal",
-        "press": "n/a"
+        "press": "n/a",
+        "forced": null
       },
       "comfy": null,
       "problems": []
@@ -134,6 +137,7 @@
         "eligible": true,
         "stealthSection": "shown",
         "press": "No stealth payload found in the pixel LSBs.",
+        "forced": null,
         "comfy": {
           "positive": [
             "masterpiece, best quality, 1girl, solo, soft lighting"
@@ -193,7 +197,8 @@
         "stealthInNormalScan": true,
         "eligible": true,
         "stealthSection": "hidden: already detected",
-        "press": "n/a"
+        "press": "n/a",
+        "forced": "payload"
       },
       "comfy": null,
       "problems": []
@@ -222,7 +227,8 @@
         "stealthInNormalScan": false,
         "eligible": false,
         "stealthSection": "hidden: not eligible",
-        "press": "n/a"
+        "press": "n/a",
+        "forced": null
       },
       "comfy": null,
       "problems": []
@@ -251,7 +257,8 @@
         "stealthInNormalScan": false,
         "eligible": false,
         "stealthSection": "hidden: not eligible",
-        "press": "n/a"
+        "press": "n/a",
+        "forced": null
       },
       "comfy": null,
       "problems": []
@@ -289,7 +296,8 @@
         "stealthInNormalScan": false,
         "eligible": true,
         "stealthSection": "shown",
-        "press": "payload: Stealth PNG Info (RGB) · {\"prompt\":\"e2e rgb payload\"}"
+        "press": "payload: Stealth PNG Info (RGB) · {\"prompt\":\"e2e rgb payload\"}",
+        "forced": "payload"
       },
       "comfy": null,
       "problems": []

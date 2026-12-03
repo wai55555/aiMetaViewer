@@ -112,7 +112,7 @@ Stealth 側が通常表示に出ない。フル展開は 1024² で 70ms 級、4
   - 未検出時は `stealth` を返さない
   - compressed / RGB モードのフラグ
   - `parsePngIhdrInfo` の可否判定（RGBA / Gray+Alpha / RGB8 / RGB16 / Gray / 非PNG / 短い入力）
-- `tests/metadata/stealth_modal.test.cjs`（9 ケース）
+- `tests/metadata/stealth_modal.test.cjs`（10 ケース）
   - 対象外 PNG はセクションを消す
   - α PNG はボタンを出し、押下で結果を描画してボタンを消す
   - 失敗時は再試行ボタンを残す
@@ -122,8 +122,9 @@ Stealth 側が通常表示に出ない。フル展開は 1024² で 70ms 級、4
   - 結果表示は本文先頭へスクロールして移動する
   - 再試行ボタンはフッター左端に置く
   - ペイロード描画後にボタンを残さない
+  - 抽出側が読めないレイアウトの PNG は対象外としてセクションを出さない
 
-`node --test tests/metadata/*.test.cjs` → **498 pass / 0 fail**。
+`node --test tests/metadata/*.test.cjs` → **524 pass / 0 fail**。
 
 - `stealth_modal.test.cjs` は「ヘッダ取得に失敗したときは黙って消さず、理由と
   `Retry header check` を出す」ことも固定している（`file://` の取得制限を可視化するため）。
