@@ -884,3 +884,146 @@ test('a signed href without an extension is not returned as an image URL', () =>
     };
     assert.deepEqual([...adapter.videoCandidates(video)], [], 'and not as a video either');
 });
+
+/* ------------------------------------------------- 429 の減衰・ゲート・一覧状態 */
+
+function readInternals(context, expression) {
+    return vm.runInContext(expression, context);
+}
+
+test('a rate-limit penalty decays while no 429 recurs and still grows on a new one', () => {
+    const { context, now } = loadAdapters(HOSTS[0]);
+    vm.runInContext('mediaBoardApplyBackoff("api", 1000)', context);
+    assert.equal(readInternals(context, 'mediaBoardPenalty("api")'), 1000);
+
+    // 429 が続く間は倍々で広がる。
+    vm.runInContext('mediaBoardApplyBackoff("api", 1000)', context);
+    assert.equal(readInternals(context, 'mediaBoardPenalty("api")'), 2000);
+
+    // 429 が無い時間が続くと、60 秒で半分ずつ下がる。
+    now.value += 60000;
+    assert.equal(readInternals(context, 'mediaBoardPenalty("api")'), 1000);
+    now.value += 120000;
+    assert.equal(readInternals(context, 'mediaBoardPenalty("api")'), 250);
+});
+
+test('requests queued behind a 429 are not sent', async () => {
+    const { adapter, calls } = loadAdapters(HOSTS[0], { posts: [], apiStatus: 429 });
+    const thumbs = ['B1', 'B2', 'B3', 'B4'].map(id => listThumb({ id }));
+    for (const thumb of thumbs) adapter.resolve(thumb);
+    await flush();
+    await flush();
+    await flush();
+
+    const apiCalls = calls.filter(call => call.url.includes('sankakuapi.com'));
+    assert.equal(apiCalls.length, 1, 'only the request that hit the 429 is sent');
+});
+
+test('a gated API result is not cached as a failure', async () => {
+    const { adapter, context, calls, now } = loadAdapters(HOSTS[0], { posts: [], apiStatus: 429 });
+    const thumb = listThumb({ id: 'C1' });
+    adapter.resolve(thumb);
+    await flush();
+
+    const failed = readInternals(context, 'mediaBoardCache.get("id:C1")');
+    assert.equal(Boolean(failed && failed.failed), false, 'a skipped request leaves no failure record');
+
+    // 待機が明ければ同じ投稿を引き直す。
+    now.value += 120000;
+    adapter.resolve(thumb);
+    await flush();
+    const apiCalls = calls.filter(call => call.url.includes('sankakuapi.com'));
+    assert.equal(apiCalls.length >= 2, true);
+});
+
+test('the listing cache holds a full three-page prime', () => {
+    const { context } = loadAdapters(HOSTS[0]);
+    const limit = readInternals(context, 'MEDIA_BOARD_CACHE_MAX_ENTRIES');
+    // 3 ページ × 100 件 × 2 キー（id: と md5:）。
+    assert.equal(limit >= 600, true, `cache limit ${limit} keeps a full prime`);
+});
+
+test('a listing with no next cursor is not fetched again', async () => {
+    const { adapter, calls, now } = loadAdapters(HOSTS[0], {
+        pathname: '/ja/posts',
+        search: '?tags=x',
+        posts: [],
+    });
+    adapter.match();
+    await flush();
+    await flush();
+    // 再取得の間隔制限ではなく「続きが無い」ことで止まることを確かめる。
+    now.value += 10 * 60 * 1000;
+    adapter.match();
+    await flush();
+    const keysetCalls = calls.filter(call => call.url.includes('/keyset?'));
+    assert.equal(keysetCalls.length, 1, 'the end of the listing stops further pages');
+});
+
+test('a listing response that arrives after a URL change does not update the new listing', async () => {
+    const { context, adapter } = loadAdapters(HOSTS[0], {
+        pathname: '/ja/posts',
+        search: '?tags=first',
+        posts: [],
+    });
+    let releaseFirst = null;
+    const firstGate = new Promise(resolve => { releaseFirst = resolve; });
+    const originalFetch = context.fetch;
+    let keysetCalls = 0;
+    context.fetch = async (url, options) => {
+        if (String(url).includes('/keyset?')) {
+            keysetCalls += 1;
+            if (keysetCalls === 1) {
+                await firstGate;
+                return { ok: true, status: 200, json: async () => ({ data: [], meta: { next: 'cursor-first' } }) };
+            }
+            return { ok: true, status: 200, json: async () => ({ data: [], meta: { next: 'cursor-second' } }) };
+        }
+        return originalFetch(url, options);
+    };
+
+    adapter.match();
+    await new Promise(resolve => setTimeout(resolve, 5));
+    // 一覧の URL（tags）が変わる。
+    context.location.search = '?tags=second';
+    context.location.href = `https://${HOSTS[0]}/ja/posts?tags=second`;
+    adapter.match();
+    await new Promise(resolve => setTimeout(resolve, 5));
+    releaseFirst();
+    await flush();
+    await flush();
+
+    assert.equal(readInternals(context, 'mediaBoardListingState.next'), 'cursor-second');
+    assert.equal(readInternals(context, 'mediaBoardListingState.url').includes('tags=second'), true);
+});
+
+test('a page fallback that is gated does not consume the attempt budget', async () => {
+    const { context } = loadAdapters(HOSTS[0], {
+        posts: [],
+        pathname: `/ja/posts/AZrKYmJ63M5`,
+    });
+    vm.runInContext('mediaBoardApplyBackoff("page", 60000)', context);
+    const before = readInternals(context, 'mediaBoardPageFallbackCount');
+    const result = await vm.runInContext(
+        `mediaBoardPageFallback("AZrKYmJ63M5", "${MD5}")`,
+        context
+    );
+    assert.equal(result, null);
+    assert.equal(readInternals(context, 'mediaBoardPageFallbackCount'), before, 'the attempt is refunded');
+});
+
+test('updating a cached entry keeps it from being evicted first', () => {
+    const { context } = loadAdapters(HOSTS[0]);
+    vm.runInContext(`
+        mediaBoardCacheSet('a', { at: 1 });
+        mediaBoardCacheSet('b', { at: 2 });
+        mediaBoardCacheSet('a', { at: 3 });
+        for (let index = 0; index < MEDIA_BOARD_CACHE_MAX_ENTRIES - 1; index += 1) {
+            mediaBoardCacheSet('k' + index, { at: 4 });
+        }
+        globalThis.__cacheKeys = [...mediaBoardCache.keys()];
+    `, context);
+    const keys = readInternals(context, '__cacheKeys');
+    assert.equal(keys.includes('a'), true, 'the refreshed entry survives');
+    assert.equal(keys.includes('b'), false, 'the untouched oldest entry is evicted');
+});

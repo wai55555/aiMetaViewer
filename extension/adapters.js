@@ -291,6 +291,8 @@ const MEDIA_BOARD_LISTING_MIN_INTERVAL_MS = 15000;
 const MEDIA_BOARD_LISTING_SETTLE_MS = 2000;
 let mediaBoardListingState = { url: '', nextPage: 1, next: '', fetched: 0, running: false, lastAt: 0 };
 let mediaBoardListingPromise = null;
+// mediaBoardListingPromise がどの一覧状態のためのものか（URL 変更の検出に使う）。
+let mediaBoardListingPromiseState = null;
 const MEDIA_BOARD_HTTP_TOO_MANY = 429;
 
 /** 429 の記憶（F5 でリセットされないようタブ単位で保持する） */
@@ -357,10 +359,13 @@ function mediaBoardApplyBackoff(channel, ms, untilOverride = null) {
     const until = Math.max(Number(state[channel]) || 0, requested);
     state[channel] = until;
     // 429 が再発するたびに、その経路の間隔を倍々で広げる（1000ms から
-    // 12000ms まで）。
+    // 12000ms まで）。倍々の元は「いま有効な間隔」なので、静かな期間で
+    // 減衰した後に 1 回だけ 429 が来ても最大値へ跳ねない。
     const penaltyKey = `${channel}Penalty`;
-    const nextPenalty = Math.min(Math.max((Number(state[penaltyKey]) || 0) * 2, 1000), 12000);
+    const currentPenalty = mediaBoardPenalty(channel);
+    const nextPenalty = Math.min(Math.max(currentPenalty * 2, 1000), 12000);
     state[penaltyKey] = nextPenalty;
+    state[`${penaltyKey}At`] = Date.now();
     mediaBoardWriteBackoff(state);
     mediaBoardDebug('rate limited', {
         channel,
@@ -377,15 +382,36 @@ function mediaBoardApplyBackoff(channel, ms, untilOverride = null) {
     }
 }
 
-/** 429 を経験した経路の追加間隔（0 なら通常） */
+// 429 が起きないまま経過すると、追加間隔をこの時間で半減させる。
+const MEDIA_BOARD_PENALTY_DECAY_MS = 60 * 1000;
+
+/**
+ * 429 を経験した経路の追加間隔（0 なら通常）。
+ *
+ * 最後の 429 からの経過時間に応じて連続的に減衰させる（60 秒で半分）。
+ * 429 が続く間は applyBackoff が都度書き戻すため、拡大は維持される。
+ * @param {'api'|'page'} channel
+ * @returns {number} 追加で待つミリ秒
+ */
 function mediaBoardPenalty(channel) {
-    return Number(mediaBoardReadBackoff()[`${channel}Penalty`]) || 0;
+    const state = mediaBoardReadBackoff();
+    const penalty = Number(state[`${channel}Penalty`]) || 0;
+    if (penalty <= 0) return 0;
+    const at = Number(state[`${channel}PenaltyAt`]) || 0;
+    if (!at) return penalty;
+    const elapsed = Date.now() - at;
+    if (elapsed <= 0) return penalty;
+    const decayed = penalty / Math.pow(2, elapsed / MEDIA_BOARD_PENALTY_DECAY_MS);
+    return decayed < 1 ? 0 : Math.round(decayed);
 }
 const MEDIA_BOARD_VIDEO_EXT = /\.(?:mp4|m4v|mov|webm|mkv)$/i;
 // API が知らない投稿（ログインでしか見えない等）は投稿ページから原本を拾う。
 // 投稿ページは HTML が重いので 1 ページあたりの回数を絞るが、自動ページ送りで
 // 同じ URL のまま項目が増えるサイトがあるため、URL が変わったら回数を戻す。
 const MEDIA_BOARD_PAGE_FALLBACK_MAX = 120;
+// 送信しなかった（ゲート待ち・予算切れ）ことを表す戻り値。null と区別して、
+// 実際には送っていない要求を「取得失敗」としてキャッシュしないために使う。
+const MEDIA_BOARD_SKIPPED = Object.freeze({ skipped: true });
 let mediaBoardPageFallbackCount = 0;
 let mediaBoardPageFallbackUrl = '';
 
@@ -393,8 +419,10 @@ let mediaBoardPageFallbackUrl = '';
 const MEDIA_BOARD_BODY_INSPECT_BYTES = 64 * 1024;
 const MEDIA_BOARD_HTML_INSPECT_BYTES = 512 * 1024;
 // キャッシュは Service Worker が生きている間ずっと残る。上限を置いて古い
-// エントリから捨てる（挿入順 = 古い順）。
-const MEDIA_BOARD_CACHE_MAX_ENTRIES = 500;
+// エントリから捨てる（挿入順 = 古い順）。1 投稿は id: と md5: の 2 キーを持つ
+// ため、一覧の最大取り込み数（3 ページ × 100 件 × 2 キー = 600）より十分
+// 大きくしないと、事前取得したばかりの投稿が捨てられる。
+const MEDIA_BOARD_CACHE_MAX_ENTRIES = 1000;
 const mediaBoardCache = new Map();
 
 /**
@@ -403,7 +431,10 @@ const mediaBoardCache = new Map();
  * @param {Object} value
  */
 function mediaBoardCacheSet(key, value) {
-    if (!mediaBoardCache.has(key) && mediaBoardCache.size >= MEDIA_BOARD_CACHE_MAX_ENTRIES) {
+    // 既存キーの更新は挿入順を変えないため、一度消してから入れ直す。
+    // これをしないと、よく更新されるエントリが「最古」のまま捨てられる。
+    mediaBoardCache.delete(key);
+    if (mediaBoardCache.size >= MEDIA_BOARD_CACHE_MAX_ENTRIES) {
         const oldest = mediaBoardCache.keys().next();
         if (!oldest.done) mediaBoardCache.delete(oldest.value);
     }
@@ -555,7 +586,6 @@ async function mediaBoardPageFallback(id, md5) {
         });
         return null;
     }
-    mediaBoardPageFallbackCount += 1;
     const url = `${window.location.origin}/${locale}/posts/${encodeURIComponent(id)}`;
     if (mediaBoardGate('page') > 0) return null;
     if (!mediaBoardPageBudgetAllows()) {
@@ -563,11 +593,17 @@ async function mediaBoardPageFallback(id, md5) {
         mediaBoardApplyBackoff('page', MEDIA_BOARD_PAGE_BACKOFF_MS);
         return null;
     }
+    mediaBoardPageFallbackCount += 1;
     let response = null;
     try {
         response = await mediaBoardRunSerial(() => fetch(url, { credentials: 'same-origin' }), 'page');
     } catch (error) {
         mediaBoardDebug('page fetch failed', { id, error: String(error && error.message || error) });
+        return null;
+    }
+    // 送信しなかった要求は予算を戻す（バックオフ明けに取り戻せるようにする）。
+    if (response === MEDIA_BOARD_SKIPPED) {
+        mediaBoardPageFallbackCount = Math.max(0, mediaBoardPageFallbackCount - 1);
         return null;
     }
     if (response && response.status === MEDIA_BOARD_HTTP_TOO_MANY) {
@@ -693,9 +729,15 @@ async function mediaBoardRunSerial(task, kind) {
             delay = MEDIA_BOARD_PAGE_MIN_DELAY_MS +
                 Math.random() * (MEDIA_BOARD_PAGE_MAX_DELAY_MS - MEDIA_BOARD_PAGE_MIN_DELAY_MS) +
                 mediaBoardPenalty('page');
-            mediaBoardPageTimestamps.push(Date.now());
         }
         await mediaBoardSleep(delay);
+        // 待っている間に、先に流れた要求が 429 を保存していることがある。
+        // 送信直前に確認し、止まっている間は送らない。
+        if (mediaBoardGate(kind) > 0) return MEDIA_BOARD_SKIPPED;
+        if (kind === 'page') {
+            if (!mediaBoardPageBudgetAllows()) return MEDIA_BOARD_SKIPPED;
+            mediaBoardPageTimestamps.push(Date.now());
+        }
         return task();
     });
     mediaBoardQueue.chain = run.then(() => undefined, () => undefined);
@@ -783,20 +825,25 @@ function mediaBoardPrimeListing() {
     if (mediaBoardListingState.url !== currentUrl) {
         mediaBoardListingState = { url: currentUrl, nextPage: 1, next: '', fetched: 0, running: false, lastAt: 0 };
     }
-    if (mediaBoardListingState.running || mediaBoardListingPromise) return mediaBoardListingPromise;
+    // 進行中の要求は、同じ一覧状態のためのものだけを共有する。URL（tags）が
+    // 変わって新しい状態ができた場合は、古い応答を待たずに新しい要求を出す。
+    if (mediaBoardListingPromise && mediaBoardListingPromiseState === mediaBoardListingState) {
+        return mediaBoardListingPromise;
+    }
     if (mediaBoardListingState.fetched >= MEDIA_BOARD_LISTING_MAX_PAGES) return null;
     if (mediaBoardGate('api') > 0) return null;
     if (Date.now() - mediaBoardListingState.lastAt < MEDIA_BOARD_LISTING_MIN_INTERVAL_MS) return null;
 
-    mediaBoardListingState.running = true;
-    mediaBoardListingState.lastAt = Date.now();
-    const page = mediaBoardListingState.nextPage;
+    const runState = mediaBoardListingState;
+    runState.running = true;
+    runState.lastAt = Date.now();
+    const page = runState.nextPage;
     mediaBoardListingPromise = (async () => {
         // カーソル（keyset）だけを使う。実測で page 指定は 200 で空配列を返すことがあり
         // （同じ URL が数分後には 100 件返る）、予備取得の当てにならないため
         // フォールバックは持たない（R12）。
         if (mediaBoardGate('api') > 0) return;
-        const cursor = mediaBoardListingState.next;
+        const cursor = runState.next;
         const keyset = new URLSearchParams({ tags, limit: String(MEDIA_BOARD_LISTING_LIMIT) });
         if (cursor) keyset.set('next', cursor);
         const url = `${MEDIA_BOARD_API}/keyset?${keyset.toString()}`;
@@ -810,7 +857,7 @@ function mediaBoardPrimeListing() {
         if (response && response.status === MEDIA_BOARD_HTTP_TOO_MANY) {
             const limit = await mediaBoardReadRateLimit(response);
             if (limit.permanent) {
-                mediaBoardListingState.fetched = MEDIA_BOARD_LISTING_MAX_PAGES;
+                runState.fetched = MEDIA_BOARD_LISTING_MAX_PAGES;
                 return;
             }
             mediaBoardApplyBackoff('api', MEDIA_BOARD_API_BACKOFF_MS, limit.until);
@@ -829,16 +876,26 @@ function mediaBoardPrimeListing() {
             const record = mediaBoardRecordFromPost(post);
             if (record && mediaBoardStoreRecord(`id:${record.id}`, record)) added += 1;
         }
+        // URL が変わっていたら、古い応答をカーソル等へ反映しない
+        // （別の tags で得たカーソルを次の検索に使わない）。
+        if (runState !== mediaBoardListingState) {
+            mediaBoardDebug('listing response dropped', { page, posts: posts.length, added });
+            return;
+        }
         if (payload?.meta?.next) {
-            mediaBoardListingState.next = String(payload.meta.next);
+            runState.next = String(payload.meta.next);
+        } else {
+            // 続きが無い一覧は、同じ先頭ページを取り直さずに終了する。
+            runState.fetched = MEDIA_BOARD_LISTING_MAX_PAGES;
         }
         mediaBoardDebug('listing primed', { page, posts: posts.length, added });
-        mediaBoardListingState.fetched += 1;
-        mediaBoardListingState.nextPage = page + 1;
+        if (payload?.meta?.next) runState.fetched += 1;
+        runState.nextPage = page + 1;
     })().catch(() => {}).finally(() => {
-        mediaBoardListingState.running = false;
-        mediaBoardListingPromise = null;
+        runState.running = false;
+        if (mediaBoardListingPromiseState === runState) mediaBoardListingPromise = null;
     });
+    mediaBoardListingPromiseState = runState;
     return mediaBoardListingPromise;
 }
 
@@ -895,6 +952,9 @@ function mediaBoardLookup(key, element, md5Hint = '') {
         } catch (error) {
             mediaBoardDebug('api fetch failed', { key, error: String(error && error.message || error) });
         }
+        // 送信しなかった要求は「取得できなかった」わけではない。失敗として
+        // キャッシュすると、待機が明けても再試行されなくなる。
+        if (response === MEDIA_BOARD_SKIPPED) return null;
         if (response && response.status === MEDIA_BOARD_HTTP_TOO_MANY) {
             const limit = await mediaBoardReadRateLimit(response);
             if (limit.permanent) {
