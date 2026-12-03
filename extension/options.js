@@ -11,8 +11,10 @@ const DEFAULT_SETTINGS = {
     showAnalyzingBadge: true,
     analyzeEverywhere: false,
     excludedSites: [],
-    ignoredMetadataKeys: ['XML:com.adobe.xmp'],
-    ignoredSoftware: ['Adobe Photoshop', 'Adobe ImageReady', 'Celsys Studio Tool', 'GIMP', 'Paint.NET'],
+    // ベンダー抑制の既定は持たない（REQ-2.1）。ユーザーが明示的に追加した
+    // ときだけ効かせる。
+    ignoredMetadataKeys: [],
+    ignoredSoftware: [],
     downloaderFolderMode: 'id_pageTitle',
     downloaderBaseFolder: 'AI_Meta_Viewer',
     downloaderUseRoot: false,
@@ -34,6 +36,42 @@ const DEFAULT_SETTINGS = {
     sectionDefaultOpenOther: false,
     version: chrome.runtime.getManifest().version
 };
+
+// 旧既定の抑制リスト。保存済み設定がこれと完全に一致する場合だけ、
+// 抑制なしの新しい既定へ移行する（ユーザーが編集したリストは触らない）。
+const LEGACY_DEFAULT_SUPPRESSION = Object.freeze({
+    ignoredMetadataKeys: Object.freeze(['XML:com.adobe.xmp']),
+    ignoredSoftware: Object.freeze([
+        'Adobe Photoshop', 'Adobe ImageReady', 'Celsys Studio Tool', 'GIMP', 'Paint.NET',
+    ]),
+});
+
+function sameStringSet(value, expected) {
+    if (!Array.isArray(value) || value.length !== expected.length) return false;
+    const remaining = value.slice();
+    for (const item of expected) {
+        const index = remaining.indexOf(item);
+        if (index < 0) return false;
+        remaining.splice(index, 1);
+    }
+    return remaining.length === 0;
+}
+
+/**
+ * 旧既定値のままの保存済み抑制リストを新しい既定（抑制なし）へ移行する。
+ * @param {Object} settings - chrome.storage から読んだ設定
+ * @returns {Object} 移行後の設定
+ */
+function migrateLegacyDefaultSettings(settings) {
+    if (!settings || typeof settings !== 'object' || Array.isArray(settings)) return settings;
+    let migrated = null;
+    for (const key of Object.keys(LEGACY_DEFAULT_SUPPRESSION)) {
+        if (!sameStringSet(settings[key], LEGACY_DEFAULT_SUPPRESSION[key])) continue;
+        if (!migrated) migrated = { ...settings };
+        migrated[key] = [];
+    }
+    return migrated || settings;
+}
 
 // Level 1（全検知デバッグ）と Level 2（強制フル取得）は排他。
 // Level 2 は Level 1 を含むため、両方を同時に有効にはしない。
@@ -269,7 +307,7 @@ if (typeof document !== 'undefined' && document.readyState === 'loading') {
 async function loadSettings() {
     applyI18n(); // Apply translations first
 
-    const settings = await chrome.storage.sync.get(DEFAULT_SETTINGS);
+    const settings = migrateLegacyDefaultSettings(await chrome.storage.sync.get(DEFAULT_SETTINGS));
 
     if (debugModeCheckbox) debugModeCheckbox.checked = settings.debugMode;
     const debugLevels = normalizeDebugLevels(settings);

@@ -1,0 +1,133 @@
+/*
+ * Suppression defaults (spec REQ-2.1).
+ *
+ * The extension ships without a vendor suppression list: a PNG re-saved by
+ * Paint.NET (or any other editor) still carries its generation record and must
+ * keep its badge. A stored list that is exactly the old shipped default is
+ * migrated to the new empty default, while a user-edited list is kept.
+ */
+'use strict';
+
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const vm = require('node:vm');
+
+const REPO = path.resolve(__dirname, '../..');
+const loaderSource = fs.readFileSync(path.join(REPO, 'extension/settings_loader.js'), 'utf8');
+const sharedSource = fs.readFileSync(path.join(REPO, 'extension/shared_diagnostics.js'), 'utf8');
+const optionsSource = fs.readFileSync(path.join(REPO, 'extension/options.js'), 'utf8');
+
+const LEGACY_KEYS = ['XML:com.adobe.xmp'];
+const LEGACY_VENDORS = ['Adobe Photoshop', 'Adobe ImageReady', 'Celsys Studio Tool', 'GIMP', 'Paint.NET'];
+
+function loadContentSettings(stored) {
+    const context = vm.createContext({
+        console,
+        chrome: {
+            storage: { sync: { get: async () => stored } },
+            runtime: { onMessage: { addListener: () => {} } },
+        },
+    });
+    context.window = context;
+    vm.runInContext(sharedSource, context, { filename: 'shared_diagnostics.js' });
+    vm.runInContext(loaderSource, context, { filename: 'settings_loader.js' });
+    return context;
+}
+
+function loadOptionsPage(stored) {
+    const elements = {
+        ignoredSoftware: { value: '' },
+        ignoredMetadataKeys: { value: '' },
+    };
+    const context = vm.createContext({
+        console,
+        setTimeout,
+        clearTimeout,
+        document: {
+            getElementById: id => elements[id] || null,
+            querySelectorAll: () => [],
+            querySelector: () => null,
+            addEventListener: () => {},
+        },
+        chrome: {
+            runtime: {
+                getManifest: () => ({ version: '0.0.0-test' }),
+                getURL: value => value,
+                sendMessage: () => {},
+                onMessage: { addListener: () => {} },
+                lastError: null,
+            },
+            storage: { sync: { get: async () => stored, set: () => {} } },
+            i18n: { getMessage: () => '' },
+        },
+    });
+    context.window = context;
+    vm.createContext(context);
+    vm.runInContext(optionsSource, context, { filename: 'options.js' });
+    return { context, elements };
+}
+
+test('the shipped defaults suppress no vendor and no metadata key', async () => {
+    const context = loadContentSettings({});
+    assert.deepEqual([...context.DEFAULT_SETTINGS.ignoredSoftware], []);
+    assert.deepEqual([...context.DEFAULT_SETTINGS.ignoredMetadataKeys], []);
+    const settings = await context.loadSettings();
+    assert.deepEqual([...settings.ignoredSoftware], []);
+    assert.deepEqual([...settings.ignoredMetadataKeys], []);
+});
+
+test('a stored list equal to the old default is migrated away', async () => {
+    const context = loadContentSettings({
+        ignoredSoftware: LEGACY_VENDORS.slice(),
+        ignoredMetadataKeys: LEGACY_KEYS.slice(),
+    });
+    const settings = await context.loadSettings();
+    assert.deepEqual([...settings.ignoredSoftware], []);
+    assert.deepEqual([...settings.ignoredMetadataKeys], []);
+});
+
+test('the old default is recognised regardless of entry order', async () => {
+    const context = loadContentSettings({ ignoredSoftware: LEGACY_VENDORS.slice().reverse() });
+    const settings = await context.loadSettings();
+    assert.deepEqual([...settings.ignoredSoftware], []);
+});
+
+test('a user-edited suppression list survives the migration', async () => {
+    const context = loadContentSettings({
+        ignoredSoftware: ['Adobe Photoshop', 'My Own Tool'],
+        ignoredMetadataKeys: ['XML:com.adobe.xmp', 'Software'],
+    });
+    const settings = await context.loadSettings();
+    assert.deepEqual([...settings.ignoredSoftware], ['Adobe Photoshop', 'My Own Tool']);
+    assert.deepEqual([...settings.ignoredMetadataKeys], ['XML:com.adobe.xmp', 'Software']);
+});
+
+test('migration does not modify the stored object', () => {
+    const context = loadContentSettings({});
+    const stored = { ignoredSoftware: LEGACY_VENDORS.slice(), ignoredMetadataKeys: LEGACY_KEYS.slice() };
+    const migrated = context.migrateLegacyDefaultSettings(stored);
+    assert.deepEqual([...migrated.ignoredSoftware], []);
+    assert.deepEqual([...stored.ignoredSoftware], LEGACY_VENDORS);
+});
+
+test('the options page shows an empty list after the migration', async () => {
+    const { context, elements } = loadOptionsPage({
+        ignoredSoftware: LEGACY_VENDORS.slice(),
+        ignoredMetadataKeys: LEGACY_KEYS.slice(),
+    });
+    await context.loadSettings();
+    assert.equal(elements.ignoredSoftware.value, '');
+    assert.equal(elements.ignoredMetadataKeys.value, '');
+});
+
+test('the options page keeps a user-edited list', async () => {
+    const { context, elements } = loadOptionsPage({
+        ignoredSoftware: ['My Own Tool'],
+        ignoredMetadataKeys: ['Software'],
+    });
+    await context.loadSettings();
+    assert.equal(elements.ignoredSoftware.value, 'My Own Tool');
+    assert.equal(elements.ignoredMetadataKeys.value, 'Software');
+});

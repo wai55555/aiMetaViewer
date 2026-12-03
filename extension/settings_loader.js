@@ -11,8 +11,11 @@ window.DEFAULT_SETTINGS = {
     showAnalyzingBadge: true,
     analyzeEverywhere: false,
     excludedSites: [],
-    ignoredMetadataKeys: ['XML:com.adobe.xmp'],
-    ignoredSoftware: ['Adobe Photoshop', 'Adobe ImageReady', 'Celsys Studio Tool', 'GIMP', 'Paint.NET'],
+    // ベンダー抑制の既定は持たない（REQ-2.1）。生成記録を持つ画像を
+    // 書き出したソフトで落とさないため、リストはユーザーが明示的に
+    // 追加したときだけ効く。
+    ignoredMetadataKeys: [],
+    ignoredSoftware: [],
     // ウィンドウ配置設定
     modalWidth: 600,
     modalHeight: 500,
@@ -37,6 +40,43 @@ window.DEFAULT_SETTINGS = {
 
 // 現在の設定（グローバル変数として公開）
 window.settings = { ...DEFAULT_SETTINGS };
+
+// 旧既定の抑制リスト。保存済み設定がこれと完全に一致する場合だけ、
+// 抑制なしの新しい既定へ移行する（ユーザーが編集したリストは触らない）。
+const LEGACY_DEFAULT_SUPPRESSION = Object.freeze({
+    ignoredMetadataKeys: Object.freeze(['XML:com.adobe.xmp']),
+    ignoredSoftware: Object.freeze([
+        'Adobe Photoshop', 'Adobe ImageReady', 'Celsys Studio Tool', 'GIMP', 'Paint.NET',
+    ]),
+});
+
+function sameStringSet(value, expected) {
+    if (!Array.isArray(value) || value.length !== expected.length) return false;
+    const remaining = value.slice();
+    for (const item of expected) {
+        const index = remaining.indexOf(item);
+        if (index < 0) return false;
+        remaining.splice(index, 1);
+    }
+    return remaining.length === 0;
+}
+
+/**
+ * 旧既定値のままの保存済み抑制リストを新しい既定（抑制なし）へ移行する。
+ * 保存済みオブジェクトは変更しない。
+ * @param {Object} stored - chrome.storage から読んだ設定
+ * @returns {Object} 移行後の設定
+ */
+window.migrateLegacyDefaultSettings = function (stored) {
+    if (!stored || typeof stored !== 'object' || Array.isArray(stored)) return stored;
+    let migrated = null;
+    for (const key of Object.keys(LEGACY_DEFAULT_SUPPRESSION)) {
+        if (!sameStringSet(stored[key], LEGACY_DEFAULT_SUPPRESSION[key])) continue;
+        if (!migrated) migrated = { ...stored };
+        migrated[key] = [];
+    }
+    return migrated || stored;
+};
 
 // 設定読込前・読込中・読込失敗時は診断出力を許可しない。
 let settingsLoadState = 'unknown';
@@ -187,7 +227,7 @@ window.loadSettings = async function () {
         if (!stored || typeof stored !== 'object' || Array.isArray(stored)) {
             throw new TypeError('Invalid settings storage result');
         }
-        window.settings = { ...DEFAULT_SETTINGS, ...stored }; // デフォルト値に保存済み値を上書き
+        window.settings = { ...DEFAULT_SETTINGS, ...window.migrateLegacyDefaultSettings(stored) }; // デフォルト値に保存済み値を上書き
         settingsLoadState = 'ready';
         return window.settings;
     } catch (e) {
