@@ -3647,16 +3647,28 @@ function videoSourceKey(value) {
     const md5 = text.match(/[0-9a-f]{32}/i);
     if (md5) return md5[0].toLowerCase();
     // クエリで動画が切り替わる URL（`/play.mp4?id=1`）があるため、クエリは
-    // 落とさない。再発行で変わる署名パラメータだけを取り除く。
+    // 落とさない。再発行で変わる署名だけを取り除く。
     let parsed;
     try {
         parsed = new URL(text);
     } catch (error) {
         return text;
     }
-    const signatureParameter = /^(?:expires?|exp|signature|sig|token|policy|key-pair-id|hash|e|st|auth|auth_key|x-amz-.+|x-goog-.+|response-content-.+)$/i;
+    // 署名と特定できる名前は値に関係なく落とす。
+    const signatureName = /^(?:expires?|policy|key-pair-id|signature|sig|hdnts|x-amz-.+|x-goog-.+|response-content-.+)$/i;
+    // 汎用名（`e` / `m` / `token` / `key` / `hash` 等）は動画を選ぶパラメータにも
+    // 使われるため、値が署名・有効期限の形をしているときだけ落とす。
+    const ambiguousName = /^(?:e|exp|expiry|t|ts|time|timestamp|m|s|st|token|key|hash|auth|auth_key|access_token)$/i;
+    const expiryValue = /^\d{10,13}$/;
+    const signatureValue = /^(?:[0-9a-f]{32,}|[A-Za-z0-9+/=_.~-]{24,})$/i;
     for (const name of [...parsed.searchParams.keys()]) {
-        if (signatureParameter.test(name)) parsed.searchParams.delete(name);
+        const value = parsed.searchParams.get(name) || '';
+        if (signatureName.test(name)) {
+            parsed.searchParams.delete(name);
+            continue;
+        }
+        if (!ambiguousName.test(name)) continue;
+        if (expiryValue.test(value) || signatureValue.test(value)) parsed.searchParams.delete(name);
     }
     parsed.hash = '';
     return parsed.toString();

@@ -13,6 +13,8 @@ const DEFAULT_SETTINGS = {
     excludedSites: [],
     // ベンダー抑制の既定は持たない（REQ-2.1）。ユーザーが明示的に追加した
     // ときだけ効かせる。
+    // settings_loader.js の DEFAULT_SETTINGS と同じ値にする（両方の既定が
+    // 食い違うと、初回起動とページ側で挙動が変わる）。
     ignoredMetadataKeys: [],
     ignoredSoftware: [],
     downloaderFolderMode: 'id_pageTitle',
@@ -39,6 +41,8 @@ const DEFAULT_SETTINGS = {
 
 // 旧既定の抑制リスト。保存済み設定がこれと完全に一致する場合だけ、
 // 抑制なしの新しい既定へ移行する（ユーザーが編集したリストは触らない）。
+// 同じ処理が settings_loader.js にもある（content script 側はこのページを
+// 読み込まないため）。どちらかを変えるときは必ず両方を揃えること。
 const LEGACY_DEFAULT_SUPPRESSION = Object.freeze({
     ignoredMetadataKeys: Object.freeze(['XML:com.adobe.xmp']),
     ignoredSoftware: Object.freeze([

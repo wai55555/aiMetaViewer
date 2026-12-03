@@ -41,10 +41,17 @@ function loadOptionsPage(stored) {
         ignoredSoftware: { value: '' },
         ignoredMetadataKeys: { value: '' },
     };
+    // Chrome の `chrome.storage.sync.get(defaults)` は既定を補完する。
+    // スタブも同じ挙動にしないと、初回起動（空ストレージ）の経路を検証できない。
+    const storageGet = async (defaults) => {
+        if (!defaults || typeof defaults !== 'object') return stored;
+        return { ...defaults, ...stored };
+    };
     const context = vm.createContext({
         console,
         setTimeout,
         clearTimeout,
+        confirm: () => true,
         document: {
             getElementById: id => elements[id] || null,
             querySelectorAll: () => [],
@@ -59,14 +66,19 @@ function loadOptionsPage(stored) {
                 onMessage: { addListener: () => {} },
                 lastError: null,
             },
-            storage: { sync: { get: async () => stored, set: () => {} } },
+            storage: {
+                sync: {
+                    get: storageGet,
+                    set: async (values) => { Object.assign(stored, values); },
+                },
+            },
             i18n: { getMessage: () => '' },
         },
     });
     context.window = context;
     vm.createContext(context);
     vm.runInContext(optionsSource, context, { filename: 'options.js' });
-    return { context, elements };
+    return { context, elements, stored };
 }
 
 test('the shipped defaults suppress no vendor and no metadata key', async () => {
@@ -130,4 +142,31 @@ test('the options page keeps a user-edited list', async () => {
     await context.loadSettings();
     assert.equal(elements.ignoredSoftware.value, 'My Own Tool');
     assert.equal(elements.ignoredMetadataKeys.value, 'Software');
+});
+
+test('the options page defaults suppress no vendor either', () => {
+    // 2 つの DEFAULT_SETTINGS は別ファイルにある。片方だけ戻る回帰を防ぐ。
+    const { context } = loadOptionsPage({});
+    // options.js の DEFAULT_SETTINGS はトップレベル const なので vm から読む。
+    const defaults = vm.runInContext('DEFAULT_SETTINGS', context);
+    assert.deepEqual([...defaults.ignoredSoftware], []);
+    assert.deepEqual([...defaults.ignoredMetadataKeys], []);
+});
+
+test('a first run (empty storage) shows empty suppression lists', async () => {
+    const { context, elements } = loadOptionsPage({});
+    await context.loadSettings();
+    assert.equal(elements.ignoredSoftware.value, '');
+    assert.equal(elements.ignoredMetadataKeys.value, '');
+});
+
+test('resetting the options page writes the empty defaults, not the old list', async () => {
+    const { context, stored } = loadOptionsPage({
+        ignoredSoftware: ['Adobe Photoshop'],
+        ignoredMetadataKeys: ['XML:com.adobe.xmp'],
+    });
+    await context.loadSettings();
+    await context.resetSettings();
+    assert.deepEqual([...stored.ignoredSoftware], []);
+    assert.deepEqual([...stored.ignoredMetadataKeys], []);
 });

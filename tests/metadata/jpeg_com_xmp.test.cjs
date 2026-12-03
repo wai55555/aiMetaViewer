@@ -78,7 +78,7 @@ test('JPEG EXIF parameters win over COM in both segment orders', () => {
     for (const jpeg of [makeJpeg([exif, com]), makeJpeg([com, exif])]) {
         const result = extract(context, jpeg);
         assert.equal(result.parserState, 'resolved');
-        assert.match(String(result.parameters || ''), /EXIF parameters/);
+        assert.equal(result.parameters, 'EXIF parameters\nSteps: 12, Seed: 3');
     }
 });
 

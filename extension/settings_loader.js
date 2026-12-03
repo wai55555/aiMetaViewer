@@ -43,6 +43,9 @@ window.settings = { ...DEFAULT_SETTINGS };
 
 // 旧既定の抑制リスト。保存済み設定がこれと完全に一致する場合だけ、
 // 抑制なしの新しい既定へ移行する（ユーザーが編集したリストは触らない）。
+// options.js は別ページでこのファイルを読み込まないため、同じ処理
+// （LEGACY_DEFAULT_SUPPRESSION / sameStringSet / migrateLegacyDefaultSettings）を
+// 持つ。どちらかを変えるときは必ず両方を揃えること。
 const LEGACY_DEFAULT_SUPPRESSION = Object.freeze({
     ignoredMetadataKeys: Object.freeze(['XML:com.adobe.xmp']),
     ignoredSoftware: Object.freeze([
