@@ -1534,6 +1534,12 @@ const PNG_INFO_PROBE_BYTES = 64;
 const PNG_INFO_PROBE_TIMEOUT_MS = 8000;
 const PNG_INFO_PROBE_CACHE_LIMIT = 512;
 const pngInfoProbeCache = new Map();
+// file:// は拡張子が実体を表す。PNG でないと分かるファイルは probe しない
+// （stealth は PNG 専用で、取得しても意味が無い。それ以上に、ローカルファイルの
+// 取得はブラウザ側で拒否されることがあり、その失敗がコンソールへ
+// "Not allowed to load local resource" として出る）。
+// ここで落とすのは probe だけで、メタデータ取得（バッジ）の経路には触れない。
+const NON_PNG_LOCAL_FILE = /\.(?:jpe?g|jfif|pjpeg|jpe|webp|gif|avif|bmp|dib|tiff?|heic|heif|svg|ico|mp4|m4v|mov|webm|mkv|ogv|mp3|wav|flac|pdf|txt|html?|json)$/i;
 
 /**
  * 先頭数十 bytes だけを読み、PNG の IHDR 情報を返す。
@@ -1547,12 +1553,25 @@ async function probePngInfo(imageUrl) {
     const cached = pngInfoProbeCache.get(imageUrl);
     if (cached) return cached;
 
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), PNG_INFO_PROBE_TIMEOUT_MS);
     // file:// はローカル読み出しなので Range に意味がなく、ヘッダを付けると
     // 取得そのものが失敗することがある。先頭 64 bytes だけ読んで cancel すれば
     // 通信量は HTTP の Range と同じ。
     const isLocalFileUrl = /^file:/i.test(imageUrl);
+    if (isLocalFileUrl) {
+        // 拡張子で PNG でないと分かるローカルファイルは、取得せずに「対象外」を返す。
+        let pathname = '';
+        try {
+            pathname = new URL(imageUrl).pathname;
+        } catch (error) {
+            pathname = '';
+        }
+        if (NON_PNG_LOCAL_FILE.test(pathname)) {
+            return rememberPngInfoProbe(imageUrl, { success: true, format: 'not-png' });
+        }
+    }
+
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), PNG_INFO_PROBE_TIMEOUT_MS);
     try {
         const response = await fetch(imageUrl, {
             redirect: 'follow',
@@ -1567,17 +1586,27 @@ async function probePngInfo(imageUrl) {
         const result = info
             ? { success: true, ...info }
             : { success: true, format: 'not-png' };
-        if (pngInfoProbeCache.size >= PNG_INFO_PROBE_CACHE_LIMIT) {
-            const oldest = pngInfoProbeCache.keys().next().value;
-            if (oldest !== undefined) pngInfoProbeCache.delete(oldest);
-        }
-        pngInfoProbeCache.set(imageUrl, result);
-        return result;
+        return rememberPngInfoProbe(imageUrl, result);
     } catch (error) {
         return { success: false, errorType: error?.name === 'AbortError' ? 'timeout' : 'unknown' };
     } finally {
         clearTimeout(timer);
     }
+}
+
+/**
+ * probe 結果を上限付きでキャッシュする。
+ * @param {string} imageUrl
+ * @param {Object} result
+ * @returns {Object} - 渡された result
+ */
+function rememberPngInfoProbe(imageUrl, result) {
+    if (pngInfoProbeCache.size >= PNG_INFO_PROBE_CACHE_LIMIT) {
+        const oldest = pngInfoProbeCache.keys().next().value;
+        if (oldest !== undefined) pngInfoProbeCache.delete(oldest);
+    }
+    pngInfoProbeCache.set(imageUrl, result);
+    return result;
 }
 
 /**

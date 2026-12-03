@@ -258,6 +258,35 @@ test('項目1c: the Dream record is interpreted by the record reader', () => {
 });
 
 // ---------------------------------------------------------------------------
+// 追加: ローカルファイルの PNG probe は拡張子で打ち切る（バッジ経路は不変）
+// ---------------------------------------------------------------------------
+
+test('the PNG header probe is not attempted for a local non-PNG file', async () => {
+    const { probePngInfo, fetches } = loadPngProbe();
+    const result = await probePngInfo('file:///C:/Users/y/Downloads/D5KRXNKS1H13FWP5WREVH3SMZ0.jfif');
+    assert.equal(result.format, 'not-png');
+    // 取得しないので、Chrome のローカル読込拒否メッセージも出ない。
+    assert.deepEqual(fetches, []);
+    // 2 回目はキャッシュから返る（同じ判定）。
+    const again = await probePngInfo('file:///C:/Users/y/Downloads/D5KRXNKS1H13FWP5WREVH3SMZ0.jfif');
+    assert.equal(again.format, 'not-png');
+    assert.deepEqual(fetches, []);
+});
+
+test('the PNG header probe still reads a local PNG', async () => {
+    const { probePngInfo, fetches } = loadPngProbe();
+    const result = await probePngInfo('file:///C:/Users/y/Downloads/stealth.png');
+    assert.equal(fetches.length, 1);
+    assert.equal(result.success, true);
+});
+
+test('the PNG header probe keeps HTTP URLs on the Range path', async () => {
+    const { probePngInfo, fetches } = loadPngProbe();
+    await probePngInfo('https://example.test/a.jfif');
+    assert.equal(fetches.length, 1, 'remote URLs are still probed (the server decides the type)');
+});
+
+// ---------------------------------------------------------------------------
 // 項目4: WebM の未完了時の状態
 // ---------------------------------------------------------------------------
 
@@ -640,6 +669,45 @@ function webmFile(tagEntries, options = {}) {
         ebmlElement('1a45dfa3', ebmlElement('4282', utf8('webm'))),
         Buffer.concat([ebmlId('18538067'), ebmlSize(declared), segmentPayload]),
     ]);
+}
+
+/**
+ * background.js の probePngInfo とその依存だけを切り出し、fetch を差し替えて読む。
+ * ローカル非PNGファイルで取得を試みないこと（＝拒否メッセージを出さないこと）を
+ * 実物のコードで検証するため。
+ */
+function loadPngProbe() {
+    const start = backgroundSource.indexOf('const PNG_INFO_PROBE_BYTES = 64;');
+    const end = backgroundSource.indexOf('/**\n * レスポンス先頭の必要 bytes だけを読み、残りは破棄する。', start);
+    if (start < 0 || end < 0) throw new Error('probePngInfo source not found');
+    const fetches = [];
+    const context = vm.createContext({
+        console,
+        Map,
+        Object,
+        Array,
+        String,
+        Number,
+        Boolean,
+        JSON,
+        RegExp,
+        Error,
+        URL,
+        AbortController,
+        setTimeout,
+        clearTimeout,
+        Response,
+        Uint8Array,
+        HTTP_PARTIAL_CONTENT_STATUS: 206,
+        parsePngIhdrInfo: () => null,
+        readHeadBytes: async () => new Uint8Array(0),
+        fetch: async url => {
+            fetches.push(url);
+            return { ok: true, status: 200, url };
+        },
+    });
+    vm.runInContext(backgroundSource.slice(start, end), context, { filename: 'png-probe.js' });
+    return { probePngInfo: vm.runInContext('probePngInfo', context), fetches };
 }
 
 /**
