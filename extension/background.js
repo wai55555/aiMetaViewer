@@ -455,9 +455,9 @@ class PersistentLRUCache {
                     });
                 }
                 if (metadata && typeof metadata === 'object') {
-                    if (cachedValue.animatedWebp === true) {
+                    if (typeof cachedValue.animatedWebp === 'boolean') {
                         Object.defineProperty(metadata, 'cacheEntryAnimatedWebp', {
-                            value: true,
+                            value: cachedValue.animatedWebp,
                             enumerable: false,
                             configurable: true,
                         });
@@ -517,14 +517,14 @@ class PersistentLRUCache {
             this.index.set(url, { t: Date.now(), s: size });
             this.totalBytes += size;
             const cacheValue = options.scannerVersion || options.parserVersion || options.videoParserVersion ||
-                options.parserState || options.animatedWebp === true || options.parserReason
+                options.parserState || typeof options.animatedWebp === 'boolean' || options.parserReason
                 ? {
                     [CACHE_ENTRY_MARKER]: true,
                     ...(options.scannerVersion ? { scannerVersion: options.scannerVersion } : {}),
                     ...(options.parserVersion ? { parserVersion: options.parserVersion } : {}),
                     ...(options.videoParserVersion ? { videoParserVersion: options.videoParserVersion } : {}),
                     ...(options.parserState ? { parserState: options.parserState } : {}),
-                    ...(options.animatedWebp === true ? { animatedWebp: true } : {}),
+                    ...(typeof options.animatedWebp === 'boolean' ? { animatedWebp: options.animatedWebp } : {}),
                     ...(options.parserReason ? { parserReason: options.parserReason } : {}),
                     metadata,
                 }
@@ -948,7 +948,9 @@ const HTTP_OK_STATUS = 200;
 const HTTP_PARTIAL_CONTENT_STATUS = 206;
 
 // --- 解析の集約予算 ---
-const PARSER_CACHE_VERSION = 'parser-v3';
+// アニメーション WebP のマーカーを持たない旧エントリを引き継がないよう、
+// キャッシュ形式を変えた時点で版を上げる。
+const PARSER_CACHE_VERSION = 'parser-v4';
 // PNGの単一ファイルサイズ上限は撤廃したままにする。制御対象は同時性である。
 // content script は複数frame・複数tabから要求を送るため、Service Worker が
 // 唯一の集約点となる。以下の上限は必ずここで適用する。
@@ -1942,6 +1944,32 @@ function applyMetadataDisplayGate(result) {
     if (result.stealth) downgraded.stealth = result.stealth;
     if (result.debug) downgraded.debug = result.debug;
     return downgraded;
+}
+
+/**
+ * キャッシュ済みの結果を、要求されたアニメーション WebP の指定で使い回せるか。
+ *
+ * キャッシュは URL だけをキーにしているため、`skipAnimatedWebp` の指定が
+ * 違う要求へ同じ結果を返さない。アニメーションかどうかの記録が無い旧エントリは
+ * 「不明」として取り直す（skip の指定を無視して表示してしまわない）。
+ *
+ * @param {Object} cachedMetadata - キャッシュから読んだメタデータ
+ * @param {boolean} skipAnimatedWebp - 今回の要求の指定
+ * @returns {{reuse:boolean, skip:boolean}} - reuse: 使い回す / skip: 空として打ち切る
+ */
+function resolveAnimatedWebpCacheUse(cachedMetadata, skipAnimatedWebp) {
+    if (!cachedMetadata || typeof cachedMetadata !== 'object') return { reuse: true, skip: false };
+    const state = cachedMetadata.cacheEntryAnimatedWebp;
+    const animatedState = typeof state === 'boolean' ? state : null;
+    if (skipAnimatedWebp !== true) {
+        // skip 用に作られた空の結果を、skip を要さない要求へ返さない。
+        return cachedMetadata.cacheEntryReason === 'animated-webp-skipped'
+            ? { reuse: false, skip: false }
+            : { reuse: true, skip: false };
+    }
+    if (animatedState === true) return { reuse: false, skip: true };
+    if (animatedState === null) return { reuse: false, skip: false };
+    return { reuse: true, skip: false };
 }
 
 function mergeWebpStreamMetadata(metadata, result) {
@@ -3470,11 +3498,8 @@ async function handleFetchImageMetadata(imageUrl) {
     debugLog({ category: 'cache', phase: 'background', event: 'cache-lookup', cacheState, urlId });
 
     if (cachedMetadata !== undefined) {
-        // アニメーション WebP は要求ごとの指定で扱いが変わる。キャッシュは
-        // どちらの指定で作られた結果かを持つので、指定が違えば使い回さない。
-        const cachedAnimated = cachedMetadata.cacheEntryAnimatedWebp === true;
-        const cachedSkipReason = cachedMetadata.cacheEntryReason === 'animated-webp-skipped';
-        if (skipAnimatedWebp && cachedAnimated) {
+        const cacheUse = resolveAnimatedWebpCacheUse(cachedMetadata, skipAnimatedWebp);
+        if (cacheUse.skip) {
             return {
                 success: true,
                 metadata: {},
@@ -3483,9 +3508,7 @@ async function handleFetchImageMetadata(imageUrl) {
                 cached: true,
             };
         }
-        if (!skipAnimatedWebp && cachedSkipReason) {
-            cachedMetadata = undefined;
-        }
+        if (!cacheUse.reuse) cachedMetadata = undefined;
     }
 
     if (cachedMetadata !== undefined) {
@@ -5203,6 +5226,8 @@ async function handleFetchImageMetadata(imageUrl) {
                             // 署名プローブで拾った候補は、キャッシュから返すときも
                             // 候補として扱う（2回目以降もバッジを出す）。
                             ...(stealthCandidate ? { parserState: STEALTH_CANDIDATE_STATE } : {}),
+                            // PNG なのでアニメーション WebP ではない。
+                            animatedWebp: false,
                         },
                     );
                 if (!isFileScheme && cacheResult && cacheResult.reason === 'size-limit') {
@@ -5251,6 +5276,7 @@ async function handleFetchImageMetadata(imageUrl) {
                     await metadataCache.set(imageUrl, {}, {
                         scannerVersion: PNG_SCANNER_CACHE_VERSION,
                         parserState: STEALTH_CANDIDATE_STATE,
+                        animatedWebp: false,
                     });
                     const candidateResult = isFileScheme
                         ? createFileResult({
@@ -5668,6 +5694,7 @@ async function handleFetchImageMetadata(imageUrl) {
                 if (metadata.metadataPartial !== true) {
                     await metadataCache.set(imageUrl, metadata, {
                         parserVersion: PARSER_CACHE_VERSION,
+                        animatedWebp: metadata.webpAnimated === true,
                     });
                 }
                 return createFileResult({

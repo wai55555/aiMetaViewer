@@ -48,6 +48,7 @@ function loadBackgroundGate() {
     return {
         hasDisplayableMetadata: context.hasDisplayableMetadata,
         applyMetadataDisplayGate: context.applyMetadataDisplayGate,
+        resolveAnimatedWebpCacheUse: context.resolveAnimatedWebpCacheUse,
     };
 }
 
@@ -482,3 +483,35 @@ function stealthPng(context, text, beforeIdat = []) {
 }
 
 void pngChunk;
+
+test('a cached entry without an animation marker is not reused for a skip request', () => {
+    const gate = loadBackgroundGate();
+    assert.equal(typeof gate.resolveAnimatedWebpCacheUse, 'function');
+    const use = gate.resolveAnimatedWebpCacheUse;
+    // マーカーの無い旧エントリは「不明」なので取り直す（表示してしまわない）。
+    assert.deepEqual({ ...use({}, true) }, { reuse: false, skip: false });
+    assert.deepEqual({ ...use({ cacheEntryAnimatedWebp: null }, true) }, { reuse: false, skip: false });
+    // アニメーションと分かっている結果は skip で打ち切る。
+    assert.deepEqual({ ...use({ cacheEntryAnimatedWebp: true }, true) }, { reuse: false, skip: true });
+    // 静止画と分かっている結果は使い回す。
+    assert.deepEqual({ ...use({ cacheEntryAnimatedWebp: false }, true) }, { reuse: true, skip: false });
+    // skip を要さない要求は、skip 用に作られた空エントリを使い回さない。
+    assert.deepEqual(
+        { ...use({ cacheEntryAnimatedWebp: true, cacheEntryReason: 'animated-webp-skipped' }, false) },
+        { reuse: false, skip: false }
+    );
+    assert.deepEqual({ ...use({ cacheEntryAnimatedWebp: true }, false) }, { reuse: true, skip: false });
+});
+
+test('blank carrier values do not suppress the pixel scan or show a badge', () => {
+    for (const value of ['', '   ', '\n\t ', [], {}]) {
+        const metadata = { parameters: value };
+        assert.equal(classifier.hasDisplaySignal(metadata), false, `no display signal for ${JSON.stringify(value)}`);
+        assert.equal(classifier.hasStealthGenerationCarrier(metadata), false, `no suppression for ${JSON.stringify(value)}`);
+        const entries = classifier.classifyMetadata(metadata).entries;
+        assert.equal(entries[0].reason, 'empty', `classified as empty for ${JSON.stringify(value)}`);
+    }
+    // 中身のある担体は従来どおり。
+    assert.equal(classifier.hasDisplaySignal({ parameters: 'a prompt\nSteps: 20' }), true);
+    assert.equal(classifier.hasStealthGenerationCarrier({ parameters: 'a prompt\nSteps: 20' }), true);
+});

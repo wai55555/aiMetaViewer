@@ -93,7 +93,7 @@ function loadCache() {
         clearTimeout: () => {},
         CACHE_ENTRY_MARKER: 'aiMetaViewerCacheEntry',
         PNG_SCANNER_CACHE_VERSION: 'png-scanner-v6',
-        PARSER_CACHE_VERSION: 'parser-v3',
+        PARSER_CACHE_VERSION: 'parser-v4',
         VIDEO_PARSER_CACHE_VERSION: 'video-parser-v3',
         STEALTH_CANDIDATE_STATE: 'stealth-candidate',
         debugLog: () => {},
@@ -213,7 +213,7 @@ test('項目1d: the scan list treats a candidate as present, not as confirmed-em
 test('項目2 / 2b: cache versions are bumped for the new gate rules', () => {
     assert.match(backgroundSource, /const VIDEO_PARSER_CACHE_VERSION = 'video-parser-v3';/);
     assert.match(backgroundSource, /const PNG_SCANNER_CACHE_VERSION = 'png-scanner-v6';/);
-    assert.match(backgroundSource, /const PARSER_CACHE_VERSION = 'parser-v3';/);
+    assert.match(backgroundSource, /const PARSER_CACHE_VERSION = 'parser-v4';/);
 });
 
 test('項目2: an entry saved by the old version is not reused', async () => {

@@ -55,7 +55,7 @@ function createCache(limit = 4) {
         clearTimeout: () => {},
         CACHE_ENTRY_MARKER: 'aiMetaViewerCacheEntry',
         PNG_SCANNER_CACHE_VERSION: 'png-scanner-v6',
-        PARSER_CACHE_VERSION: 'parser-v3',
+        PARSER_CACHE_VERSION: 'parser-v4',
         debugLog: () => {},
         browserAPI: { storage: { local: storage } },
     });

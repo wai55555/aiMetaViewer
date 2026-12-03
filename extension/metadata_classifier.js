@@ -295,6 +295,19 @@
     }
 
     /**
+     * 値が実質的に空か（空白のみの文字列、空配列、空オブジェクト）。
+     * @param {*} value
+     * @returns {boolean}
+     */
+    function isBlankValue(value) {
+        if (value == null) return true;
+        if (typeof value === 'string') return value.trim() === '';
+        if (Array.isArray(value)) return value.length === 0;
+        if (typeof value === 'object') return Object.keys(value).length === 0;
+        return false;
+    }
+
+    /**
      * 1件のエントリを分類する（純関数）。
      * @param {string} key - 抽出キー（`Video Tag: ...` を含む）
      * @param {*} value - 抽出値
@@ -318,9 +331,9 @@
             return entry(CATEGORY.PROVENANCE, 'uninterpreted-video-tag');
         }
         if (NON_DATA_KEYS.has(normalized)) return entry(CATEGORY.PROVENANCE, 'extraction-bookkeeping');
-        // 空のエントリは記録ではない（空の parameters でバッジを出さない）。
-        if (value == null || value === '' ||
-            (typeof value === 'object' && !Array.isArray(value) && Object.keys(value).length === 0)) {
+        // 空のエントリは記録ではない（空の parameters でバッジを出さず、
+        // 画素 LSB の走査も止めない）。空白だけの文字列と空配列も空として扱う。
+        if (isBlankValue(value)) {
             return entry(CATEGORY.PROVENANCE, 'empty');
         }
 
