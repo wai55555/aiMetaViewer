@@ -566,9 +566,11 @@
             const payloadStart = offset + 8;
             if (type === CHUNK_IDAT) {
                 const available = Math.min(size, Math.max(0, bytes.length - payloadStart));
-                if (available > 0) {
-                    parts.push(bytes.subarray(payloadStart, payloadStart + available));
-                    collected += available;
+                const remaining = PROBE_MAX_COMPRESSED_BYTES - collected;
+                const take = Math.max(0, Math.min(available, remaining));
+                if (take > 0) {
+                    parts.push(bytes.subarray(payloadStart, payloadStart + take));
+                    collected += take;
                 }
                 // ヘッドが IDAT の途中で切れている場合は、そこまでで判定する。
                 if (available < size) break;
@@ -584,22 +586,45 @@
     }
 
     /**
-     * IDAT の先頭を、必要な行数分だけ展開する。
+     * IDAT の先頭を、必要な行と必要なピクセル分だけ展開する。
+     *
+     * 展開結果は行ごとに先頭 `neededBytes` バイトだけを保持する。フィルタの
+     * 左・上・左上はすべて同じ行内の前方バイト（または前の行の同じ位置）を
+     * 参照するため、行頭のこの範囲だけでフィルタ解除できる。幅の広い画像でも
+     * 保持する量とフィルタ解除のループが先頭ピクセル分に収まる。
+     *
      * @param {Array<Uint8Array>} parts
-     * @param {number} targetBytes
-     * @returns {Uint8Array|null} - 足りなければ null（判定不能）
+     * @param {number} scanlineLength - フィルタ種別バイトを含む1行の長さ
+     * @param {number} neededBytes - 1行あたりに残すピクセル列のバイト数
+     * @param {number} rowsNeeded - 必要な行数
+     * @returns {{data:Uint8Array, neededBytes:number}|null} - 足りなければ null
      */
-    function inflatePrefixRows(parts, targetBytes) {
-        if (!hasPako() || targetBytes <= 0) return null;
-        const output = new Uint8Array(targetBytes);
-        let written = 0;
+    function inflatePrefixRows(parts, scanlineLength, neededBytes, rowsNeeded) {
+        if (!hasPako() || scanlineLength <= 0 || neededBytes <= 0 || rowsNeeded <= 0) return null;
+        const targetBytes = scanlineLength * rowsNeeded;
+        // 各行はフィルタ種別バイト + 必要なピクセル列だけを残す。
+        const keptRowLength = neededBytes + 1;
+        const output = new Uint8Array(keptRowLength * rowsNeeded);
+        let position = 0;
         const inflator = new globalObject.pako.Inflate({ chunkSize: PROBE_INFLATE_CHUNK_SIZE });
         inflator.onData = (chunk) => {
-            if (written >= targetBytes) return;
+            if (position >= targetBytes) return;
             const part = chunk instanceof Uint8Array ? chunk : new Uint8Array(chunk);
-            const take = Math.min(part.length, targetBytes - written);
-            output.set(part.subarray(0, take), written);
-            written += take;
+            let offset = 0;
+            while (offset < part.length && position < targetBytes) {
+                const row = Math.floor(position / scanlineLength);
+                const column = position % scanlineLength;
+                const take = Math.min(part.length - offset, scanlineLength - column, targetBytes - position);
+                if (column < keptRowLength) {
+                    const copyLength = Math.min(take, keptRowLength - column);
+                    output.set(
+                        part.subarray(offset, offset + copyLength),
+                        row * keptRowLength + column,
+                    );
+                }
+                position += take;
+                offset += take;
+            }
         };
         for (const part of parts) {
             for (let offset = 0; offset < part.length; offset += PROBE_INFLATE_SLICE_BYTES) {
@@ -607,13 +632,13 @@
                 try {
                     inflator.push(slice, false);
                 } catch (_) {
-                    return written >= targetBytes ? output : null;
+                    return position >= targetBytes ? { data: output, neededBytes: keptRowLength } : null;
                 }
-                if (inflator.err) return written >= targetBytes ? output : null;
-                if (written >= targetBytes) return output;
+                if (inflator.err) return position >= targetBytes ? { data: output, neededBytes: keptRowLength } : null;
+                if (position >= targetBytes) return { data: output, neededBytes: keptRowLength };
             }
         }
-        return written >= targetBytes ? output : null;
+        return position >= targetBytes ? { data: output, neededBytes: keptRowLength } : null;
     }
 
     /**
@@ -623,15 +648,14 @@
      * @param {number} rows
      * @returns {Array<Uint8Array>|null}
      */
-    function unfilterPrefixRows(decoded, layout, rows) {
-        const rowBytes = layout.rowBytes;
+    function unfilterPrefixRows(decoded, layout, rows, rowLength = null) {
+        const rowBytes = rowLength == null ? layout.rowBytes : rowLength;
         const bpp = layout.bytesPerPixel;
-        const scanlineLength = rowBytes + 1;
-        if (decoded.length < rows * scanlineLength) return null;
+        if (decoded.length < rows * rowBytes) return null;
         const result = [];
         let previous = new Uint8Array(rowBytes);
         for (let y = 0; y < rows; y += 1) {
-            const start = y * scanlineLength;
+            const start = y * rowBytes;
             const filterType = decoded[start];
             if (!PNG_FILTER_TYPES.includes(filterType)) return null;
             const current = new Uint8Array(rowBytes);
@@ -661,7 +685,8 @@
      * 妥当性だけを見る。判定できない場合は null を返し、呼び出し側は何もしない
      * （UI に痕跡を残さない）。
      *
-     * 対象は alpha を持つ非インターレース PNG に限る（抽出側の対応範囲に合わせる）。
+     * 対象は非インターレース PNG で、抽出側が読めるレイアウト（alpha 付き、または
+     * RGB 8bit）に限る。
      *
      * @param {ArrayBuffer|Uint8Array} input - 取得済みのヘッド範囲
      * @returns {{matched:boolean, signature:string, compressed:boolean, bitLength:number}|null}
@@ -685,7 +710,11 @@
         const colorType = bytes[ihdr + 9];
         const interlace = bytes[ihdr + 12];
         if (interlace !== 0) return null;
-        if (colorType !== 4 && colorType !== 6) return null;
+        // 抽出側（LAYOUTS）が読めるレイアウトだけを対象にする。alpha 付きは
+        // 8/16bit、RGB は 8bit の 2:8。
+        const colorEligible = colorType === 4 || colorType === 6 ||
+            (colorType === 2 && bitDepth === 8);
+        if (!colorEligible) return null;
         if (width === 0 || height === 0 || width > MAX_PNG_DIMENSION || height > MAX_PNG_DIMENSION) return null;
         const layoutBase = LAYOUTS[`${colorType}:${bitDepth}`];
         if (!layoutBase) return null;
@@ -696,39 +725,78 @@
 
         const parts = collectIdatPrefixParts(bytes);
         if (parts.length === 0) return null;
+        // 署名と長さフィールドに必要なのは各列の先頭ピクセルだけ。行あたりの
+        // 展開・フィルタ解除をここまでに抑える。
+        const pixelsNeeded = Math.min(
+            width,
+            Math.floor((STEALTH_HEADER_BITS - 1) / Math.max(height, 1)) + 1
+        );
+        const neededBytes = Math.max(1, pixelsNeeded * layoutBase.pixelStride);
         const rowsNeeded = Math.min(height, MAX_STEALTH_HEADER_ROWS, STEALTH_HEADER_BITS);
-        const decoded = inflatePrefixRows(parts, rowsNeeded * (rowBytes + 1));
+        const scanlineLength = rowBytes + 1;
+        const decoded = inflatePrefixRows(parts, scanlineLength, neededBytes, rowsNeeded);
         if (!decoded) return null;
-        const rows = unfilterPrefixRows(decoded, layout, rowsNeeded);
+        const rows = unfilterPrefixRows(decoded.data, layout, rowsNeeded, decoded.neededBytes);
         if (!rows) return null;
 
-        const header = new Uint8Array(Math.ceil(STEALTH_HEADER_BITS / 8));
-        const alphaOffset = layout.offsets[layout.offsets.length - 1];
-        const stride = layout.pixelStride;
-        for (let bit = 0; bit < STEALTH_HEADER_BITS; bit += 1) {
-            const y = bit % height;
-            const x = Math.floor(bit / height);
-            if (y >= rows.length || x >= width) return null;
-            const value = rows[y][x * stride + alphaOffset] & 1;
-            if (value) header[bit >>> 3] |= 1 << (7 - (bit & 7));
+        for (const mode of layoutBase.candidates) {
+            const header = readProbeHeader(rows, layout, width, height, mode, decoded.neededBytes);
+            if (!header) return null;
+            const signature = ascii(header.subarray(0, STEALTH_SIGNATURE_BITS / 8));
+            const signatureInfo = STEALTH_SIGNATURES[signature];
+            if (!signatureInfo || signatureInfo.mode !== mode) continue;
+            const bitLength = readUint32(header, STEALTH_SIGNATURE_BITS / 8);
+            // 長さフィールドの妥当性（バイト境界・上限・画素範囲）。
+            // 長さ 0 の署名一致は中身が無いので候補にしない（バッジの偽陽性を避ける）。
+            if ((bitLength & 7) !== 0) continue;
+            if (bitLength === 0) continue;
+            const byteLimit = signatureInfo.compressed ? MAX_STEALTH_COMPRESSED_BYTES : MAX_STEALTH_METADATA_BYTES;
+            if (bitLength > byteLimit * 8) continue;
+            if (STEALTH_HEADER_BITS + bitLength > width * height) continue;
+            return {
+                matched: true,
+                signature,
+                compressed: signatureInfo.compressed,
+                bitLength,
+            };
         }
-        const signature = ascii(header.subarray(0, STEALTH_SIGNATURE_BITS / 8));
-        const signatureInfo = STEALTH_SIGNATURES[signature];
-        if (!signatureInfo || signatureInfo.mode !== 'Alpha') return null;
-        const bitLength = readUint32(header, STEALTH_SIGNATURE_BITS / 8);
-        // 長さフィールドの妥当性（バイト境界・上限・画素範囲）。
-        // 長さ 0 の署名一致は中身が無いので候補にしない（バッジの偽陽性を避ける）。
-        if ((bitLength & 7) !== 0) return null;
-        if (bitLength === 0) return null;
-        const byteLimit = signatureInfo.compressed ? MAX_STEALTH_COMPRESSED_BYTES : MAX_STEALTH_METADATA_BYTES;
-        if (bitLength > byteLimit * 8) return null;
-        if (STEALTH_HEADER_BITS + bitLength > width * height) return null;
-        return {
-            matched: true,
-            signature,
-            compressed: signatureInfo.compressed,
-            bitLength,
-        };
+        return null;
+    }
+
+    /**
+     * 署名ヘッダのビットを、保持している行頭ピクセルから読む。
+     * @param {Array<Uint8Array>} rows - フィルタ解除済みの行頭
+     * @param {Object} layout
+     * @param {number} width
+     * @param {number} height
+     * @param {string} mode - 'Alpha' | 'RGB'
+     * @param {number} rowLength
+     * @returns {Uint8Array|null}
+     */
+    function readProbeHeader(rows, layout, width, height, mode, rowLength) {
+        const header = new Uint8Array(Math.ceil(STEALTH_HEADER_BITS / 8));
+        const stride = layout.pixelStride;
+        const alphaOffset = layout.offsets[layout.offsets.length - 1];
+        for (let bit = 0; bit < STEALTH_HEADER_BITS; bit += 1) {
+            let x;
+            let y;
+            let channelOffset;
+            if (mode === 'RGB') {
+                const pixelIndex = Math.floor(bit / 3);
+                channelOffset = layout.offsets[bit % 3];
+                x = Math.floor(pixelIndex / height);
+                y = pixelIndex % height;
+            } else {
+                channelOffset = alphaOffset;
+                x = Math.floor(bit / height);
+                y = bit % height;
+            }
+            if (y >= rows.length || x >= width) return null;
+            const index = x * stride + channelOffset;
+            if (index >= rowLength) return null;
+            if (rows[y][index] & 1) header[bit >>> 3] |= 1 << (7 - (bit & 7));
+        }
+        return header;
     }
 
     function decodeStealthCandidate(candidate, collector, offset) {
@@ -1931,7 +1999,9 @@
             const result = this.makeResultInternal();
             // オンデマンド判定では、通常メタデータがあっても検出結果を
             // metadata とは別枠で返す（metadata の上書きはしない）。
-            if (!this.debugEnabled && this.forceStealth && this.stealthInfo) {
+            // 明示走査の結果は、デバッグ表示が有効でも必ず返す。呼び出し側は
+            // result.stealth だけを転送するため、ここで落とすと結果が消える。
+            if (this.forceStealth && this.stealthInfo) {
                 result.stealth = this.stealthInfo;
             }
             if (!this.debugEnabled) return result;

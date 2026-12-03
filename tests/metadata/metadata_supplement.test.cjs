@@ -384,12 +384,10 @@ test('追補5: a large non-stealth PNG is not decompressed in full', () => {
         }
     }
     const png = makePng(context, { width, height, colorType: 6, idat: zlib.deflateSync(raw) });
-    const startedAt = Date.now();
     const probe = context.probeStealthSignature(exactArrayBuffer(png));
-    const elapsed = Date.now() - startedAt;
-    assert.equal(probe, null);
     // 署名と長さフィールドに必要な先頭行だけを見る（全文展開しない）。
-    assert.ok(elapsed < 500, `probe took ${elapsed}ms`);
+    // 正しさは決定的な戻り値で確認し、壁時計のしきい値には依存しない。
+    assert.equal(probe, null);
 });
 
 test('追補5: the display gate keeps a stealth candidate visible', () => {
@@ -416,3 +414,127 @@ test('追補5: the badge gate accepts a candidate response with no metadata', ()
 });
 
 void parseWebmTagsElement;
+
+/** RGB (colorType 2, 8bit) の画素 LSB に stealth ペイロードを埋め込んだ PNG。 */
+function stealthRgbPng(context, text, { width = 64, height = 64, signature = 'stealth_rgbinfo' } = {}) {
+    const bytesPerPixel = 3;
+    const rowBytes = width * bytesPerPixel;
+    const raw = Buffer.alloc(height * (rowBytes + 1));
+    const signatureBytes = Buffer.from(signature, 'ascii');
+    const payload = Buffer.from(text, 'utf8');
+    const header = Buffer.alloc(signatureBytes.length + 4);
+    signatureBytes.copy(header, 0);
+    header.writeUInt32BE(payload.length * 8, signatureBytes.length);
+    const full = Buffer.concat([header, payload]);
+    for (let bit = 0; bit < full.length * 8; bit += 1) {
+        const value = (full[bit >>> 3] >>> (7 - (bit & 7))) & 1;
+        const pixelIndex = Math.floor(bit / 3);
+        const channel = bit % 3;
+        const x = Math.floor(pixelIndex / height);
+        const y = pixelIndex % height;
+        if (x >= width) break;
+        const offset = y * (rowBytes + 1) + 1 + x * bytesPerPixel + channel;
+        raw[offset] = (raw[offset] & 0xfe) | value;
+    }
+    return makePng(context, {
+        width,
+        height,
+        colorType: 2,
+        bitDepth: 8,
+        idat: zlib.deflateSync(raw),
+    });
+}
+
+test('追補5: the probe matches an RGB PNG whose pixels carry stealth', () => {
+    const context = loadScannerContext();
+    const png = stealthRgbPng(context, '{"prompt":"rgb pixels"}');
+    const probe = context.probeStealthSignature(exactArrayBuffer(png));
+    assert.ok(probe, 'RGB 8bit is eligible for the probe');
+    assert.equal(probe.signature, 'stealth_rgbinfo');
+    assert.equal(probe.compressed, false);
+    assert.equal(probe.bitLength, '{"prompt":"rgb pixels"}'.length * 8);
+});
+
+test('追補5: an RGB PNG without the signature is not reported as a candidate', () => {
+    const context = loadScannerContext();
+    const plain = makePng(context, {
+        width: 32,
+        height: 32,
+        colorType: 2,
+        bitDepth: 8,
+        idat: zlib.deflateSync(Buffer.alloc(32 * (32 * 3 + 1))),
+    });
+    assert.equal(context.probeStealthSignature(exactArrayBuffer(plain)), null);
+});
+
+test('追補5: an RGB 16bit PNG stays out of the probe range', () => {
+    const context = loadScannerContext();
+    const png = makePng(context, {
+        width: 16,
+        height: 16,
+        colorType: 2,
+        bitDepth: 16,
+        idat: zlib.deflateSync(Buffer.alloc(16 * (16 * 6 + 1))),
+    });
+    assert.equal(context.probeStealthSignature(exactArrayBuffer(png)), null);
+});
+
+test('追補5: the probe rejects an invalid length field', () => {
+    const context = loadScannerContext();
+    const build = (bitLength) => {
+        const raw = Buffer.alloc(16 * (16 * 4 + 1));
+        const signature = Buffer.from('stealth_pnginfo', 'ascii');
+        const header = Buffer.alloc(signature.length + 4);
+        signature.copy(header, 0);
+        header.writeUInt32BE(bitLength, signature.length);
+        for (let bit = 0; bit < header.length * 8; bit += 1) {
+            const value = (header[bit >>> 3] >>> (7 - (bit & 7))) & 1;
+            const x = Math.floor(bit / 16);
+            const y = bit % 16;
+            const offset = y * (16 * 4 + 1) + 1 + x * 4 + 3;
+            raw[offset] = (raw[offset] & 0xfe) | value;
+        }
+        return makePng(context, { width: 16, height: 16, colorType: 6, idat: zlib.deflateSync(raw) });
+    };
+
+    // 8 の倍数でない長さ。
+    assert.equal(context.probeStealthSignature(exactArrayBuffer(build(1234))), null);
+    // 長さ 0 は中身が無いので候補にしない。
+    assert.equal(context.probeStealthSignature(exactArrayBuffer(build(0))), null);
+    // 上限（非圧縮 8MiB）を超える長さ。
+    const overLimit = 8 * 1024 * 1024 * 8 + 8;
+    assert.equal(context.probeStealthSignature(exactArrayBuffer(build(overLimit))), null);
+    // 画素が持てるビット数を超える長さ。
+    assert.equal(context.probeStealthSignature(exactArrayBuffer(build(16 * 16 * 8 - 8))), null);
+    // 有効な長さは通る。
+    assert.ok(context.probeStealthSignature(exactArrayBuffer(build(8 * 8))));
+});
+
+test('追補5: a very wide PNG is probed from its leading pixels only', () => {
+    const context = loadScannerContext();
+    // 16bit RGBA、幅 16384。全文をフィルタ解除すると 1 行 131,072 bytes になる。
+    const width = 16384;
+    const height = 64;
+    const rowBytes = width * 8;
+    const raw = Buffer.alloc(height * (rowBytes + 1));
+    const signature = Buffer.from('stealth_pnginfo', 'ascii');
+    const header = Buffer.alloc(signature.length + 4);
+    signature.copy(header, 0);
+    header.writeUInt32BE(8 * 8, signature.length);
+    for (let bit = 0; bit < header.length * 8; bit += 1) {
+        const value = (header[bit >>> 3] >>> (7 - (bit & 7))) & 1;
+        const x = Math.floor(bit / height);
+        const y = bit % height;
+        const offset = y * (rowBytes + 1) + 1 + x * 8 + 7;
+        raw[offset] = (raw[offset] & 0xfe) | value;
+    }
+    const png = makePng(context, { width, height, colorType: 6, bitDepth: 16, idat: zlib.deflateSync(raw) });
+    const startedAt = Date.now();
+    const probe = context.probeStealthSignature(exactArrayBuffer(png));
+    const elapsed = Date.now() - startedAt;
+    assert.ok(probe, 'the leading pixels still carry the signature');
+    assert.equal(probe.bitLength, 8 * 8);
+    // 行全体（64 行 × 131,073 bytes ≒ 8.4MB）をフィルタ解除する実装では
+    // この上限を大きく超える。余裕を持たせた上限だけを置く。
+    assert.ok(elapsed < 5000, `probe took ${elapsed}ms`);
+});

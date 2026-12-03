@@ -190,21 +190,21 @@ function makeAvifWithExif(tiff) {
 test('TIFF EXIF follows real IFD entries and respects both byte orders', () => {
     const context = parserContext();
     for (const littleEndian of [true, false]) {
-        const tiff = makeTiff({ littleEndian, description: 'a quiet forest', userComment: '{"workflow":"comfy"}' });
+        const tiff = makeTiff({ littleEndian, description: 'a quiet forest', userComment: '{"prompt":"a cat","steps":20}' });
         const metadata = context.extractExifPayload(tiff, { declaredLength: tiff.length });
         assert.equal(metadata.parserState, 'resolved');
         assert.equal(metadata.Description, 'a quiet forest');
-        assert.equal(metadata.parameters, '{"workflow":"comfy"}');
+        assert.equal(metadata.parameters, '{"prompt":"a cat","steps":20}');
     }
 });
 
 test('TIFF IFD-typed pointers reach nested EXIF directories', () => {
     const context = parserContext();
     const metadata = context.extractExifPayload(
-        makeTiff({ userComment: '{"workflow":"ifd-pointer"}', pointerType: 13 }),
+        makeTiff({ userComment: '{"prompt":"ifd-pointer","steps":20}', pointerType: 13 }),
     );
     assert.equal(metadata.parserState, 'resolved');
-    assert.equal(metadata.parameters, '{"workflow":"ifd-pointer"}');
+    assert.equal(metadata.parameters, '{"prompt":"ifd-pointer","steps":20}');
 });
 
 test('bytes that resemble EXIF tags outside an IFD are ignored', () => {
@@ -472,4 +472,41 @@ test('an animated WebP stops as soon as VP8X says so, when the option is set', (
     const streamed = scanner.finish({ inputComplete: true });
     assert.equal(streamed.state, 'unsupported-format');
     assert.equal(streamed.complete, true);
+});
+
+test('a next-IFD pointer inside the TIFF header is treated as invalid', () => {
+    // IFD0 は 1 エントリ（Software）だけを持ち、次IFDポインタがヘッダ内部（4）を指す。
+    const littleEndian = true;
+    const valueOffset = 8 + 2 + 12 + 4;
+    const software = Buffer.from('ComfyUI\0', 'utf8');
+    const buffer = Buffer.alloc(valueOffset + software.length);
+    buffer.write('II', 0, 'ascii');
+    write16(buffer, 2, 42, littleEndian);
+    write32(buffer, 4, 8, littleEndian);
+    write16(buffer, 8, 1, littleEndian);
+    write16(buffer, 10, 0x0131, littleEndian);   // Software
+    write16(buffer, 12, 2, littleEndian);        // ASCII
+    write32(buffer, 14, software.length, littleEndian);
+    write32(buffer, 18, valueOffset, littleEndian);
+    write32(buffer, 22, 4, littleEndian);        // next IFD -> TIFF ヘッダ内部
+    software.copy(buffer, valueOffset);
+
+    const context = parserContext();
+    // 読めたタグはそのまま返す（サブIFDポインタと同じ扱い）。壊れたポインタを
+    // IFD エントリとして読みにいかないことだけを固定する。
+    const withSoftware = context.extractExifPayload(buffer, { declaredLength: buffer.length });
+    assert.equal(withSoftware.Software, 'ComfyUI');
+    assert.equal(withSoftware.parserState, 'resolved');
+    assert.equal(withSoftware.metadataPartial, undefined);
+
+    // 他に何も読めない場合は「メタデータなし確定」にしない。
+    const empty = Buffer.alloc(26);
+    empty.write('II', 0, 'ascii');
+    write16(empty, 2, 42, littleEndian);
+    write32(empty, 4, 8, littleEndian);
+    write16(empty, 8, 0, littleEndian);
+    write32(empty, 10, 4, littleEndian);
+    const result = context.extractExifPayload(empty, { declaredLength: empty.length });
+    assert.equal(result.parserState, 'invalid');
+    assert.equal(result.parserReason, 'invalid-ifd-pointer-range');
 });

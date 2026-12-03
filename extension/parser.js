@@ -280,6 +280,46 @@ function getExifTypeSize(type) {
  * TIFF/EXIFのIFD構造から生成情報に使われるタグだけを取得する。
  * `data` はEXIF領域の先頭prefixでもよく、未読範囲に対象値があればunresolvedを返す。
  */
+/**
+ * 自由記述が生成記録の様式に当たるか。
+ *
+ * EXIF の UserComment は誰でも書ける自由記述なので、内容を見ずに
+ * `parameters` へ入れると「家族写真」のような一文でバッジが出る。
+ * 分類器（metadata_classifier.js）があればその判定をそのまま使う。
+ *
+ * @param {string} text
+ * @returns {boolean}
+ */
+function looksLikeGenerationRecord(text) {
+  if (typeof text !== 'string' || !text.trim()) return false;
+  const classifier = typeof globalThis !== 'undefined' ? globalThis.MetadataClassifier : undefined;
+  if (classifier && typeof classifier.hasGenerationText === 'function') {
+    try {
+      return classifier.hasGenerationText(text) === true;
+    } catch (_) {
+      // 分類器が読めない場合は下の控えめな形判定へ落とす。
+    }
+  }
+  const value = text.trim();
+  if (/^[{[]/.test(value)) {
+    // 分類器と同じ規則: 強い固有キーは単独で昇格し、弱いキーは 2 つ以上。
+    if (/"class_type"|"widgets_values"|"nodes"|"links"|"v4_prompt"|"v4_negative_prompt"|"uc"|"sui_image_params"|"invokeai_metadata"|"sd-metadata"|"sd_metadata"|"generation_data"|"generationData"|"Dream"/i.test(value)) {
+      return true;
+    }
+    const weak = ['prompt', 'negativePrompt', 'negative_prompt', 'seed', 'steps', 'sampler', 'samplerName', 'sampler_name', 'cfg', 'cfgScale', 'cfg_scale', 'model', 'scheduler', 'guidance'];
+    let matches = 0;
+    for (const key of weak) {
+      const pattern = new RegExp(`"${key}"\\s*:`, 'i');
+      if (!pattern.test(value)) continue;
+      matches += 1;
+      if (matches >= 2) return true;
+    }
+    return false;
+  }
+  return /(?:^|\n)[ \t]*(?:Negative prompt:|Steps:[ \t]*\d)/i.test(value) ||
+    /Job ID:|\s--(?:ar|v|seed|stylize|chaos|quality|no|sref|cref|profile|style|weird|tile)\b/i.test(value);
+}
+
 function extractExifMetadata(dataValue, options = {}) {
   const data = dataValue instanceof Uint8Array
     ? dataValue
@@ -418,7 +458,9 @@ function extractExifMetadata(dataValue, options = {}) {
             if (description) metadata.Description = description;
           } else if (tag === 0x9286) {
             const comment = parseExifUserComment(value.bytes, isLittleEndian);
-            if (comment) metadata.parameters = comment;
+            // UserComment は文字コード違いの自由記述でもある。生成記録の様式に
+            // 当たるものだけを parameters（生成情報の担体）へ入れる。
+            if (comment && looksLikeGenerationRecord(comment)) metadata.parameters = comment;
           } else {
             let softwareEnd = value.bytes.length;
             while (softwareEnd > 0 && value.bytes[softwareEnd - 1] === 0) softwareEnd -= 1;
@@ -457,8 +499,16 @@ function extractExifMetadata(dataValue, options = {}) {
 
     const nextIfdOffset = readTiffUint32(data, ifdStart + 2 + entryCount * 12, isLittleEndian);
     if (nextIfdOffset === null) return incomplete('next-ifd-pointer-truncated');
-    // 範囲外の次ポインタは壊れた値（値データの重なり）なので辿らない。
-    if (nextIfdOffset !== 0 && nextIfdOffset + 2 <= declaredLength) queue.push(nextIfdOffset);
+    if (nextIfdOffset !== 0) {
+      // 次IFDポインタもサブIFDポインタと同じ規則で検証する。TIFFヘッダの
+      // 内部（1〜7）や宣言長の外を指す値は、IFDエントリとして読むと
+      // バイト列を誤読するため、無効として印を付けて辿らない。
+      if (nextIfdOffset < 8 || nextIfdOffset + 2 > declaredLength) {
+        invalidIfdPointer = true;
+      } else {
+        queue.push(nextIfdOffset);
+      }
+    }
   }
 
   if (foundIncompleteValue) {
@@ -768,10 +818,18 @@ function extractWebpMetadata(buffer, options = {}) {
     const chunkComplete = chunkDataEnd <= availableEnd && chunk.nextOffset <= availableEnd;
     // アニメーション WebP はここで打ち切る（サイト限定のオプション）。
     // VP8X のフラグ bit1 が animation。後続の ANMF を読まずに終わる。
-    if (options.skipAnimated === true && chunk.type === 'VP8X' &&
-        chunk.size >= 1 && chunk.dataOffset < availableEnd &&
+    if (chunk.type === 'VP8X' && chunk.size >= 1 && chunk.dataOffset < availableEnd &&
         (view[chunk.dataOffset] & 0x02) !== 0) {
-      return setParserState({}, PARSER_STATE_UNSUPPORTED_FORMAT, { parserReason: 'animated-webp-skipped' });
+      if (options.skipAnimated === true) {
+        return setParserState({}, PARSER_STATE_UNSUPPORTED_FORMAT, { parserReason: 'animated-webp-skipped' });
+      }
+      // 打ち切らない場合も、アニメーションであることは結果に残す。
+      // キャッシュの読み書きで skipAnimated の指定と突き合わせるために使う。
+      Object.defineProperty(metadata, 'webpAnimated', {
+        value: true,
+        enumerable: false,
+        configurable: true,
+      });
     }
     if (chunk.type === 'EXIF') {
       const payload = view.subarray(chunk.dataOffset, Math.min(chunkDataEnd, availableEnd));
@@ -850,6 +908,7 @@ function createWebpMetadataStreamScanner(options = {}) {
   let invalidMetadataChunk = false;
   let metadataPartial = false;
   let resourceLimited = false;
+  let animated = false;
 
   const parseCapture = (chunkComplete) => {
     if (!capture || capture.parsed) return;
@@ -889,6 +948,7 @@ function createWebpMetadataStreamScanner(options = {}) {
     incompleteMetadataChunk,
     invalidMetadataChunk,
     metadataPartial,
+    webpAnimated: animated,
     bytesRead: position,
   });
 
@@ -933,12 +993,14 @@ function createWebpMetadataStreamScanner(options = {}) {
       if (activeChunk) {
         const payloadOffset = absoluteOffset - activeChunk.dataOffset;
         // アニメーション WebP はフラグを見た瞬間に打ち切る（ANMF を読まない）。
-        if (skipAnimated && activeChunk.type === 'VP8X' && payloadOffset === 0 && activeChunk.size >= 1) {
-          if ((bytes[index] & 0x02) !== 0) {
+        if (activeChunk.type === 'VP8X' && payloadOffset === 0 && activeChunk.size >= 1 &&
+            (bytes[index] & 0x02) !== 0) {
+          if (skipAnimated) {
             complete = true;
             state = PARSER_STATE_UNSUPPORTED_FORMAT;
             break;
           }
+          animated = true;
         }
         const remaining = activeChunk.size - payloadOffset;
         const amount = Math.min(bytes.length - index, remaining);

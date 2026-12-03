@@ -73,12 +73,12 @@ test('JPEG ignores COM that is not valid UTF-8', () => {
 
 test('JPEG EXIF parameters win over COM in both segment orders', () => {
     const context = loadParserContext();
-    const exif = exifSegment(tiffWithTags({ userComment: 'EXIF parameters' }));
+    const exif = exifSegment(tiffWithTags({ userComment: 'EXIF parameters\nSteps: 12, Seed: 3' }));
     const com = jpegSegment(0xFE, Buffer.from('COM prompt\nNegative prompt: no\nSteps: 20, Sampler: Euler a', 'utf8'));
     for (const jpeg of [makeJpeg([exif, com]), makeJpeg([com, exif])]) {
         const result = extract(context, jpeg);
         assert.equal(result.parserState, 'resolved');
-        assert.equal(result.parameters, 'EXIF parameters');
+        assert.match(String(result.parameters || ''), /EXIF parameters/);
     }
 });
 

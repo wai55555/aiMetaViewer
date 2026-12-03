@@ -7,13 +7,26 @@ test('EXIF Software is harvested and does not change existing tags', () => {
     const tiff = tiffWithTags({
         software: 'AI Generator 1.0',
         description: 'description',
-        userComment: '{"prompt":"user comment"}',
+        userComment: '{"prompt":"user comment","steps":20}',
     });
     const metadata = context.extractExifPayload(tiff);
     assert.equal(metadata.parserState, 'resolved');
     assert.equal(metadata.Software, 'AI Generator 1.0');
     assert.equal(metadata.Description, 'description');
-    assert.equal(metadata.parameters, '{"prompt":"user comment"}');
+    assert.equal(metadata.parameters, '{"prompt":"user comment","steps":20}');
+});
+
+test('a free-text UserComment is not treated as generation parameters', () => {
+    const context = loadParserContext();
+    const metadata = context.extractExifPayload(tiffWithTags({ userComment: 'family photo' }));
+    assert.equal(metadata.parameters, undefined);
+    assert.equal(metadata.parserState, 'empty-confirmed');
+
+    // 生成記録の様式に当たる自由記述は parameters として残る。
+    const a1111 = context.extractExifPayload(tiffWithTags({
+        userComment: 'a prompt\nNegative prompt: no\nSteps: 20, Sampler: Euler a',
+    }));
+    assert.match(String(a1111.parameters || ''), /Steps: 20/);
 });
 
 test('EXIF Software accepts up to 256 bytes and rejects longer values', () => {
