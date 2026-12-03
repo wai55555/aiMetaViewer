@@ -123,10 +123,18 @@ function showErrorNotification(message) {
 function comfySaverVersion(parameters) {
     const text = typeof parameters === 'string' ? parameters.trim() : '';
     if (!text) return false;
-    const settingsMarker = text.match(/(?:^|\n)\s*Steps:\s*\d/);
-    const settings = settingsMarker
-        ? text.slice(settingsMarker.index)
-        : (/^Version:\s*ComfyUI\b/i.test(text) ? text : '');
+    // A1111 の設定欄は 1 行（`Steps: 20, Sampler: ...`）で、本文の後ろに置かれる。
+    // 本文中の `Steps: 1.` のような行を設定欄と誤認しないよう、行頭の
+    // `Steps: <数字>` がカンマか行末で続くものだけを設定欄の開始とする。
+    const settingsMarker = text.match(/(?:^|\n)[ \t]*Steps:[ \t]*\d+[ \t]*(?:,|$)/);
+    let settings = '';
+    if (settingsMarker) {
+        const lineStart = settingsMarker.index + (settingsMarker[0].startsWith('\n') ? 1 : 0);
+        const lineEnd = text.indexOf('\n', lineStart);
+        settings = text.slice(lineStart, lineEnd < 0 ? undefined : lineEnd);
+    } else if (/^Version:\s*ComfyUI\b/i.test(text)) {
+        settings = text;
+    }
     return /\bVersion:\s*ComfyUI\b/i.test(settings);
 }
 

@@ -395,10 +395,18 @@ const MEDIA_BOARD_PENALTY_DECAY_MS = 60 * 1000;
  */
 function mediaBoardPenalty(channel) {
     const state = mediaBoardReadBackoff();
-    const penalty = Number(state[`${channel}Penalty`]) || 0;
+    const penaltyKey = `${channel}Penalty`;
+    const penalty = Number(state[penaltyKey]) || 0;
     if (penalty <= 0) return 0;
-    const at = Number(state[`${channel}PenaltyAt`]) || 0;
-    if (!at) return penalty;
+    const atKey = `${penaltyKey}At`;
+    let at = Number(state[atKey]) || 0;
+    if (!at) {
+        // 更新前の版が保存した値には時刻が無い。ここで時刻を補い、以降は
+        // 減衰が効くようにする（補わないと 429 が来るまで全額のまま残る）。
+        at = Date.now();
+        state[atKey] = at;
+        mediaBoardWriteBackoff(state);
+    }
     const elapsed = Date.now() - at;
     if (elapsed <= 0) return penalty;
     const decayed = penalty / Math.pow(2, elapsed / MEDIA_BOARD_PENALTY_DECAY_MS);

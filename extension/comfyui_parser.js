@@ -544,14 +544,13 @@
             if (link) {
                 const text = scalarFromNode(graph, link.originId, link.originSlot, 0, state);
                 if (text) return text;
-                // リンクがある入力のウィジェット値は実行値ではない。
-                continue;
+                // リンク先が解決できない（ノードが無い・bypass 済み・深さ超過・
+                // 予算切れ）ときは、控えのウィジェット値を使って値の欠落を防ぐ。
             }
             const raw = node.inputs?.[name];
             if (Array.isArray(raw) && raw.length >= 1) {
                 const text = scalarFromNode(graph, raw[0], raw[1], 0, state);
                 if (text) return text;
-                continue;
             }
             const direct = inputValue(node, name);
             if (direct) return direct;
@@ -1298,6 +1297,8 @@
         if (budget.exhausted) result.limited = true;
         // 深さ上限などで本文の一部が欠けた場合も「上限に当たった」と伝える。
         if (textState.truncations > 0) result.limited = true;
+        // 値の探索が共有予算を使い切った場合も、Grid の一部が欠けている。
+        if (scalarStateFor(graph).work.remaining <= 0) result.limited = true;
         return result;
     }
 

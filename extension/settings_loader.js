@@ -238,10 +238,15 @@ window.loadSettings = async function () {
         window.settings = { ...DEFAULT_SETTINGS, ...migrated }; // デフォルト値に保存済み値を上書き
         // 移行を一度だけにするため、印を保存しておく（失敗しても読み込みは続ける）。
         if (migrated !== stored && migrated.suppressionDefaultsMigrated) {
+            // 保存できなくても読み込みは続ける。非同期の失敗も握りつぶし、
+            // 未処理の rejection を残さない。
             try {
-                chrome.storage.sync.set({ suppressionDefaultsMigrated: migrated.suppressionDefaultsMigrated });
+                const saved = chrome.storage.sync.set({
+                    suppressionDefaultsMigrated: migrated.suppressionDefaultsMigrated,
+                });
+                if (saved && typeof saved.catch === 'function') saved.catch(() => {});
             } catch (_) {
-                // 保存できなくても、この読み込みの結果は移行後を使う。
+                // 同期の throw も同じ扱い。
             }
         }
         settingsLoadState = 'ready';
