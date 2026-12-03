@@ -23,16 +23,23 @@ const LEGACY_KEYS = ['XML:com.adobe.xmp'];
 const LEGACY_VENDORS = ['Adobe Photoshop', 'Adobe ImageReady', 'Celsys Studio Tool', 'GIMP', 'Paint.NET'];
 
 function loadContentSettings(stored) {
+    const writes = [];
     const context = vm.createContext({
         console,
         chrome: {
-            storage: { sync: { get: async () => stored } },
+            storage: {
+                sync: {
+                    get: async () => stored,
+                    set: async (values) => { writes.push(values); Object.assign(stored, values); },
+                },
+            },
             runtime: { onMessage: { addListener: () => {} } },
         },
     });
     context.window = context;
     vm.runInContext(sharedSource, context, { filename: 'shared_diagnostics.js' });
     vm.runInContext(loaderSource, context, { filename: 'settings_loader.js' });
+    context.__writes = writes;
     return context;
 }
 
@@ -169,4 +176,36 @@ test('resetting the options page writes the empty defaults, not the old list', a
     await context.resetSettings();
     assert.deepEqual([...stored.ignoredSoftware], []);
     assert.deepEqual([...stored.ignoredMetadataKeys], []);
+});
+
+test('the migration runs once, so an explicitly saved list survives a reload', async () => {
+    const stored = {
+        ignoredSoftware: ['Adobe Photoshop', 'Adobe ImageReady', 'Celsys Studio Tool', 'GIMP', 'Paint.NET'],
+        ignoredMetadataKeys: ['XML:com.adobe.xmp'],
+    };
+    const context = loadContentSettings(stored);
+    const first = await context.loadSettings();
+    assert.deepEqual([...first.ignoredSoftware], [], 'the old default is migrated on the first load');
+    assert.equal(context.__writes.some(write => write.suppressionDefaultsMigrated >= 2), true, 'the migration is recorded');
+
+    // ユーザーが旧既定と同じ抑制リストを明示的に保存する。
+    stored.ignoredSoftware = ['Adobe Photoshop', 'Adobe ImageReady', 'Celsys Studio Tool', 'GIMP', 'Paint.NET'];
+    stored.ignoredMetadataKeys = ['XML:com.adobe.xmp'];
+    const second = await context.loadSettings();
+    assert.deepEqual([...second.ignoredSoftware], stored.ignoredSoftware, 'an explicit list is kept');
+    assert.deepEqual([...second.ignoredMetadataKeys], stored.ignoredMetadataKeys);
+});
+
+test('the options page also migrates only once', async () => {
+    const stored = { ignoredSoftware: ['GIMP'], ignoredMetadataKeys: ['XML:com.adobe.xmp'] };
+    const { context, elements } = loadOptionsPage(stored);
+    await context.loadSettings();
+    assert.equal(Number(stored.suppressionDefaultsMigrated) >= 2, true, 'the marker is written');
+
+    // 明示保存した旧既定値は、次の読み込みで消えない。
+    stored.ignoredSoftware = ['Adobe Photoshop', 'Adobe ImageReady', 'Celsys Studio Tool', 'GIMP', 'Paint.NET'];
+    stored.ignoredMetadataKeys = ['XML:com.adobe.xmp'];
+    await context.loadSettings();
+    assert.equal(elements.ignoredSoftware.value, 'Adobe Photoshop\nAdobe ImageReady\nCelsys Studio Tool\nGIMP\nPaint.NET');
+    assert.equal(elements.ignoredMetadataKeys.value, 'XML:com.adobe.xmp');
 });

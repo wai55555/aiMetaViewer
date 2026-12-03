@@ -64,21 +64,25 @@ function sameStringSet(value, expected) {
     return remaining.length === 0;
 }
 
+// 抑制リストの移行は一度だけ適用する。ロードのたびに適用すると、ユーザーが
+// 明示的に同じ値を保存しても毎回消えてしまう。
+const SUPPRESSION_MIGRATION_VERSION = 2;
+
 /**
  * 旧既定値のままの保存済み抑制リストを新しい既定（抑制なし）へ移行する。
+ * 移行済みの設定はそのまま返す（明示保存した値は触らない）。
  * 保存済みオブジェクトは変更しない。
  * @param {Object} stored - chrome.storage から読んだ設定
  * @returns {Object} 移行後の設定
  */
 window.migrateLegacyDefaultSettings = function (stored) {
     if (!stored || typeof stored !== 'object' || Array.isArray(stored)) return stored;
-    let migrated = null;
+    if (Number(stored.suppressionDefaultsMigrated) >= SUPPRESSION_MIGRATION_VERSION) return stored;
+    const migrated = { ...stored, suppressionDefaultsMigrated: SUPPRESSION_MIGRATION_VERSION };
     for (const key of Object.keys(LEGACY_DEFAULT_SUPPRESSION)) {
-        if (!sameStringSet(stored[key], LEGACY_DEFAULT_SUPPRESSION[key])) continue;
-        if (!migrated) migrated = { ...stored };
-        migrated[key] = [];
+        if (sameStringSet(migrated[key], LEGACY_DEFAULT_SUPPRESSION[key])) migrated[key] = [];
     }
-    return migrated || stored;
+    return migrated;
 };
 
 // 設定読込前・読込中・読込失敗時は診断出力を許可しない。
@@ -230,7 +234,16 @@ window.loadSettings = async function () {
         if (!stored || typeof stored !== 'object' || Array.isArray(stored)) {
             throw new TypeError('Invalid settings storage result');
         }
-        window.settings = { ...DEFAULT_SETTINGS, ...window.migrateLegacyDefaultSettings(stored) }; // デフォルト値に保存済み値を上書き
+        const migrated = window.migrateLegacyDefaultSettings(stored);
+        window.settings = { ...DEFAULT_SETTINGS, ...migrated }; // デフォルト値に保存済み値を上書き
+        // 移行を一度だけにするため、印を保存しておく（失敗しても読み込みは続ける）。
+        if (migrated !== stored && migrated.suppressionDefaultsMigrated) {
+            try {
+                chrome.storage.sync.set({ suppressionDefaultsMigrated: migrated.suppressionDefaultsMigrated });
+            } catch (_) {
+                // 保存できなくても、この読み込みの結果は移行後を使う。
+            }
+        }
         settingsLoadState = 'ready';
         return window.settings;
     } catch (e) {

@@ -61,20 +61,23 @@ function sameStringSet(value, expected) {
     return remaining.length === 0;
 }
 
+// 抑制リストの移行は一度だけ適用する（settings_loader.js と同じ規則・同じ印）。
+const SUPPRESSION_MIGRATION_VERSION = 2;
+
 /**
  * 旧既定値のままの保存済み抑制リストを新しい既定（抑制なし）へ移行する。
+ * 移行済みの設定はそのまま返す（明示保存した値は触らない）。
  * @param {Object} settings - chrome.storage から読んだ設定
  * @returns {Object} 移行後の設定
  */
 function migrateLegacyDefaultSettings(settings) {
     if (!settings || typeof settings !== 'object' || Array.isArray(settings)) return settings;
-    let migrated = null;
+    if (Number(settings.suppressionDefaultsMigrated) >= SUPPRESSION_MIGRATION_VERSION) return settings;
+    const migrated = { ...settings, suppressionDefaultsMigrated: SUPPRESSION_MIGRATION_VERSION };
     for (const key of Object.keys(LEGACY_DEFAULT_SUPPRESSION)) {
-        if (!sameStringSet(settings[key], LEGACY_DEFAULT_SUPPRESSION[key])) continue;
-        if (!migrated) migrated = { ...settings };
-        migrated[key] = [];
+        if (sameStringSet(migrated[key], LEGACY_DEFAULT_SUPPRESSION[key])) migrated[key] = [];
     }
-    return migrated || settings;
+    return migrated;
 }
 
 // Level 1（全検知デバッグ）と Level 2（強制フル取得）は排他。
@@ -311,7 +314,17 @@ if (typeof document !== 'undefined' && document.readyState === 'loading') {
 async function loadSettings() {
     applyI18n(); // Apply translations first
 
-    const settings = migrateLegacyDefaultSettings(await chrome.storage.sync.get(DEFAULT_SETTINGS));
+    const stored = await chrome.storage.sync.get(DEFAULT_SETTINGS);
+    const settings = migrateLegacyDefaultSettings(stored);
+    // 移行を一度だけにするため、印を保存しておく。
+    if (settings !== stored && settings.suppressionDefaultsMigrated &&
+        Number(stored.suppressionDefaultsMigrated) !== settings.suppressionDefaultsMigrated) {
+        try {
+            await chrome.storage.sync.set({ suppressionDefaultsMigrated: settings.suppressionDefaultsMigrated });
+        } catch (error) {
+            // 保存できなくてもこの読み込みは移行後の値を使う。
+        }
+    }
 
     if (debugModeCheckbox) debugModeCheckbox.checked = settings.debugMode;
     const debugLevels = normalizeDebugLevels(settings);

@@ -141,8 +141,13 @@ test('a non-JSON Comment is not attributed to NovelAI', () => {
     // A1111 の平文 Comment が NovelAI と誤判定されない。
     assert.equal(detectGenerator({ Comment: 'a plain text comment' }), '');
     assert.equal(detectGenerator({ Comment: 'a plain text comment', parameters: 'a\nSteps: 20' }), 'Stable Diffusion WebUI');
-    // NovelAI の JSON Comment は従来どおり。
-    assert.match(detectGenerator({ Comment: '{"prompt":"cat","steps":28}' }), /^NovelAI/);
+    // NovelAI の記録（uc を持つ Comment）は従来どおり。
+    assert.match(
+        detectGenerator({ Comment: '{"prompt":"cat","uc":"lowres","steps":28,"sampler":"k_euler"}' }),
+        /^NovelAI/
+    );
+    // NovelAI 固有の形を持たない JSON では名乗らない。
+    assert.equal(detectGenerator({ Comment: '{"prompt":"cat","steps":28}' }), '');
 });
 
 test('structured carriers win over a NovelAI mention in Description', () => {
@@ -174,4 +179,38 @@ test('a graph with a non-JSON Comment still fills the grid', () => {
     assert.ok(grid.some(row => row.key === 'Steps' && row.value === '20'), 'grid follows the graph');
     const sections = buildSections(metadata);
     assert.ok(sections.some(section => section.id === 'comfySummaryPositive'));
+});
+
+test('a Version: ComfyUI inside the prompt body is not a ComfyUI record', () => {
+    // 設定欄（Steps: 以降）に無いので ComfyUI と名乗らない。
+    assert.equal(
+        detectGenerator({ parameters: 'a poster that says Version: ComfyUI\nSteps: 20, Sampler: Euler a' }),
+        'Stable Diffusion WebUI'
+    );
+    // 設定欄にある場合は従来どおり。
+    assert.equal(detectGenerator({ parameters: 'a prompt\nSteps: 20, Version: ComfyUI' }), 'ComfyUI');
+});
+
+test('A1111 grid keeps a quoted comma list on one row', () => {
+    const grid = buildGrid({
+        parameters: 'a prompt\nSteps: 20, Sampler: Euler a, Lora hashes: "a: h1, b: h2", CFG scale: 7',
+    });
+    const keys = grid.map(row => row.key);
+    assert.equal(keys.includes('Lora hashes'), true);
+    assert.equal(keys.includes('b'), false, 'a comma inside the quoted value does not become a row');
+    const lora = grid.find(row => row.key === 'Lora hashes');
+    assert.equal(lora.value, '"a: h1, b: h2"');
+    // 番兵値の除外は維持する。
+    assert.equal(buildGrid({ parameters: 'a prompt\nSteps: 20, Seed: -1' }).some(row => row.key === 'Seed'), false);
+});
+
+test('a record JSON in Comment is not attributed to NovelAI', () => {
+    const metadata = {
+        Comment: JSON.stringify({ sui_image_params: { prompt: 'swarm prompt', seed: 5, steps: 25 } }),
+    };
+    assert.equal(detectGenerator(metadata), 'SwarmUI');
+    const grid = buildGrid(metadata);
+    assert.equal(grid.some(row => row.key === 'Seed' && row.value === '5'), true, 'the grid follows the record');
+    const sections = buildSections(metadata);
+    assert.equal(sections.some(section => section.id === 'comfySummaryPositive'), true);
 });

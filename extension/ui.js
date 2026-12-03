@@ -112,6 +112,49 @@ function showErrorNotification(message) {
 }
 
 /**
+ * A1111 形式の parameters で、`Version: ComfyUI` が設定欄にあるか。
+ *
+ * 本文（プロンプト）に同じ文字列が出てきても ComfyUI と名乗らないよう、
+ * 設定欄（`Steps:` 行以降）だけを見る。設定欄が無い場合は、値全体が
+ * `Version:` で始まるときだけ設定欄とみなす。
+ * @param {string} parameters
+ * @returns {boolean}
+ */
+function comfySaverVersion(parameters) {
+    const text = typeof parameters === 'string' ? parameters.trim() : '';
+    if (!text) return false;
+    const settingsMarker = text.match(/(?:^|\n)\s*Steps:\s*\d/);
+    const settings = settingsMarker
+        ? text.slice(settingsMarker.index)
+        : (/^Version:\s*ComfyUI\b/i.test(text) ? text : '');
+    return /\bVersion:\s*ComfyUI\b/i.test(settings);
+}
+
+/**
+ * Comment の JSON が NovelAI の記録か。
+ *
+ * JSON として読めるだけでは名乗らない（SwarmUI／InvokeAI の記録や、単なる
+ * JSON のメモもあり得る）。NovelAI 固有のキーがあるときだけ真を返す。
+ * @param {*} parsed
+ * @returns {boolean}
+ */
+function isNovelAiComment(parsed) {
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return false;
+    const keys = Object.keys(parsed).map(key => key.toLowerCase());
+    // NovelAI の担体（他形式の記録 JSON はここで除外する）。
+    if (keys.some(key => key === 'sui_image_params' || key === 'invokeai_metadata' ||
+        key === 'sd-metadata' || key === 'sd_metadata' || key === 'class_type' || key === 'workflow')) {
+        return false;
+    }
+    if (keys.includes('uc') || keys.includes('v4_prompt') || keys.includes('v4_negative_prompt')) return true;
+    try {
+        return /NovelAI Diffusion V[\d.]+/i.test(JSON.stringify(parsed));
+    } catch (error) {
+        return false;
+    }
+}
+
+/**
  * 生成ツールを判別
  * @param {Object} metadata - 生のメタデータ
  * @returns {string} - ツール名とバージョン（例: "NovelAI V4.5", "ComfyUI workflow", "Civitai", "Stable Diffusion WebUI"）
@@ -142,22 +185,6 @@ function detectGenerator(metadata) {
         }
     }
 
-    // NovelAI
-    // Comment が NovelAI の JSON 記録である場合。A1111 の平文 Comment などを
-    // NovelAI と誤認しないよう、JSON として読めたときだけ名乗る。
-    const novelAiComment = source.Comment ? parseCommentObject(source.Comment) : null;
-    if (novelAiComment) {
-        let version = '';
-        // inputフィールドなどからバージョンを探すヒューリスティック
-        // 例: "NovelAI Diffusion V4.5 1229B44F"
-        const jsonStr = JSON.stringify(novelAiComment);
-        const match = jsonStr.match(/NovelAI Diffusion V([\d.]+)/);
-        if (match) {
-            version = ` V${match[1]}`;
-        }
-        return `NovelAI${version}`;
-    }
-
     // Tensor.art
     // generation_dataキーがあり、かつprompt内にECHOCheckpointLoaderSimpleがある場合
     if (source.generation_data && typeof source.prompt === 'string' &&
@@ -170,8 +197,7 @@ function detectGenerator(metadata) {
     // `Version: ComfyUI` 設定行、またはグラフ形式の prompt。
     // `ComfyUI` という文字列を含むだけの parameters では名乗らない。
     const parametersText = typeof source.parameters === 'string' ? source.parameters : '';
-    if (source.workflow || source.generation_data ||
-        /\bVersion:\s*ComfyUI\b/i.test(parametersText)) {
+    if (source.workflow || source.generation_data || comfySaverVersion(parametersText)) {
         return 'ComfyUI';
     }
     if (window.ComfyUIParser?.normalizeGraph(source.prompt)) {
@@ -194,6 +220,22 @@ function detectGenerator(metadata) {
     if (typeof source.parameters === 'string') {
         const structured = parseStructuredMetadata(source.parameters);
         if (structured?.sui_image_params) return 'SwarmUI';
+    }
+
+    // NovelAI
+    // Comment が NovelAI の記録である場合。他形式の記録 JSON を NovelAI と
+    // 誤認しないよう、形を確認してから名乗る。
+    const novelAiComment = source.Comment ? parseCommentObject(source.Comment) : null;
+    if (novelAiComment && isNovelAiComment(novelAiComment)) {
+        let version = '';
+        // inputフィールドなどからバージョンを探すヒューリスティック
+        // 例: "NovelAI Diffusion V4.5 1229B44F"
+        const jsonStr = JSON.stringify(novelAiComment);
+        const match = jsonStr.match(/NovelAI Diffusion V([\d.]+)/);
+        if (match) {
+            version = ` V${match[1]}`;
+        }
+        return `NovelAI${version}`;
     }
 
     // Civitai
@@ -1121,22 +1163,15 @@ function buildSections(metadata) {
  */
 function parseA1111Grid(parameters) {
     if (typeof parameters !== 'string') return [];
-    const stepsIndex = parameters.indexOf('Steps:');
-    if (stepsIndex < 0) return [];
-    const parameterText = parameters.substring(stepsIndex).replace(/,\s*$/, '');
-    return parameterText.split(/,\s*(?=[A-Za-z][^:]*:)/)
-        .map(part => {
-            const separator = part.indexOf(':');
-            if (separator < 0) return null;
-            const key = part.substring(0, separator).trim();
-            let value = part.substring(separator + 1).trim();
-            if (!key || !value) return null;
-            if (key.toLowerCase() === 'size') value = value.replace(/\s*x\s*/i, ' × ');
-            // seed の -1（未設定）は表示しない（D4）。
-            if (isSentinelGridValue(key, value)) return null;
-            return { key, value };
-        })
-        .filter(Boolean);
+    const parser = window.ComfyUIParser;
+    // 引用符内のカンマを割らない分割は comfyui_parser 側に一本化する
+    // （グラフ経由と A1111 単独経路で Grid の行が食い違わないようにする）。
+    const rows = typeof parser?.a1111GridRows === 'function'
+        ? parser.a1111GridRows(parameters)
+        : [];
+    return rows
+        // seed の -1（未設定）は表示しない（D4）。
+        .filter(row => row && row.key && row.value && !isSentinelGridValue(row.key, row.value));
 }
 
 /**
@@ -3656,9 +3691,10 @@ function videoSourceKey(value) {
     }
     // 署名と特定できる名前は値に関係なく落とす。
     const signatureName = /^(?:expires?|policy|key-pair-id|signature|sig|hdnts|x-amz-.+|x-goog-.+|response-content-.+)$/i;
-    // 汎用名（`e` / `m` / `token` / `key` / `hash` 等）は動画を選ぶパラメータにも
-    // 使われるため、値が署名・有効期限の形をしているときだけ落とす。
-    const ambiguousName = /^(?:e|exp|expiry|t|ts|time|timestamp|m|s|st|token|key|hash|auth|auth_key|access_token)$/i;
+    // 汎用名は動画を選ぶパラメータにも使われる。`key` / `token` / `hash` は
+    // 動画 ID として使われ得るので既定では残し、署名と確認できた名前だけを
+    // 落とす（有効期限の形・サイト固有の署名名）。
+    const ambiguousName = /^(?:e|exp|expiry|t|ts|time|timestamp|m|s|st|auth|auth_key|access_token)$/i;
     const expiryValue = /^\d{10,13}$/;
     const signatureValue = /^(?:[0-9a-f]{32,}|[A-Za-z0-9+/=_.~-]{24,})$/i;
     for (const name of [...parsed.searchParams.keys()]) {
