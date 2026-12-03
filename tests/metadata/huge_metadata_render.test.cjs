@@ -323,7 +323,8 @@ test('an ~800KB workflow renders limited text with a usable note', async () => {
     const rendered = area.textContent;
     const limit = context.AI_META_RENDER_LIMITS.sectionText;
     assert.ok(rendered.length <= limit + 512, `rendered length ${rendered.length} stays bounded`);
-    assert.match(rendered, /display limited: showing the first 65536 of \d+ characters/);
+    assert.match(rendered, /display limited: only the first 65536 characters are rendered/);
+    assert.match(rendered, /\(source: \d+ characters\)/);
     assert.match(rendered, /Copy or Save to get the full text/);
     // 87,739 文字の1行がそのまま DOM に入らない（上限で切った上で省略する）。
     assert.equal(/[^\s]{2001,}/.test(rendered), false);
@@ -375,7 +376,8 @@ test('the limit applies to summary sections through the same path', async () => 
     assert.ok(summarySection);
     const area = summarySection.querySelector('.ai-meta-text-area');
     assert.ok(area.textContent.length <= context.AI_META_RENDER_LIMITS.sectionText + 512);
-    assert.match(area.textContent, /display limited/);
+    // 空白なしの 1 トークンは省略段で処理される（どちらの注記でも「上限が効いた」）。
+    assert.match(area.textContent, /display (?:limited|shortened)/);
     // 要約系セクションは raw 用の折り返しクラスを持たない。
     assert.equal(area.classList.contains('ai-meta-text-area-raw'), false);
 });
@@ -531,7 +533,10 @@ test('項目5b: the stealth result is rendered through the bounded path', async 
     const limit = context.AI_META_RENDER_LIMITS.sectionText;
     assert.ok(area.textContent.length <= limit + 512,
         `stealth payload render is bounded (${area.textContent.length})`);
-    assert.match(area.textContent, /display limited: showing the first 65536/);
+    // 90,000 文字の単一トークンは省略段で処理される（元の長さが注記に出る）。
+    assert.match(area.textContent, /display (?:limited|shortened)/);
+    // トークン全体（JSON ラッパー込み）の実長が出る。
+    assert.match(area.textContent, /\[\d{5,} characters\]/);
     // 保持しているデータは全文のまま。
     assert.equal(area.aiMetaSourceText, hugePayload);
 });
@@ -583,4 +588,56 @@ test('未決4: an edited section is written back with the edited text', async ()
     await new Promise(resolve => setTimeout(resolve, 10));
     assert.equal(writes.length, 1);
     assert.equal(writes[0].metadata.positive, 'edited positive');
+});
+
+// ---------------------------------------------------------------------------
+// R8 / R9 / R10: 残件（描画の細部）
+// ---------------------------------------------------------------------------
+
+test('R8: child blocks share one section budget', async () => {
+    const { context, document } = loadUi();
+    // 30,000 文字の正プロンプトを 4 本。合計 120,000 文字で 1 セクション上限を超える。
+    const longPrompt = index => `${'word '.repeat(6000)}prompt-${index}`;
+    const graph = {};
+    for (let index = 0; index < 4; index += 1) {
+        const encoder = `e${index}`;
+        const sampler = `s${index}`;
+        const save = `o${index}`;
+        graph[encoder] = { class_type: 'CLIPTextEncode', inputs: { text: longPrompt(index) } };
+        graph[sampler] = { class_type: 'KSampler', inputs: { positive: [encoder, 0], seed: index, steps: 20 } };
+        graph[save] = { class_type: 'SaveImage', inputs: { images: [sampler, 0] } };
+    }
+    const overlay = await openModal(context, document, { generator: 'ComfyUI', prompt: graph });
+    const content = overlay.querySelector('.ai-meta-modal-content');
+    const section = sectionNode(content, 'comfySummaryPositive');
+    assert.ok(section);
+    const areas = section.querySelectorAll('.ai-meta-text-area');
+    const total = areas.reduce((sum, area) => sum + area.textContent.length, 0);
+    assert.ok(total <= context.AI_META_RENDER_LIMITS.sectionText + 600,
+        `section total ${total} stays inside the section budget`);
+    // 予算を使い切った後続ブロックは描画しない（その旨を注記する）。
+    assert.match(section.textContent, /block\(s\) not rendered/);
+});
+
+test('R9: truncation never splits a surrogate pair', () => {
+    const { context } = loadUi();
+    const limit = context.AI_META_RENDER_LIMITS.sectionText;
+    // 境界のちょうど 1 文字目が上位サロゲートになるように組む。
+    const prefix = `${'a '.repeat((limit - 2) / 2)}a`;      // 長さ limit-1
+    const text = `${prefix}😀${' b'.repeat(100)}`;
+    assert.equal(text.length > limit, true);
+    const rendered = context.buildSectionDisplayText(text);
+    const body = rendered.split('\n\n[')[0];
+    assert.equal(/[\uD800-\uDBFF]$/.test(body), false, 'no lone high surrogate at the cut');
+    // 注記は付く（切り詰めたこと自体は伝える）。
+    assert.match(rendered, /display limited/);
+});
+
+test('R10: the token note reports the original token length', () => {
+    const { context } = loadUi();
+    const token = 'x'.repeat(100000);
+    const rendered = context.buildSectionDisplayText(token);
+    // 切断後の長さ（65536）ではなく、元のトークン長が出る。
+    assert.match(rendered, /\[100000 characters\]/);
+    assert.equal(rendered.includes('[65536 characters]'), false);
 });

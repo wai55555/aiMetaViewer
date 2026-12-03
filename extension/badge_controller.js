@@ -543,9 +543,8 @@ function attachBadgeToDirectImage(img, badge) {
     const parent = img.parentElement;
     if (!parent) return;
 
-    if (window.getComputedStyle(parent).position === 'static') {
-        parent.style.position = 'relative';
-    }
+    // バッジはビューポート固定（下の position: fixed）なので、親の position を
+    // 書き換える必要はない。書き換えるとページ側のレイアウトに副作用が残る（R14）。
 
     // 直接表示では画像が画面より大きいことがあり、画像基準の座標だと
     // バッジが画面外（負の top）に出てしまう。ビューポート固定の左上に置く。

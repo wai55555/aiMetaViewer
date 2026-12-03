@@ -738,53 +738,46 @@ function mediaBoardPrimeListing() {
     const page = mediaBoardListingState.nextPage;
     mediaBoardListingPromise = (async () => {
         // カーソル（keyset）だけを使う。実測で page 指定は 200 で空配列を返すことがあり
-        // （同じ URL が数分後には 100 件返る）、予備取得の当てにならない。
-        const requests = [];
+        // （同じ URL が数分後には 100 件返る）、予備取得の当てにならないため
+        // フォールバックは持たない（R12）。
+        if (mediaBoardGate('api') > 0) return;
         const cursor = mediaBoardListingState.next;
         const keyset = new URLSearchParams({ tags, limit: String(MEDIA_BOARD_LISTING_LIMIT) });
         if (cursor) keyset.set('next', cursor);
-        requests.push({ kind: 'keyset', url: `${MEDIA_BOARD_API}/keyset?${keyset.toString()}` });
-
-        for (const request of requests) {
-            if (mediaBoardGate('api') > 0) return;
-            let response = null;
-            try {
-                response = await mediaBoardRunSerial(() => fetch(request.url, { credentials: 'omit' }), 'api');
-            } catch (error) {
-                mediaBoardDebug('listing fetch failed', { kind: request.kind, error: String(error && error.message || error) });
-                continue;
-            }
-            if (response && response.status === MEDIA_BOARD_HTTP_TOO_MANY) {
-                const limit = await mediaBoardReadRateLimit(response);
-                if (limit.permanent) {
-                    mediaBoardListingState.fetched = MEDIA_BOARD_LISTING_MAX_PAGES;
-                    return;
-                }
-                mediaBoardApplyBackoff('api', MEDIA_BOARD_API_BACKOFF_MS, limit.until);
+        const url = `${MEDIA_BOARD_API}/keyset?${keyset.toString()}`;
+        let response = null;
+        try {
+            response = await mediaBoardRunSerial(() => fetch(url, { credentials: 'omit' }), 'api');
+        } catch (error) {
+            mediaBoardDebug('listing fetch failed', { error: String(error && error.message || error) });
+            return;
+        }
+        if (response && response.status === MEDIA_BOARD_HTTP_TOO_MANY) {
+            const limit = await mediaBoardReadRateLimit(response);
+            if (limit.permanent) {
+                mediaBoardListingState.fetched = MEDIA_BOARD_LISTING_MAX_PAGES;
                 return;
             }
-            if (!response || !response.ok) continue;
-            let payload = null;
-            try {
-                payload = await response.json();
-            } catch (error) {
-                continue;
-            }
-            const posts = Array.isArray(payload) ? payload : (payload?.data || []);
-            if (request.kind === 'page' && posts.length === 0) {
-                mediaBoardDebug('listing page empty', { page });
-                continue;
-            }
-            let added = 0;
-            for (const post of posts) {
-                const record = mediaBoardRecordFromPost(post);
-                if (record && mediaBoardStoreRecord(`id:${record.id}`, record)) added += 1;
-            }
-            if (request.kind === 'keyset' && payload?.meta?.next) {
-                mediaBoardListingState.next = String(payload.meta.next);
-            }
-            mediaBoardDebug('listing primed', { kind: request.kind, page, posts: posts.length, added });
+            mediaBoardApplyBackoff('api', MEDIA_BOARD_API_BACKOFF_MS, limit.until);
+            return;
         }
+        if (!response || !response.ok) return;
+        let payload = null;
+        try {
+            payload = await response.json();
+        } catch (error) {
+            return;
+        }
+        const posts = Array.isArray(payload) ? payload : (payload?.data || []);
+        let added = 0;
+        for (const post of posts) {
+            const record = mediaBoardRecordFromPost(post);
+            if (record && mediaBoardStoreRecord(`id:${record.id}`, record)) added += 1;
+        }
+        if (payload?.meta?.next) {
+            mediaBoardListingState.next = String(payload.meta.next);
+        }
+        mediaBoardDebug('listing primed', { page, posts: posts.length, added });
         mediaBoardListingState.fetched += 1;
         mediaBoardListingState.nextPage = page + 1;
     })().catch(() => {}).finally(() => {

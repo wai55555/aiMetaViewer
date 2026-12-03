@@ -350,8 +350,10 @@ function dedupeWebmTags(metadata) {
     const result = [];
     for (const tag of tags) {
         if (!tag || typeof tag.name !== 'string' || !tag.name) continue;
-        if (seen.has(tag.name)) continue;
-        seen.add(tag.name);
+        // 同名判定は大文字小文字を区別しない（PROMPT と prompt を二重に出さない）。
+        const key = tag.name.toLowerCase();
+        if (seen.has(key)) continue;
+        seen.add(key);
         if (isPromotedVideoTag(tag.name) && typeof tag.value === 'string') {
             // 値は名前付きフィールド側に全文がある。ここには「どれくらいの
             // 大きさだったか」だけを残し、二重表示を避ける（D4）。

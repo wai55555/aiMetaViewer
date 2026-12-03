@@ -345,11 +345,6 @@
             return entry(CATEGORY.PROVENANCE, 'date');
         }
 
-        // REQ-G7: authenticity claims and unreadable opaque records.
-        const label = authenticityLabel(value);
-        if (label) return entry(CATEGORY.PROVENANCE, `signature:${label}`);
-        if (isOpaqueToken(value)) return entry(CATEGORY.PROVENANCE, 'opaque-token');
-
         if (GRAPH_CARRIER_KEYS.has(normalized)) {
             if (normalized === 'parameters') {
                 // REQ-C1: a graph embedded in `parameters` is a workflow, not prose.
@@ -369,6 +364,13 @@
         if (PLATFORM_RECORD_KEYS.has(normalized)) {
             return entry(CATEGORY.GENERATION, 'platform-record');
         }
+
+        // REQ-G7: 真正性主張・読み解けない不透明レコードは来歴。
+        // 担体キー（prompt／uc／記録）の**後**で見る。順序を逆にすると、本物の
+        // プロンプトが空白なしの長い1トークンや `Hash:` 始まりのときに落ちる。
+        const label = authenticityLabel(value);
+        if (label) return entry(CATEGORY.PROVENANCE, `signature:${label}`);
+        if (isOpaqueToken(value)) return entry(CATEGORY.PROVENANCE, 'opaque-token');
 
         // REQ-G5: prose is promoted only by its content.
         if (PROSE_KEYS.has(normalized)) {

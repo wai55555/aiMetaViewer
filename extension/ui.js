@@ -64,7 +64,7 @@ function updateBadge(badge, metadata, isError = false) {
         badge.textContent = 'View Metadata';
 
         // ホバープレビュー用のツールチップ設定
-        const generator = detectGenerator(metadata);
+        const generator = attributionLabel(metadata);
         let previewText = generator;
 
         // プロンプトの冒頭を追加
@@ -189,7 +189,8 @@ function detectGenerator(metadata) {
     // 追補2: 担体（Comment／Description）に入った記録形 JSON からも帰属する。
     for (const carrier of [source.Comment, source.Description]) {
         if (typeof carrier !== 'string' || carrier.indexOf('"') < 0) continue;
-        if (/"(?:sui_image_params|comfyui)"\s*:/i.test(carrier)) return 'SwarmUI';
+        // `"comfyui":` は ComfyUI 側の目印で、SwarmUI の根拠ではない（R2）。
+        if (/"sui_image_params"\s*:/i.test(carrier)) return 'SwarmUI';
         if (/"(?:invokeai_metadata|sd-metadata)"\s*:/i.test(carrier)) return 'InvokeAI';
     }
     // SwarmUI writes its JSON to the PNG tEXt `parameters` chunk in real
@@ -220,6 +221,29 @@ function detectGenerator(metadata) {
         return 'Stable Diffusion WebUI';
     }
     return '';
+}
+
+/**
+ * 帰属表示のラベルを作る。
+ *
+ * 生成元の根拠（判定層が認めたもの）があればそれを返す。無い場合は、
+ * 分類器が「能動」と認めた Software 名（英字を含む名前）だけを返す（R3）。
+ * UUID・版番号のみの Software は不活性なので名乗らない。
+ * @param {Object|null} metadata
+ * @returns {string} - 帰属ラベル。根拠が無ければ空文字
+ */
+function attributionLabel(metadata) {
+    const source = metadata && typeof metadata === 'object' ? metadata : {};
+    const generator = detectGenerator(source);
+    if (generator) return generator;
+    const classifier = metadataClassifier();
+    if (!classifier || typeof classifier.classifyMetadata !== 'function') return '';
+    try {
+        const toolNames = classifier.classifyMetadata(source).toolNames;
+        return Array.isArray(toolNames) && toolNames.length > 0 ? String(toolNames[0]) : '';
+    } catch (error) {
+        return '';
+    }
 }
 
 /**
@@ -1971,11 +1995,12 @@ function createStealthSection(imageUrl, metadata) {
     };
     // 移した先（本文の先頭）が見えるように、スクロールも先頭へ戻す。
     const revealResult = () => {
-        // モーダル内のスクロール領域だけを対象にする。祖先を無条件にたどると
-        // 本文がスクロールしないときにページ本体（body/html）へ当たり、
-        // ページ全体が先頭へ飛んでしまう。
+        // モーダル内のスクロール領域だけを対象にする。モーダル境界とページ本体
+        // より上へは辿らない（モーダル外の祖先を触らない / R13）。
+        const isBoundary = node => node === document.body || node === document.documentElement ||
+            Boolean(node.classList && node.classList.contains('ai-meta-modal'));
         let node = section.parentNode;
-        while (node && node.nodeType === 1 && node !== document.body && node !== document.documentElement) {
+        while (node && node.nodeType === 1 && !isBoundary(node)) {
             if (node.scrollHeight > node.clientHeight) {
                 node.scrollTop = 0;
                 return;
@@ -2169,16 +2194,32 @@ const LONG_TOKEN_TAIL = 64;
  * @param {string} text - 元の本文
  * @returns {{text:string, truncated:boolean, originalLength:number}}
  */
-function limitSectionText(text) {
+function limitSectionText(text, cap = SECTION_TEXT_RENDER_LIMIT) {
     const source = typeof text === 'string' ? text : '';
-    if (source.length <= SECTION_TEXT_RENDER_LIMIT) {
-        return { text: source, truncated: false, originalLength: source.length };
+    const limit = Number.isFinite(cap) && cap >= 0 ? Math.min(cap, SECTION_TEXT_RENDER_LIMIT) : SECTION_TEXT_RENDER_LIMIT;
+    if (source.length <= limit) {
+        return { text: source, truncated: false, originalLength: source.length, limit };
     }
     return {
-        text: source.slice(0, SECTION_TEXT_RENDER_LIMIT),
+        text: source.slice(0, safeCutIndex(source, limit)),
         truncated: true,
         originalLength: source.length,
+        limit,
     };
+}
+
+/**
+ * サロゲートペアの途中で切らない位置を返す。
+ * @param {string} text
+ * @param {number} cap
+ * @returns {number}
+ */
+function safeCutIndex(text, cap) {
+    if (cap <= 0) return 0;
+    if (text.length <= cap) return text.length;
+    // 末尾が上位サロゲートなら 1 文字戻す（絵文字が壊れない）。
+    const code = text.charCodeAt(cap - 1);
+    return code >= 0xD800 && code <= 0xDBFF ? cap - 1 : cap;
 }
 
 /**
@@ -2206,21 +2247,23 @@ function elideLongTokens(text) {
  * @param {*} text - 元の本文（文字列以外は表示用文字列へ変換）
  * @returns {string} - 描画用テキスト
  */
-function buildSectionDisplayText(text) {
+function buildSectionDisplayText(text, cap = SECTION_TEXT_RENDER_LIMIT) {
     const source = typeof text === 'string' ? text : toDisplayText(text);
     if (!source) return '';
-    const limited = limitSectionText(source);
-    const elided = elideLongTokens(limited.text);
+    // 先に長大トークンを省略し、そのあとで上限まで切る。順序を逆にすると
+    // 省略注記の「元の長さ」が切断後の値になってしまう（表示のみの修正）。
+    const elided = elideLongTokens(source);
+    const limited = limitSectionText(elided.text, cap);
     const notes = [];
     if (limited.truncated) {
-        notes.push(`[display limited: showing the first ${SECTION_TEXT_RENDER_LIMIT} of `
-            + `${limited.originalLength} characters — use Copy or Save to get the full text]`);
+        notes.push(`[display limited: only the first ${limited.limit} characters are rendered `
+            + `(source: ${source.length} characters) — use Copy or Save to get the full text]`);
     }
     if (elided.elided > 0) {
         notes.push(`[display shortened: ${elided.elided} long token(s) over ${LONG_TOKEN_RENDER_LIMIT} `
             + 'characters — use Copy or Save to get the full text]');
     }
-    return notes.length > 0 ? `${elided.text}\n\n${notes.join('\n')}` : elided.text;
+    return notes.length > 0 ? `${limited.text}\n\n${notes.join('\n')}` : limited.text;
 }
 
 async function createModal(metadata, imageUrl = null, options = {}) {
@@ -2234,7 +2277,7 @@ async function createModal(metadata, imageUrl = null, options = {}) {
 
     const sectionModel = buildSections(metadata);
     const gridRows = buildGrid(metadata);
-    const generatorName = detectGenerator(metadata || {});
+    const generatorName = attributionLabel(metadata || {});
     const modalSettings = window.settings && typeof window.settings === 'object'
         ? window.settings
         : {};
@@ -2385,12 +2428,14 @@ async function createModal(metadata, imageUrl = null, options = {}) {
         if (cursor < text.length) target.appendChild(document.createTextNode(text.substring(cursor)));
     };
 
-    const createTextArea = (text, dataFields, highlight = false, sectionEditable = true, isRaw = false) => {
+    const createTextArea = (text, dataFields, highlight = false, sectionEditable = true, isRaw = false, maxText = null) => {
         const area = document.createElement('div');
         area.className = 'ai-meta-text-area';
         // 元データはそのまま保持し、描画だけを上限つきの形に整える。
+        // maxText はセクション全体の残り予算（子ブロックで共有する）。
         const sourceText = toDisplayText(text);
-        const displayText = buildSectionDisplayText(sourceText);
+        const cap = Number.isFinite(maxText) ? Math.max(0, sourceText ? Math.min(maxText, SECTION_TEXT_RENDER_LIMIT) : 0) : SECTION_TEXT_RENDER_LIMIT;
+        const displayText = buildSectionDisplayText(sourceText, cap);
         area.aiMetaSourceText = sourceText;
         // 表示が元データより短い（切り詰め／トークン省略）場合、その本文を編集
         // させると保存・コピーが欠けた文になる。上限が効いたセクションは
@@ -2484,22 +2529,40 @@ async function createModal(metadata, imageUrl = null, options = {}) {
         const body = document.createElement('div');
         body.className = 'ai-meta-section-body';
         if (sectionModelItem.children && sectionModelItem.children.length > 0) {
+            // 子ブロックは 1 セクションぶんの予算を共有する。子ごとに上限を
+            // 当てると、子が多いセクションで合計が上限を超えてしまう。
+            let budgetLeft = SECTION_TEXT_RENDER_LIMIT;
+            let hiddenBlocks = 0;
             sectionModelItem.children.forEach(child => {
+                if (budgetLeft <= 0) {
+                    hiddenBlocks += 1;
+                    return;
+                }
                 const block = document.createElement('div');
                 block.className = 'ai-meta-char-block';
                 const childLabel = document.createElement('div');
                 childLabel.className = 'ai-meta-char-label';
                 childLabel.textContent = child.label;
                 block.appendChild(childLabel);
-                block.appendChild(createTextArea(
+                const childArea = createTextArea(
                     child.text,
                     child.dataFields,
                     false,
                     sectionModelItem.editable !== false,
-                    sectionModelItem.kind === 'raw' || sectionModelItem.rawText === true
-                ));
+                    sectionModelItem.kind === 'raw' || sectionModelItem.rawText === true,
+                    budgetLeft
+                );
+                budgetLeft -= childArea.textContent.length;
+                block.appendChild(childArea);
                 body.appendChild(block);
             });
+            if (hiddenBlocks > 0) {
+                const note = document.createElement('div');
+                note.className = 'ai-meta-text-area empty';
+                note.textContent = `[display limited: ${hiddenBlocks} block(s) not rendered — `
+                    + 'use Copy or Save to get the full text]';
+                body.appendChild(note);
+            }
         } else {
             body.appendChild(createTextArea(
                 sectionModelItem.text,
@@ -3756,6 +3819,7 @@ window.createModal = createModal;
 window.createDownloaderModal = createDownloaderModal;
 window.detectGenerator = detectGenerator;
 window.buildSections = buildSections;
+window.attributionLabel = attributionLabel;
 window.buildGrid = buildGrid;
 // 文書2 の描画上限。値を1か所に定義し、テストから参照できる形にする。
 window.AI_META_RENDER_LIMITS = Object.freeze({

@@ -626,6 +626,10 @@ async function checkImageMetadata(img, requestOptions = {}) {
                         if (pendingBadge) {
                             const PENDING_BADGE_TIMEOUT_MS = 20000;
                             const timer = setTimeout(() => {
+                                // 後から始まった解析が新しいバッジを出している場合、
+                                // このタイマーは自分のバッジだけを片付ける（R11）。
+                                const state = imageAnalyzingBadgeStates.get(img);
+                                if (state && state.badge !== pendingBadge) return;
                                 clearImageAnalyzingBadge(img);
                             }, PENDING_BADGE_TIMEOUT_MS);
                             imageAnalyzingBadgeStates.set(img, { runId: null, badge: pendingBadge, timer });

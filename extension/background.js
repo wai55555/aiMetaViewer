@@ -284,6 +284,12 @@ try {
     emitFatalInitializationFailure();
 }
 
+// 分類器が読めなかった場合、表示ゲートは旧述語（キーの有無）へ退避する。
+// 静かに劣化させず、診断ログに 1 回だけ残す（R16）。
+if (typeof MetadataClassifier === 'undefined') {
+    debugLog('[AI Meta Viewer] classifier-missing: metadata_classifier.js was not loaded; the display gate falls back to key presence.');
+}
+
 // ブラウザAPI統一（Chrome/Firefox両対応）
 const browserAPI = (() => {
     if (typeof browser !== 'undefined') {

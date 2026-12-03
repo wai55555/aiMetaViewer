@@ -946,54 +946,33 @@
             if (budget.exhausted) break;
         }
 
-        // 出力から到達可能な有効ノード（リンクは両方向に辿る）。グラフに残った
-        // 別ワークフローの残骸を Unconnected として拾わないための範囲（REQ-S1）。
+        // 出力の上流（出力から到達可能な有効ノード）。グラフに残った別ワークフローの
+        // 残骸を「汎用テキスト推測」で拾わないための範囲（REQ-S1 / R7）。
+        // 出力が無い（__all__ のフォールバック）ときは範囲を定めない。
         const reachableFromOutputs = (() => {
             const reachable = new Set();
-            if (outputs.length === 1 && outputs[0].id === '__all__') {
-                for (const id of graph.nodes.keys()) reachable.add(id);
-                return reachable;
-            }
-            const outgoing = new Map();
-            for (const [id, links] of graph.inbound) {
-                for (const link of links) {
-                    const list = outgoing.get(link.originId);
-                    if (list) list.push(id);
-                    else outgoing.set(link.originId, [id]);
+            if (outputs.length === 1 && outputs[0].id === '__all__') return reachable;
+            for (const output of outputs) {
+                for (const id of ancestors(graph, output.id, budget)) {
+                    if (!consumeGraphWork(budget)) break;
+                    reachable.add(id);
                 }
-            }
-            const stack = outputs.map(output => String(output.id));
-            for (const id of ancestors(graph, outputs[0].id, budget)) stack.push(id);
-            while (stack.length && reachable.size < MAX_NODES && consumeGraphWork(budget)) {
-                const id = stack.pop();
-                if (!id || reachable.has(id) || !graph.nodes.has(id)) continue;
-                reachable.add(id);
-                for (const link of graph.inbound.get(id) || []) stack.push(link.originId);
-                for (const next of outgoing.get(id) || []) stack.push(next);
-                for (const output of outputs) if (output.id === id && !reachable.has(id)) reachable.add(id);
+                if (budget.exhausted) break;
             }
             return reachable;
         })();
-        // リンクを1本でも持つノードの集合（両方向）。ノードごとに全ノードを
-        // 走査すると O(n^2) になるため、1回だけ作る。
-        const linkedNodeIds = new Set();
-        for (const [id, links] of graph.inbound) {
-            if (links.length > 0) linkedNodeIds.add(String(id));
-            for (const link of links) linkedNodeIds.add(String(link.originId));
-        }
-        const hasLinks = node => linkedNodeIds.has(String(node.id));
 
         // Keep prompt nodes that do not feed a sampler's positive/negative input
         // visible, with an explicit unconnected classification in the UI.
-        // 出力から到達できないノードは、検証済みのテキスト担体か、リンクを1本も
-        // 持たない孤立ノードの場合だけ見る（数式・寸法計算の残骸を拾わない）。
+        // 検証済みのテキスト担体（CLIPTextEncode 等）は到達性に関係なく見る
+        // （死枝にリンクされた本物のプロンプトを落とさない / R6）。
+        // 汎用テキスト推測（未知ノード）だけを「出力から到達可能」に限定する。
         for (const node of allNodes) {
             if (!hasGenerationAnchor) break;
             if (!consumeGraphWork(budget)) break;
             if (connectedPromptIds.has(node.id)) continue;
             const carrier = isTextCarrier(node);
-            const inScope = reachableFromOutputs.has(node.id) || (!carrier ? false : !hasLinks(node));
-            if (!inScope) continue;
+            if (!carrier && !reachableFromOutputs.has(node.id)) continue;
             let text = '';
             if (carrier) {
                 const ctx = createTextContext(graph);
@@ -1133,12 +1112,18 @@
     function looksLikeGraphRecord(record) {
         if (!record || typeof record !== 'object' || Array.isArray(record)) return false;
         if (Array.isArray(record.nodes) || Array.isArray(record.links)) return true;
+        // API プロンプトは「直下の値がすべてノード」の形をしている。
+        // 記録の中にグラフ形の値が 1 つ混ざっているだけなら、記録として読む
+        // （以前は 1 つ見つけた時点で記録全体を捨てていた）。
+        let nodeLike = 0;
+        let objectEntries = 0;
         for (const key of Object.keys(record)) {
             const value = record[key];
-            if (value && typeof value === 'object' && !Array.isArray(value) &&
-                (value.class_type || value.inputs)) return true;
+            if (!value || typeof value !== 'object' || Array.isArray(value)) continue;
+            objectEntries += 1;
+            if (value.class_type || value.inputs) nodeLike += 1;
         }
-        return false;
+        return nodeLike >= 2 && nodeLike === objectEntries;
     }
 
     // 番兵値（REQ-L2 / D4）。seed の -1 は「未設定」であり、表示もしないし、
@@ -1282,6 +1267,9 @@
         for (const [label, value] of [
             ['extraMetadata', source.extraMetadata],
             ['generation_data', source.generation_data],
+            ['invokeai_metadata', source.invokeai_metadata],
+            ['sui_image_params', source.sui_image_params],
+            ['sd-metadata', source['sd-metadata']],
             ['Description', source.Description],
             ['Comment', source.Comment],
         ]) {
