@@ -285,6 +285,21 @@
         const resolver = textResolverFor(type);
         if (resolver && Array.isArray(resolver.widgets)) names = resolver.widgets;
         else if (/^CheckpointLoaderSimple$/i.test(type)) names = ['ckpt_name'];
+        // Widget order as declared by the node packs (INPUT_TYPES order):
+        // efficiency-nodes `TSC_EfficientLoader` and Easy-Use `fullLoader`.
+        // UI workflows keep the literal positive/negative here, not in `inputs`.
+        else if (/^Efficient Loader$/i.test(type)) names = [
+            'ckpt_name', 'vae_name', 'clip_skip', 'lora_name', 'lora_model_strength',
+            'lora_clip_strength', 'positive', 'negative', 'token_normalization',
+            'weight_interpretation', 'empty_latent_width', 'empty_latent_height', 'batch_size',
+        ];
+        else if (/^easy fullLoader$/i.test(type)) names = [
+            'ckpt_name', 'config_name', 'vae_name', 'clip_skip', 'lora_name',
+            'lora_model_strength', 'lora_clip_strength', 'resolution', 'empty_latent_width',
+            'empty_latent_height', 'positive', 'positive_token_normalization',
+            'positive_weight_interpretation', 'negative', 'negative_token_normalization',
+            'negative_weight_interpretation', 'batch_size', 'a1111_prompt_style',
+        ];
         else if (/^(?:UNETLoader|DiffusionModelLoader)$/i.test(type)) names = ['unet_name'];
         else if (/LoraLoaderModelOnly/i.test(type)) names = ['lora_name', 'strength_model'];
         else if (/LoraLoader/i.test(type)) names = ['lora_name', 'strength_model', 'strength_clip'];
@@ -747,12 +762,20 @@
             return cached.text;
         }
         const consumedBefore = new Set(ctx.consumed);
+        const truncationsBefore = ctx.truncations || 0;
         const text = computeNodeText(node, ctx);
-        if (ctx.memo) {
+        // 深さ上限・work 予算・経路内循環で打ち切られた結果は、別の経路では
+        // 解決できることがある。メモ化すると取得できる文字列まで落ちる。
+        const truncated = (ctx.truncations || 0) !== truncationsBefore;
+        if (ctx.memo && !truncated) {
             const consumed = [...ctx.consumed].filter(id => !consumedBefore.has(id));
             ctx.memo.set(node.id, { text, consumed });
         }
         return text;
+    }
+
+    function noteTextTruncation(ctx) {
+        ctx.truncations = (ctx.truncations || 0) + 1;
     }
 
     function computeNodeText(node, ctx) {
@@ -760,8 +783,14 @@
         const resolver = node.resolver || null;
         const fields = resolver ? null : legacyEncoderFields(node);
         if (!resolver && !fields) return '';
-        if (ctx.seen.has(node.id) || ctx.depth >= MAX_TEXT_DEPTH) return '';
-        if (ctx.work && ctx.work.remaining <= 0) return '';
+        if (ctx.seen.has(node.id) || ctx.depth >= MAX_TEXT_DEPTH) {
+            noteTextTruncation(ctx);
+            return '';
+        }
+        if (ctx.work && ctx.work.remaining <= 0) {
+            noteTextTruncation(ctx);
+            return '';
+        }
         if (ctx.work) ctx.work.remaining -= 1;
         ctx.seen.add(node.id);
         ctx.depth += 1;
@@ -780,7 +809,12 @@
                 }
                 if (values.length === 0) return '';
                 ctx.consumed.add(node.id);
-                return values.join(delimiter);
+                const joined = values.join(delimiter);
+                // 連結経路も非連結経路と同じ上限で切り詰める（表示の上限に
+                // 経路ごとの差を作らない）。
+                return joined.length > MAX_RESOLVED_TEXT_LENGTH
+                    ? joined.slice(0, MAX_RESOLVED_TEXT_LENGTH)
+                    : joined;
             }
             const values = [];
             for (const field of (resolver ? resolver.fields : fields)) {
@@ -810,6 +844,7 @@
             consumed: new Set(),
             memo: shared.memo,
             work: shared.work,
+            truncations: 0,
         };
     }
 
@@ -1397,11 +1432,27 @@
         for (let index = 0; index < text.length; index += 1) {
             const char = text[index];
             if (quote) {
+                // エスケープされた引用符（`\"`）は引用領域を閉じない。
+                if (char === '\\' && index + 1 < text.length) {
+                    index += 1;
+                    continue;
+                }
                 if (char === quote) quote = '';
                 continue;
             }
             if (char === '"' || char === "'") {
-                quote = char;
+                // 値の開始位置にある引用符だけを引用領域として扱う。`it's` の
+                // ような語中のアポストロフィで以降の分割が止まらないようにする。
+                let previous = '';
+                for (let back = index - 1; back >= 0 && back > index - 8; back -= 1) {
+                    const candidate = text[back];
+                    if (candidate === ' ' || candidate === '\t') continue;
+                    previous = candidate;
+                    break;
+                }
+                const startsValue = char === '"' || previous === '' ||
+                    previous === ':' || previous === ',' || previous === '(' || previous === '[';
+                if (startsValue) quote = char;
                 continue;
             }
             if (char !== ',') continue;

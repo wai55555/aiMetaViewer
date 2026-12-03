@@ -538,3 +538,22 @@ test('追補5: a very wide PNG is probed from its leading pixels only', () => {
     // この上限を大きく超える。余裕を持たせた上限だけを置く。
     assert.ok(elapsed < 5000, `probe took ${elapsed}ms`);
 });
+
+test('追補5: a large RGB payload is probed with the RGB capacity', () => {
+    const context = loadScannerContext();
+    // 512x512 RGB は 786,432 bit 使える。32KiB 超（262,144 bit 超）のペイロードは
+    // Alpha 用の容量（width*height）で判定すると落ちる。
+    const payload = `{"prompt":"${'x'.repeat(33000)}"}`;
+    assert.ok(payload.length * 8 > 512 * 512);
+    const png = stealthRgbPng(context, payload, { width: 512, height: 512 });
+
+    const probe = context.probeStealthSignature(exactArrayBuffer(png));
+    assert.ok(probe, 'the probe matches a payload the extractor can read');
+    assert.equal(probe.signature, 'stealth_rgbinfo');
+    assert.equal(probe.bitLength, payload.length * 8);
+
+    // 抽出側も同じペイロードを読める。
+    const scanned = context.scanPngMetadataBuffer(exactArrayBuffer(png), { forceStealth: true });
+    assert.ok(scanned.stealth, 'the extractor reads the same payload');
+    assert.equal(scanned.stealth.value, payload);
+});

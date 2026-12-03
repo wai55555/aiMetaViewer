@@ -36,14 +36,15 @@ test('a negative seed keeps its sign and digits', () => {
 });
 
 test('safe integers and floats inside the same graph are untouched', () => {
+    // 9007199254740991 は Number.MAX_SAFE_INTEGER。引用符化の対象外。
     const result = summarize({
         prompt: json({
-            '1': { class_type: 'KSampler', inputs: { seed: 9007199254740992, steps: 20, cfg: 7.5, positive: ['2', 0] } },
+            '1': { class_type: 'KSampler', inputs: { seed: 9007199254740991, steps: 20, cfg: 7.5, positive: ['2', 0] } },
             '2': { class_type: 'CLIPTextEncode', inputs: { text: 'a prompt' } },
         }),
     });
     const rows = Object.fromEntries(result.grid.map(row => [row.key, row.value]));
-    assert.equal(rows.Seed, '9007199254740992');
+    assert.equal(rows.Seed, '9007199254740991');
     assert.equal(rows.Steps, '20');
     assert.equal(rows.CFG, '7.5');
 });
@@ -162,7 +163,11 @@ test('a repeated concatenation graph resolves in bounded time', () => {
     const result = summarize({ prompt: nodes });
     const elapsed = Date.now() - started;
     assert.ok(elapsed < 5000, `resolution took ${elapsed}ms`);
-    assert.equal(result.positive.length >= 1, true);
+    // 14 段の 5 分岐を 'seed text' の空白連結で解いた結果。
+    assert.equal(result.positive.length, 1);
+    const text = result.positive[0].text;
+    assert.equal(text.length, 62499);
+    assert.equal(text.split(' ').every(word => word === 'seed' || word === 'text'), true);
 });
 
 test('concatenated text stays under the rendering bound', () => {
@@ -187,5 +192,110 @@ test('concatenated text stays under the rendering bound', () => {
 
     const result = summarize({ prompt: nodes });
     const positive = result.positive[0].text;
-    assert.equal(positive.length <= 65536, true, `resolved text is ${positive.length} characters`);
+    // 4000 → 8000 → ... → 64000 で止まる（次は 128000 で上限を超える）。
+    assert.equal(positive.length, 64000);
+    assert.equal(/^x+$/.test(positive), true);
+});
+
+test('an apostrophe inside a value does not stop the settings split', () => {
+    const rows = a1111GridRows("Steps: 20, Sampler: Euler, Hires prompt: it's a cat, Hires steps: 10, CFG scale: 7");
+    assert.deepEqual(rows.map(row => row.key), ['Steps', 'Sampler', 'Hires prompt', 'Hires steps', 'CFG scale']);
+    assert.equal(rows[2].value, "it's a cat");
+    assert.equal(rows[3].value, '10');
+    // 単一引用符で囲まれた値の中のカンマは一体のまま。
+    const quoted = a1111GridRows("Steps: 20, Hires prompt: 'a, b', CFG scale: 7");
+    assert.deepEqual(quoted.map(row => row.key), ['Steps', 'Hires prompt', 'CFG scale']);
+    assert.equal(quoted[1].value, "'a, b'");
+});
+
+test('an escaped double quote does not close the quoted value', () => {
+    const rows = a1111GridRows('Steps: 20, Lora hashes: "a\\"b: h1, c: h2", CFG scale: 7');
+    assert.deepEqual(rows.map(row => row.key), ['Steps', 'Lora hashes', 'CFG scale']);
+    assert.equal(rows[1].value, '"a\\"b: h1, c: h2"');
+});
+
+test('UI-format loaders read the literal positive/negative from their widgets', () => {
+    const cases = [
+        {
+            type: 'Efficient Loader',
+            positiveSlot: 1,
+            negativeSlot: 2,
+            outputs: [
+                { name: 'MODEL', slot_index: 0 },
+                { name: 'CONDITIONING+', slot_index: 1 },
+                { name: 'CONDITIONING-', slot_index: 2 },
+                { name: 'LATENT', slot_index: 3 },
+            ],
+            widgets: ['model.safetensors', 'Baked VAE', -2, 'None', 1, 1, 'literal positive', 'literal negative',
+                'none', 'comfy', 1024, 1024, 1],
+        },
+        {
+            type: 'easy fullLoader',
+            positiveSlot: 4,
+            negativeSlot: 5,
+            outputs: [
+                { name: 'pipe', slot_index: 0 },
+                { name: 'model', slot_index: 1 },
+                { name: 'vae', slot_index: 2 },
+                { name: 'clip', slot_index: 3 },
+                { name: 'positive', slot_index: 4 },
+                { name: 'negative', slot_index: 5 },
+                { name: 'latent', slot_index: 6 },
+            ],
+            widgets: ['model.safetensors', 'Default', 'Baked VAE', -2, 'None', 1, 1, '512 x 512',
+                512, 512, 'literal positive', 'none', 'comfy', 'literal negative', 'none', 'comfy', 1, false],
+        },
+    ];
+
+    for (const item of cases) {
+        const result = summarize({ workflow: {
+            nodes: [
+                { id: 1, type: item.type, widgets_values: item.widgets, inputs: [], outputs: item.outputs },
+                {
+                    id: 2,
+                    type: 'KSampler',
+                    widgets_values: [1, 'fixed', 20, 5, 'euler', 'normal', 1],
+                    inputs: [{ name: 'positive', link: 1 }, { name: 'negative', link: 2 }],
+                },
+                { id: 3, type: 'SaveImage', inputs: [{ name: 'images', link: 3 }] },
+            ],
+            links: [
+                [1, 1, item.positiveSlot, 2, 0, 'CONDITIONING'],
+                [2, 1, item.negativeSlot, 2, 1, 'CONDITIONING'],
+                [3, 2, 0, 3, 0, 'LATENT'],
+            ],
+        } });
+        assert.deepEqual(result.positive.map(entry => entry.text), ['literal positive'], item.type);
+        assert.deepEqual(result.negative.map(entry => entry.text), ['literal negative'], item.type);
+    }
+});
+
+test('a concatenation result is capped at the same length as a direct encoder', () => {
+    const result = summarize({ prompt: {
+        '1': { class_type: 'StringConcatenate', inputs: { string_a: 'y'.repeat(100000), string_b: '', delimiter: '' } },
+        '2': { class_type: 'KSampler', inputs: { seed: 1, positive: ['1', 0] } },
+        '3': { class_type: 'SaveImage', inputs: { images: ['2', 0] } },
+    } });
+    assert.equal(result.positive[0].text.length, 65536);
+});
+
+test('a depth-limited result is not reused by a shallower path', () => {
+    // positive 側は 16 段の鎖で、深さ上限 16 にちょうど達した位置の '1' が ''
+    // になる。鎖の各段は 'tail' を持つので、打ち切られた結果がメモ化されると
+    // negative 側（'1' へ直結）でも '' が返り、取得できる文字列が消える。
+    const nodes = { '1': { class_type: 'Text Prompt (JPS)', inputs: { text: 'shared prompt' } } };
+    let previous = '1';
+    for (let level = 0; level < 16; level += 1) {
+        const id = String(10 + level);
+        nodes[id] = {
+            class_type: 'StringConcatenate',
+            inputs: { string_a: [previous, 0], string_b: 'tail', delimiter: ' ' },
+        };
+        previous = id;
+    }
+    nodes['50'] = { class_type: 'KSampler', inputs: { seed: 1, positive: [previous, 0], negative: ['1', 0] } };
+    nodes['51'] = { class_type: 'SaveImage', inputs: { images: ['50', 0] } };
+
+    const result = summarize({ prompt: nodes });
+    assert.deepEqual(result.negative.map(entry => entry.text), ['shared prompt']);
 });

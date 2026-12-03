@@ -752,7 +752,10 @@
             if (bitLength === 0) continue;
             const byteLimit = signatureInfo.compressed ? MAX_STEALTH_COMPRESSED_BYTES : MAX_STEALTH_METADATA_BYTES;
             if (bitLength > byteLimit * 8) continue;
-            if (STEALTH_HEADER_BITS + bitLength > width * height) continue;
+            // 容量はモード別の総ビット数で判定する。RGB は 1 画素 3 ビット
+            // 使えるので、抽出側（makeCandidate の totalBits）と同じ上限になる。
+            const totalBits = mode === 'RGB' ? width * height * 3 : width * height;
+            if (STEALTH_HEADER_BITS + bitLength > totalBits) continue;
             return {
                 matched: true,
                 signature,
