@@ -454,6 +454,22 @@ class PersistentLRUCache {
                         configurable: true,
                     });
                 }
+                if (metadata && typeof metadata === 'object') {
+                    if (cachedValue.animatedWebp === true) {
+                        Object.defineProperty(metadata, 'cacheEntryAnimatedWebp', {
+                            value: true,
+                            enumerable: false,
+                            configurable: true,
+                        });
+                    }
+                    if (cachedValue.parserReason) {
+                        Object.defineProperty(metadata, 'cacheEntryReason', {
+                            value: cachedValue.parserReason,
+                            enumerable: false,
+                            configurable: true,
+                        });
+                    }
+                }
                 return metadata;
             }
             if (cachedValue && typeof cachedValue === 'object' &&
@@ -500,13 +516,16 @@ class PersistentLRUCache {
 
             this.index.set(url, { t: Date.now(), s: size });
             this.totalBytes += size;
-            const cacheValue = options.scannerVersion || options.parserVersion || options.videoParserVersion || options.parserState
+            const cacheValue = options.scannerVersion || options.parserVersion || options.videoParserVersion ||
+                options.parserState || options.animatedWebp === true || options.parserReason
                 ? {
                     [CACHE_ENTRY_MARKER]: true,
                     ...(options.scannerVersion ? { scannerVersion: options.scannerVersion } : {}),
                     ...(options.parserVersion ? { parserVersion: options.parserVersion } : {}),
                     ...(options.videoParserVersion ? { videoParserVersion: options.videoParserVersion } : {}),
                     ...(options.parserState ? { parserState: options.parserState } : {}),
+                    ...(options.animatedWebp === true ? { animatedWebp: true } : {}),
+                    ...(options.parserReason ? { parserReason: options.parserReason } : {}),
                     metadata,
                 }
                 : metadata;
@@ -1658,7 +1677,8 @@ function requestImageMetadata(imageUrl, { tabId = null, priority = ANALYSIS_PRIO
     order = ANALYSIS_ORDER_FIFO, forceStealth = false, skipAnimatedWebp = false } = {}) {
     const existing = inFlightAnalyses.get(imageUrl);
     if (existing && !existing.settled && existing.signal && !existing.signal.aborted) {
-        if (existing.forceStealth === forceStealth) {
+        if (existing.forceStealth === forceStealth &&
+            existing.skipAnimatedWebp === skipAnimatedWebp) {
             existing.activeRefs += 1;
             // 後から届いた高優先度要求へ引き上げる
             if (priority > existing.priority) existing.priority = priority;
@@ -1666,8 +1686,9 @@ function requestImageMetadata(imageUrl, { tabId = null, priority = ANALYSIS_PRIO
             return existing.promise;
         }
         // Stealth 強制判定と通常解析は同じ結果を共有できないため、
-        // 進行中の解析が終わってから要求し直す。
-        return existing.promise.finally(() => requestImageMetadata(imageUrl, {
+        // 進行中の解析が終わってから要求し直す。再要求の結果をそのまま
+        // 呼び出し元へ返す（`finally` は戻り値を捨ててしまう）。
+        return existing.promise.then(() => requestImageMetadata(imageUrl, {
             tabId, priority, order, forceStealth, skipAnimatedWebp,
         }));
     }
@@ -3242,7 +3263,12 @@ async function handleFetchVideoMetadata(videoUrl, signal, cacheUrl) {
             return { success: true, analysisState: 'resolved', metadata, format: parserResult.format || 'video' };
         }
         if (state === 'empty-confirmed' || state === 'unsupported-format') {
-            await metadataCache.set(cacheUrl, {}, {
+            // 表示は空でも、抽出済みの来歴はキャッシュに残す（表示ゲートは
+            // 抽出結果を壊さない）。読み出し時は parserState が空確定なので
+            // 表示には回らない。
+            const provenance = parserResult?.suppressedMetadata;
+            const cachedMetadata = provenance && typeof provenance === 'object' ? provenance : {};
+            await metadataCache.set(cacheUrl, cachedMetadata, {
                 parserState: state,
                 videoParserVersion: VIDEO_PARSER_CACHE_VERSION,
             });
@@ -3420,7 +3446,7 @@ async function handleFetchImageMetadata(imageUrl) {
     }
 
     // 1. キャッシュチェック (Async)
-    const cachedMetadata = requestContext?.forceStealth === true
+    let cachedMetadata = requestContext?.forceStealth === true
         ? undefined
         : await metadataCache.get(imageUrl);
     const isSafetensorsUrl = imageUrl.toLowerCase().includes('.safetensors') || imageUrl.toLowerCase().includes('format=safetensor');
@@ -3433,6 +3459,25 @@ async function handleFetchImageMetadata(imageUrl) {
                 ? 'hit-positive'
                 : 'legacy-empty-reparse';
     debugLog({ category: 'cache', phase: 'background', event: 'cache-lookup', cacheState, urlId });
+
+    if (cachedMetadata !== undefined) {
+        // アニメーション WebP は要求ごとの指定で扱いが変わる。キャッシュは
+        // どちらの指定で作られた結果かを持つので、指定が違えば使い回さない。
+        const cachedAnimated = cachedMetadata.cacheEntryAnimatedWebp === true;
+        const cachedSkipReason = cachedMetadata.cacheEntryReason === 'animated-webp-skipped';
+        if (skipAnimatedWebp && cachedAnimated) {
+            return {
+                success: true,
+                metadata: {},
+                analysisState: 'confirmed-empty',
+                parserState: 'unsupported-format',
+                cached: true,
+            };
+        }
+        if (!skipAnimatedWebp && cachedSkipReason) {
+            cachedMetadata = undefined;
+        }
+    }
 
     if (cachedMetadata !== undefined) {
         debugLog('[AI Meta Viewer] Cache lookup result:', {
@@ -5646,18 +5691,25 @@ async function handleFetchImageMetadata(imageUrl) {
         if (metadataState === 'unresolved') {
             throw new Error('Metadata parsing did not produce a complete representation.');
         }
+        const animatedWebp = metadata.webpAnimated === true || metadata.parserReason === 'animated-webp-skipped';
         if (metadataState === 'empty-confirmed' || metadataState === 'unsupported-format') {
             // ローカルファイルの「空」は後から変わり得るので残さない。
             if (!isFileScheme) {
                 await metadataCache.set(imageUrl, {}, {
                     parserVersion: PARSER_CACHE_VERSION,
                     parserState: metadataState,
+                    parserReason: metadata.parserReason,
+                    animatedWebp,
                 });
             }
         } else if (Object.keys(metadata).length > 0) {
-            if (metadata.metadataPartial !== true) {
+            // 表示ゲートで空に落ちる結果（Software だけ等）は正キャッシュに
+            // しない。URL だけをキーにしているため、後から中身が変わった
+            // 画像で古い結果が返り続けてしまう。
+            if (metadata.metadataPartial !== true && hasDisplayableMetadata(metadata)) {
                 await metadataCache.set(imageUrl, metadata, {
                     parserVersion: PARSER_CACHE_VERSION,
+                    animatedWebp,
                 });
             }
         }

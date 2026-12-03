@@ -731,3 +731,27 @@ test('WebM keeps ENCODER when real tags are present', async () => {
     assert.equal(metadata['Video Tag: ENCODER'], 'Lavf58.45.100');
     assert.ok(Array.isArray(metadata['WebM Tags']));
 });
+
+test('provenance-only video metadata stays in the extraction for the cache', async () => {
+    const tags = webmTags('ENCODER', 'Lavf58.45.100');
+    const info = ebmlElement('1549a966', Buffer.alloc(0));
+    const segment = ebmlElement('18538067', Buffer.concat([info, tags]));
+    const header = ebmlElement('1a45dfa3', ebmlElement('4282', utf8('webm')));
+    const bytes = Buffer.concat([header, segment]);
+
+    // 表示は空のままだが、落とした来歴は結果に残る（キャッシュへ渡せる）。
+    const extracted = extractWebmVideoMetadata(bytes, { inputComplete: true });
+    assert.equal(extracted.parserState, 'empty-confirmed');
+    assert.deepEqual(Object.keys(extracted), []);
+    assert.equal(extracted.suppressedMetadata?.['Video Tag: ENCODER'], 'Lavf58.45.100');
+
+    const scanned = await scanWebmVideoMetadata(async (offset, length) =>
+        bytes.subarray(offset, offset + length), bytes.length);
+    assert.equal(scanned.parserState, 'empty-confirmed');
+    assert.deepEqual(Object.keys(scanned), []);
+    assert.equal(scanned.suppressedMetadata?.['Video Tag: ENCODER'], 'Lavf58.45.100');
+
+    const tagsOnly = parseWebmTagsElement(tags, { inputComplete: true });
+    assert.equal(tagsOnly.parserState, 'empty-confirmed');
+    assert.equal(tagsOnly.suppressedMetadata?.['Video Tag: ENCODER'], 'Lavf58.45.100');
+});
