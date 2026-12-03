@@ -306,3 +306,118 @@ test('a depth-limited result is not reused by a shallower path', () => {
     assert.equal(truncated, Array.from({ length: 16 }, () => 'tail').join(' '));
     assert.equal(truncated.length, 79);
 });
+
+test('a long fractional part does not hide a large integer', () => {
+    // 小数部が 16 桁以上あっても、数値全体を 1 トークンとして読む。
+    const result = summarize({
+        prompt: '{"1":{"class_type":"KSampler","inputs":{"seed":9007199254740993,"cfg":0.123456789012345678,"positive":["2",0]}},'
+            + '"2":{"class_type":"CLIPTextEncode","inputs":{"text":"a prompt"}}}',
+    });
+    assert.equal(result.grid.find(row => row.key === 'Seed').value, '9007199254740993');
+    assert.equal(result.grid.find(row => row.key === 'CFG').value, '0.12345678901234568');
+});
+
+test('a UI-format seed linked to a value node reaches the grid', () => {
+    const result = summarize({ workflow: {
+        nodes: [
+            { id: 1, type: 'PrimitiveInt', widgets_values: [424242], inputs: [] },
+            {
+                id: 2,
+                type: 'KSampler',
+                widgets_values: [7, 'fixed', 20, 5, 'euler', 'normal', 1],
+                inputs: [
+                    { name: 'seed', type: 'INT', link: 1 },
+                    { name: 'positive', type: 'CONDITIONING', link: 2 },
+                ],
+            },
+            { id: 3, type: 'CLIPTextEncode', widgets_values: ['a prompt'], inputs: [] },
+            { id: 4, type: 'SaveImage', inputs: [{ name: 'images', link: 3 }] },
+        ],
+        links: [
+            [1, 1, 0, 2, 0, 'INT'],
+            [2, 3, 0, 2, 1, 'CONDITIONING'],
+            [3, 2, 0, 4, 0, 'LATENT'],
+        ],
+    } });
+    // ウィジェット値（リンク作成時の控え）ではなく、リンク先の値を使う。
+    assert.equal(result.grid.find(row => row.key === 'Seed').value, '424242');
+});
+
+test('a merged value graph resolves within the shared work budget', () => {
+    // 1 つの値ノードへ多数のサンプラーが合流する。探索は共有予算とメモで
+    // 頭打ちになる（値はすべて同じ）。
+    const nodes = { '1': { class_type: 'PrimitiveInt', inputs: { value: 31337 } } };
+    for (let index = 0; index < 200; index += 1) {
+        nodes[String(10 + index)] = {
+            class_type: 'KSampler',
+            inputs: { seed: ['1', 0], steps: 20, positive: ['900', 0] },
+        };
+    }
+    nodes['900'] = { class_type: 'CLIPTextEncode', inputs: { text: 'shared positive' } };
+    nodes['901'] = { class_type: 'SaveImage', inputs: { images: ['10', 0] } };
+
+    const started = Date.now();
+    const result = summarize({ prompt: nodes });
+    const elapsed = Date.now() - started;
+    assert.equal(result.grid.find(row => row.key === 'Seed').value, '31337');
+    assert.ok(elapsed < 2000, `resolution took ${elapsed}ms`);
+});
+
+test('a zeroed branch does not hide the same encoder reached directly', () => {
+    const result = summarize({ prompt: {
+        '1': { class_type: 'CLIPTextEncode', inputs: { text: 'shared prompt' } },
+        '2': { class_type: 'ConditioningZeroOut', inputs: { conditioning: ['1', 0] } },
+        '3': {
+            class_type: 'ConditioningCombine',
+            inputs: { conditioning_1: ['1', 0], conditioning_2: ['2', 0] },
+        },
+        '4': { class_type: 'KSampler', inputs: { seed: 1, positive: ['3', 0] } },
+        '5': { class_type: 'SaveImage', inputs: { images: ['4', 0] } },
+    } });
+    assert.deepEqual(result.positive.map(entry => entry.text), ['shared prompt']);
+    assert.equal(
+        result.unconnected.some(entry => entry.text === 'shared prompt' && /ConditioningZeroOut/.test(entry.label)),
+        true,
+        'the zeroed path stays visible as such'
+    );
+});
+
+test('a graph whose text is cut short reports the limit', () => {
+    // 深さ上限に当たる鎖（16 段）で本文が欠ける。
+    const nodes = { '1': { class_type: 'Text Prompt (JPS)', inputs: { text: 'shared prompt' } } };
+    let previous = '1';
+    for (let level = 0; level < 16; level += 1) {
+        const id = String(10 + level);
+        nodes[id] = { class_type: 'StringConcatenate', inputs: { string_a: [previous, 0], string_b: 'tail', delimiter: ' ' } };
+        previous = id;
+    }
+    nodes['50'] = { class_type: 'KSampler', inputs: { seed: 1, positive: [previous, 0], negative: ['1', 0] } };
+    nodes['51'] = { class_type: 'SaveImage', inputs: { images: ['50', 0] } };
+
+    const result = summarize({ prompt: nodes });
+    assert.equal(result.limited, true, 'a truncated resolution is reported as limited');
+});
+
+test('a long literal from a direct encoder is kept in full', () => {
+    const literal = 'p'.repeat(70000);
+    const result = summarize({ prompt: {
+        '1': { class_type: 'CLIPTextEncode', inputs: { text: literal } },
+        '2': { class_type: 'KSampler', inputs: { seed: 1, positive: ['1', 0] } },
+        '3': { class_type: 'SaveImage', inputs: { images: ['2', 0] } },
+    } });
+    // 直接書かれた本文は切り詰めない（表示側が上限を当て、コピーは全文）。
+    assert.equal(result.positive[0].text.length, 70000);
+});
+
+test('a loader literal follows the verified output slot, not the consumer name', () => {
+    // Efficient Loader の負側出力（slot 2）をサンプラーの positive へ繋ぐ。
+    const result = summarize({ prompt: {
+        '1': {
+            class_type: 'Efficient Loader',
+            inputs: { ckpt_name: 'model.safetensors', positive: 'loader positive', negative: 'loader negative' },
+        },
+        '2': { class_type: 'KSampler', inputs: { seed: 1, positive: ['1', 2] } },
+        '3': { class_type: 'SaveImage', inputs: { images: ['2', 0] } },
+    } });
+    assert.deepEqual(result.positive.map(entry => entry.text), ['loader negative']);
+});

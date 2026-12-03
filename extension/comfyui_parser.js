@@ -209,7 +209,7 @@
     // Seed などの 64bit 整数は JSON.parse の Number 変換で精度を落とす
     // （9007199254740993 -> 9007199254740992）。文字列内を避けて安全整数を
     // 超える整数リテラルだけを引用符で包み、値の桁をそのまま残す。
-    const INTEGER_TOKEN = /^-?\d+/;
+    const NUMBER_TOKEN = /^-?\d+(?:\.\d+)?(?:[eE][-+]?\d+)?/;
 
     function quoteUnsafeIntegers(text) {
         if (!/\d{16}/.test(text)) return text;
@@ -234,12 +234,14 @@
                 continue;
             }
             if (char === '-' || (char >= '0' && char <= '9')) {
-                const token = INTEGER_TOKEN.exec(text.slice(index));
+                // 小数部・指数部まで含めて 1 つの数値として読む。整数部だけを
+                // 見て引用符を挿すと、長い小数部を持つ値を壊して JSON 全体が
+                // 解析できなくなる。
+                const token = NUMBER_TOKEN.exec(text.slice(index));
                 if (token) {
                     const literal = token[0];
-                    const trailing = text[index + literal.length] || '';
-                    const number = Number(literal);
-                    if (!Number.isSafeInteger(number) && trailing !== '.' && trailing !== 'e' && trailing !== 'E') {
+                    const isInteger = !/[.eE]/.test(literal);
+                    if (isInteger && !Number.isSafeInteger(Number(literal))) {
                         out += `"${literal}"`;
                     } else {
                         out += literal;
@@ -462,43 +464,97 @@
         return '';
     }
 
-    function linkedScalar(graph, raw, depth = 0) {
-        if (!graph || !Array.isArray(raw) || raw.length < 1) return '';
-        if (depth >= MAX_SCALAR_LINK_DEPTH) return '';
-        const node = graph.nodes.get(String(raw[0]));
+    // 値ノードの探索は、合流の多いグラフで経路ごとに繰り返され得る。
+    // 共有の作業予算とメモ（出力スロット・残り深さ単位）で頭打ちにする。
+    const MAX_SCALAR_WORK = 2000;
+
+    function createScalarState() {
+        return { memo: new Map(), work: { remaining: MAX_SCALAR_WORK } };
+    }
+
+    function scalarStateFor(graph) {
+        if (!graph.__aiMetaScalarState) {
+            Object.defineProperty(graph, '__aiMetaScalarState', {
+                value: createScalarState(),
+                enumerable: false,
+                configurable: true,
+            });
+        }
+        return graph.__aiMetaScalarState;
+    }
+
+    function scalarFromNode(graph, originId, outputSlot, depth, state) {
+        if (!graph || depth >= MAX_SCALAR_LINK_DEPTH) return '';
+        if (state.work.remaining <= 0) return '';
+        const node = graph.nodes.get(String(originId));
         if (!node) return '';
+        // 出力スロットと残り深さが違えば探索範囲も違う。同じ条件の結果だけ再利用する。
+        const memoKey = `${node.id}\0${outputSlot == null ? '*' : String(outputSlot)}\0${MAX_SCALAR_LINK_DEPTH - depth}`;
+        if (state.memo.has(memoKey)) return state.memo.get(memoKey);
+        state.work.remaining -= 1;
+        let text = '';
         const direct = scalarFromInputs(node.inputs);
-        if (direct) return direct;
-        if (Array.isArray(node.raw?.widgets_values)) {
+        if (direct) {
+            text = direct;
+        } else if (Array.isArray(node.raw?.widgets_values)) {
             for (const value of node.raw.widgets_values.slice(0, 8)) {
-                const text = display(value);
-                if (text) return text;
+                const candidate = display(value);
+                if (candidate) { text = candidate; break; }
             }
         }
-        for (const value of Object.values(node.inputs || {})) {
-            if (!Array.isArray(value) || value.length < 1) continue;
-            const text = linkedScalar(graph, value, depth + 1);
-            if (text) return text;
+        if (!text) {
+            // UI 形式ではリンクが graph.inbound にあり、inputs には無い。
+            for (const link of graph.inbound.get(String(node.id)) || []) {
+                text = scalarFromNode(graph, link.originId, link.originSlot, depth + 1, state);
+                if (text) break;
+            }
         }
-        return '';
+        if (!text) {
+            for (const value of Object.values(node.inputs || {})) {
+                if (!Array.isArray(value) || value.length < 1) continue;
+                text = scalarFromNode(graph, value[0], value[1], depth + 1, state);
+                if (text) break;
+            }
+        }
+        state.memo.set(memoKey, text);
+        return text;
+    }
+
+    function inboundLinkFor(graph, node, name) {
+        const links = graph?.inbound?.get(String(node.id)) || [];
+        const target = String(name || '').toLowerCase();
+        return links.find(link => String(link.name || '').toLowerCase() === target) || null;
     }
 
     /**
-     * `inputValue` のリンク解決版。API／UI 形式のリンク `[nodeId, slot]` を
-     * 上流の値ノードまで辿る（REQ: リンク経由の数値も Grid に出す）。
+     * `inputValue` のリンク解決版。API／UI 形式のリンクを上流の値ノードまで
+     * 辿る（REQ: リンク経由の数値も Grid に出す）。
+     *
+     * UI 形式のウィジェット値はリンク作成時の控えなので、リンクがある入力では
+     * リンク先の値を優先する。
      * @param {{nodes: Map}} graph
      * @param {object} node
      * @param {...string} names
      * @returns {string}
      */
     function inputValueFrom(graph, node, ...names) {
-        const direct = inputValue(node, ...names);
-        if (direct) return direct;
+        const state = graph ? scalarStateFor(graph) : createScalarState();
         for (const name of names) {
+            const link = graph ? inboundLinkFor(graph, node, name) : null;
+            if (link) {
+                const text = scalarFromNode(graph, link.originId, link.originSlot, 0, state);
+                if (text) return text;
+                // リンクがある入力のウィジェット値は実行値ではない。
+                continue;
+            }
             const raw = node.inputs?.[name];
-            if (!Array.isArray(raw)) continue;
-            const text = linkedScalar(graph, raw);
-            if (text) return text;
+            if (Array.isArray(raw) && raw.length >= 1) {
+                const text = scalarFromNode(graph, raw[0], raw[1], 0, state);
+                if (text) return text;
+                continue;
+            }
+            const direct = inputValue(node, name);
+            if (direct) return direct;
         }
         return '';
     }
@@ -513,7 +569,9 @@
     }
 
     function addUniqueBounded(items, seen, item, budget) {
-        const token = `${item.label}\0${item.text}`;
+        // ゼロ化された条件付けと有効なプロンプトは別物として扱う。同じ本文でも
+        // 片方が他方を打ち消してはいけない。
+        const token = `${item.label}\0${item.text}\0${item.zeroed === true ? 1 : 0}`;
         if (seen.has(token)) return true;
         if (items.length >= MAX_SUMMARY_ITEMS) {
             budget.exhausted = true;
@@ -776,6 +834,7 @@
 
     function noteTextTruncation(ctx) {
         ctx.truncations = (ctx.truncations || 0) + 1;
+        if (ctx.shared) ctx.shared.truncations = (ctx.shared.truncations || 0) + 1;
     }
 
     function computeNodeText(node, ctx) {
@@ -817,15 +876,22 @@
                     : joined;
             }
             const values = [];
+            let hasLinkedValue = false;
             for (const field of (resolver ? resolver.fields : fields)) {
+                const raw = node.inputs?.[field];
                 const value = resolveLinkedField(graph, node, field, ctx);
-                if (value && !values.includes(value)) values.push(value);
+                if (!value || values.includes(value)) continue;
+                values.push(value);
+                if (Array.isArray(raw) && raw.length >= 1) hasLinkedValue = true;
             }
             if (values.length === 0) return '';
             ctx.consumed.add(node.id);
             const joined = resolver && resolver.prefer
                 ? values[0]
                 : values.join(resolver ? resolver.join : '\n');
+            // 直接書かれた本文は切り詰めない（表示側が上限を当て、コピーは全文を
+            // 返す）。リンクを辿った合成結果だけを、作業量の上限として切り詰める。
+            if (!hasLinkedValue) return joined;
             return joined.length > MAX_RESOLVED_TEXT_LENGTH
                 ? joined.slice(0, MAX_RESOLVED_TEXT_LENGTH)
                 : joined;
@@ -844,6 +910,7 @@
             consumed: new Set(),
             memo: shared.memo,
             work: shared.work,
+            shared,
             truncations: 0,
         };
     }
@@ -957,6 +1024,21 @@
         return display(raw);
     }
 
+    /**
+     * 出力スロットの意味（検証済みの表がある場合だけ）。
+     * @param {object} node
+     * @param {number|string|null} outputSlot
+     * @returns {'positive'|'negative'|''}
+     */
+    function outputSlotSemantic(node, outputSlot) {
+        const slot = outputSlot == null || outputSlot === '' ? null : Number(outputSlot);
+        if (!Number.isSafeInteger(slot) || slot < 0) return '';
+        const slots = OUTPUT_SLOTS.get(normalizeResolverType(node?.type));
+        if (!slots) return '';
+        const semantic = slots[slot];
+        return semantic === 'positive' || semantic === 'negative' ? semantic : '';
+    }
+
     function textNodesFrom(graph, startId, outputSlot, budget, portName = '', textState = null) {
         const found = [];
         const seen = new Set();
@@ -994,7 +1076,10 @@
             const zeroed = current.zeroed || /^ConditioningZeroOut$/i.test(node.type);
             const links = inboundForOutput(graph, id, current.outputSlot, current.portName);
             if (links.length === 0) {
-                const literal = portLiteralText(node, current.portName);
+                // リンクが無い場合も、検証済みの出力スロットの意味を優先する
+                // （負側の出力を正側へ繋いだ場合に別のプロンプトを出さない）。
+                const literalPort = outputSlotSemantic(node, current.outputSlot) || current.portName;
+                const literal = portLiteralText(node, literalPort);
                 if (literal) {
                     promptNodeIds.add(id);
                     const entry = { label: node.title, text: literal };
@@ -1035,7 +1120,7 @@
         };
         // Resolution results are shared across every output/sampler of this
         // graph so a repeated subtree is evaluated once.
-        const textState = { memo: new Map(), work: { remaining: MAX_TEXT_WORK } };
+        const textState = { memo: new Map(), work: { remaining: MAX_TEXT_WORK }, truncations: 0 };
         const gridSeen = new Set();
         const addGrid = (key, value) => {
             const text = display(value);
@@ -1211,6 +1296,8 @@
             if (text) addUniqueBounded(result.unconnected, resultSeen.unconnected, { label: node.title, text }, budget);
         }
         if (budget.exhausted) result.limited = true;
+        // 深さ上限などで本文の一部が欠けた場合も「上限に当たった」と伝える。
+        if (textState.truncations > 0) result.limited = true;
         return result;
     }
 
