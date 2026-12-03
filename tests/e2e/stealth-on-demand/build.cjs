@@ -196,6 +196,7 @@ const CASES = [
             stealthSection: 'hidden: already detected',
             press: 'n/a',
             forced: 'payload',
+            forcedValue: ALPHA_PAYLOAD,
         },
     },
     {
@@ -315,6 +316,11 @@ function verify(testCase, buffer) {
     }
     if (expect.forced === null && forcedStealth) {
         problems.push('forced scan unexpectedly found a payload');
+    }
+    // 画面に出さないケースでも、強制スキャンの値は期待どおりか確かめる。
+    if (expect.forced === 'payload' && expect.forcedValue !== undefined &&
+        forcedStealth && forcedStealth.value !== expect.forcedValue) {
+        problems.push(`forced payload ${JSON.stringify(forcedStealth.value)} != ${JSON.stringify(expect.forcedValue)}`);
     }
     const wantsPayload = expect.press.startsWith('payload:');
 

@@ -198,7 +198,8 @@
         "eligible": true,
         "stealthSection": "hidden: already detected",
         "press": "n/a",
-        "forced": "payload"
+        "forced": "payload",
+        "forcedValue": "{\"prompt\":\"e2e alpha payload\",\"steps\":28}"
       },
       "comfy": null,
       "problems": []

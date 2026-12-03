@@ -718,3 +718,26 @@ test('未決4: Copy and Copy All keep children that the render budget skipped', 
         assert.equal(all.includes(childText), true, `child ${index} is in Copy All Data`);
     }
 });
+
+test('未決4: a long literal from a direct encoder is copied in full', async () => {
+    const { context, document, clipboard } = loadUi();
+    // エンコーダー直書きの長い本文。表示は上限で切り詰めるが、コピーは全文。
+    const literal = Array.from({ length: 14000 }, (_, index) => `tag${index}`).join(' ');
+    assert.ok(literal.length > 70000);
+    const overlay = await openModal(context, document, {
+        prompt: {
+            '1': { class_type: 'CLIPTextEncode', inputs: { text: literal } },
+            '2': { class_type: 'KSampler', inputs: { seed: 1, positive: ['1', 0] } },
+            '3': { class_type: 'SaveImage', inputs: { images: ['2', 0] } },
+        },
+    }, 'https://example.test/literal.png');
+    const content = overlay.querySelector('.ai-meta-modal-content');
+    const section = sectionNode(content, 'comfySummaryPositive');
+    assert.ok(section);
+    const area = section.querySelector('.ai-meta-text-area');
+    assert.ok(area.textContent.length <= context.AI_META_RENDER_LIMITS.sectionText + 512, 'display is bounded');
+    section.querySelector('.ai-meta-copy-btn').click();
+    const copied = clipboard[clipboard.length - 1];
+    assert.equal(copied.length, literal.length);
+    assert.equal(copied, literal);
+});

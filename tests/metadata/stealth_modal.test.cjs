@@ -239,9 +239,18 @@ test('an eligible PNG offers the trigger in the footer and renders the result ab
 });
 
 test('a failed scan keeps the trigger available for a retry', async () => {
-    const { context, body } = loadUi({
+    let scans = 0;
+    const { context, body, dispatch } = loadUi({
         probePngInfo: () => ({ success: true, format: 'png', hasAlpha: true, stealthEligible: true }),
-        scanStealthMetadata: () => ({ success: false }),
+        scanStealthMetadata: () => {
+            scans += 1;
+            return scans === 1
+                ? { success: false }
+                : {
+                    success: true,
+                    stealth: { key: 'Stealth PNG Info (Alpha)', value: 'second payload', mode: 'Alpha', compressed: false },
+                };
+        },
     });
     const { block, footer } = mountStealth(context, body, 'https://example.com/c.png', {});
     await flush();
@@ -253,6 +262,17 @@ test('a failed scan keeps the trigger available for a retry', async () => {
     assert.ok(retry);
     assert.equal(retry.disabled, false);
     assert.match(retry.textContent, /Retry/);
+
+    // Retry を押すと実際に再スキャンが走り、結果が描画される。
+    retry.click();
+    await flush();
+    await flush();
+    assert.equal(
+        dispatch.filter(call => call.action === 'scanStealthMetadata').length,
+        2,
+        'the retry button starts another scan'
+    );
+    assert.match(block.section.textContent, /second payload/);
 });
 
 test('a second modal open reuses the cached result without rescanning', async () => {

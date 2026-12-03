@@ -167,7 +167,8 @@ test('the footer wiring names the button, the payload and the saved file', () =>
     assert.match(uiSource, /jsonBtn\.dataset\.filename = descriptor\.filename/);
     // 一覧ページではバッジ対象の祖先から拾った投稿IDをバッジがモーダルへ渡す。
     assert.match(badgeControllerSource, /badge\._postId = \/\^\\d\+\$\//);
-    assert.match(badgeControllerSource, /finally|postId: badge\._postId/);
+    assert.match(badgeControllerSource, /const postId = badge\._postId;/);
+    assert.match(badgeControllerSource, /createModal\(currentMetadata, originalUrl, \{[\s\S]{0,80}\bpostId,?[\s\S]{0,20}\}\)/);
     assert.match(uiSource, /saveTextFileWithDownloadAttribute\(descriptor\.text, descriptor\.filename\)/);
     // data URL + downloads API の組み合わせは現行 Chrome で名前が捨てられるため使わない。
     assert.doesNotMatch(uiSource, /action: 'downloadMetadataJson'/);

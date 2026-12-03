@@ -201,8 +201,9 @@ test('追補3: the Other Settings section no longer repeats the promoted payload
     vm.runInNewContext(uiSource, context, { filename: 'ui.js' });
     const sections = context.window.buildSections(metadata);
     const other = sections.find(section => section.id === 'other');
+    assert.ok(other, 'the Other Settings section is present');
     // Other Settings に workflow の本文が二重に出ない。
-    assert.equal(other ? other.text.includes(workflow.slice(0, 200)) : false, false);
+    assert.equal(other.text.includes(workflow.slice(0, 200)), false);
     // raw セクションには全文が残る（情報は失わない）。
     const rawWorkflow = sections.find(section => section.id === 'workflow');
     assert.ok(rawWorkflow);
@@ -384,10 +385,32 @@ test('追補5: a large non-stealth PNG is not decompressed in full', () => {
         }
     }
     const png = makePng(context, { width, height, colorType: 6, idat: zlib.deflateSync(raw) });
+    // 展開量を計測する（壁時計には依存しない）。必要行は先頭の数行だけ。
+    const inflated = { bytes: 0 };
+    const OriginalInflate = context.pako.Inflate;
+    context.pako.Inflate = class CountingInflate extends OriginalInflate {
+        constructor(options) {
+            super(options);
+            let originalOnData = null;
+            Object.defineProperty(this, 'onData', {
+                configurable: true,
+                get: () => (chunk) => {
+                    inflated.bytes += chunk.length;
+                    if (typeof originalOnData === 'function') originalOnData.call(this, chunk);
+                },
+                set: (value) => { originalOnData = value; },
+            });
+        }
+    };
     const probe = context.probeStealthSignature(exactArrayBuffer(png));
+    context.pako.Inflate = OriginalInflate;
     // 署名と長さフィールドに必要な先頭行だけを見る（全文展開しない）。
-    // 正しさは決定的な戻り値で確認し、壁時計のしきい値には依存しない。
     assert.equal(probe, null);
+    // 1 回に渡す圧縮データ（4KB）がまとめて展開されるため、必要行ちょうどには
+    // ならない。全文（height 行）を展開していないことを決定的に確認する。
+    const fullBytes = height * (rowBytes + 1);
+    assert.equal(inflated.bytes > 0, true, 'the probe does inflate the head');
+    assert.equal(inflated.bytes < fullBytes, true, `inflated ${inflated.bytes} of ${fullBytes} bytes`);
 });
 
 test('追補5: the display gate keeps a stealth candidate visible', () => {
@@ -508,6 +531,10 @@ test('追補5: the probe rejects an invalid length field', () => {
     assert.equal(context.probeStealthSignature(exactArrayBuffer(build(16 * 16 * 8 - 8))), null);
     // 有効な長さは通る。
     assert.ok(context.probeStealthSignature(exactArrayBuffer(build(8 * 8))));
+    // 画素容量の境界: 16x16 alpha は 256 bit。ヘッダ 152 bit を引いた 104 bit が
+    // ちょうど上限で、112 bit は 1 bit でも超える。
+    assert.ok(context.probeStealthSignature(exactArrayBuffer(build(104))), 'capacity exactly is accepted');
+    assert.equal(context.probeStealthSignature(exactArrayBuffer(build(112))), null, 'capacity + 8 is rejected');
 });
 
 test('追補5: a very wide PNG is probed from its leading pixels only', () => {

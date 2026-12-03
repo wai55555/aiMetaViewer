@@ -186,6 +186,12 @@ test('REQ-C3: extraMetadata and generation_data are interpreted by shape, not by
         fromExtraMetadata.positive.map(entry => entry.text)
     );
     assert.deepEqual(fromGenerationData.grid, fromExtraMetadata.grid);
+    // LoRA は Grid 行だけでなく loras 配列にも同じ内容で載る（別々に組み立てている）。
+    assert.deepEqual(
+        fromGenerationData.loras.map(entry => entry.text),
+        fromExtraMetadata.loras.map(entry => entry.text)
+    );
+    assert.deepEqual(fromGenerationData.loras.map(entry => entry.text), ['detail_tweaker.safetensors']);
     // チェックポイント／VAE／LoRA が記録側にしかない場合は記録を優先する。
     const grid = fromGenerationData.grid;
     assert.equal(grid.find(row => row.key === 'Model').value, 'juggernaut_xl.safetensors');

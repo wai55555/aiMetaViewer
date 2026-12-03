@@ -123,6 +123,13 @@ test('R5: PROMPT and prompt are deduplicated', () => {
     ]), { inputComplete: true });
     const names = metadata['WebM Tags'].map(tag => tag.name.toLowerCase());
     assert.equal(names.filter(name => name === 'prompt').length, 1);
+    // バケットは先勝ち（最初に書かれた PROMPT の大きさだけを残す）。昇格した
+    // タグは値を名前付きフィールドへ移すため、どちらが残ったかは length で見る。
+    const promptTag = metadata['WebM Tags'].find(tag => tag.name.toLowerCase() === 'prompt');
+    assert.equal(promptTag.promoted, true);
+    assert.equal(promptTag.length, 'a fox under snow'.length, 'the first tag is the one kept');
+    // 名前付きフィールドは走査順の最後で上書きされる（現行の挙動を固定する）。
+    assert.equal(metadata.prompt, 'a second prompt line with words');
 });
 
 // ---------------------------------------------------------------------------

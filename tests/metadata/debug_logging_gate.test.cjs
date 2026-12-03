@@ -89,8 +89,61 @@ test('adapter logging is decided in one place', () => {
     assert.match(adaptersSource, /if \(!mediaBoardDebugEnabled\(\)\) return;/);
     // 設定が分かった時点でデバッグ無効ならポーリングをやめる。
     assert.match(adaptersSource, /window\.settings\.debugMode !== true\) \{[\s\S]{0,80}return;/);
-    // ローカルページの DOM ログも debugMode のみで出す（従来どおり）。
-    assert.match(uiSource, /__aiMetaViewerStorageTimeoutMs/);
+});
+
+test('the local-page DOM log is gated by debugMode and the file scheme', () => {
+    // content.js の window.debugLog を実際に動かし、DOM へ出す条件を確かめる。
+    const source = fs.readFileSync(path.join(REPO, 'extension/content.js'), 'utf8');
+    const start = source.indexOf('window.debugLog = function (...args) {');
+    const end = source.indexOf('\n};', start);
+    assert.ok(start > 0 && end > start, 'window.debugLog is defined in content.js');
+    const body = source.slice(start, end + 3);
+
+    function run({ debugMode, ready = true, protocol = 'file:' }) {
+        const appended = [];
+        const makeNode = (tag) => ({
+            tagName: tag,
+            children: [],
+            style: {},
+            textContent: '',
+            scrollTop: 0,
+            scrollHeight: 0,
+            appendChild(child) { this.children.push(child); child.parent = this; return child; },
+            removeChild(child) { this.children = this.children.filter(node => node !== child); return child; },
+            get firstChild() { return this.children[0] || null; },
+        });
+        const document = {
+            body: makeNode('body'),
+            createElement: tag => makeNode(tag),
+        };
+        const context = vm.createContext({
+            console,
+            document,
+            Date,
+            window: { settings: { debugMode }, location: { protocol } },
+            contentSettingsReady: ready,
+            debugLogContainer: null,
+            MAX_DEBUG_LOGS: 20,
+            baseDebugLog: () => {},
+            toSafeContentDiagnostic: () => ({ redacted: false }),
+            formatSafeContentDiagnostic: () => 'diagnostic',
+        });
+        vm.runInContext(body, context, { filename: 'content-debug-log.js' });
+        context.window.debugLog('x');
+        const container = context.debugLogContainer;
+        void appended;
+        return { container, body: document.body };
+    }
+
+    // debugMode が true で file:// のときだけ DOM に出す。
+    const shown = run({ debugMode: true });
+    assert.ok(shown.container, 'the debug container is created');
+    assert.equal(shown.body.children.includes(shown.container), true);
+    assert.equal(shown.container.children.length, 1, 'the entry is appended');
+
+    assert.equal(run({ debugMode: false }).container, null, 'no container without debugMode');
+    assert.equal(run({ debugMode: true, protocol: 'https:' }).container, null, 'no container outside file://');
+    assert.equal(run({ debugMode: true, ready: false }).container, null, 'no container before the settings load');
 });
 
 test('the video analysis path reports what it found, behind the same gate', () => {
