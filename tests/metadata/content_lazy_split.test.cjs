@@ -436,3 +436,45 @@ test('the race timer is cleared on both success and failure', async () => {
     await assert.rejects(attempt, /Lazy module injection failed/);
     assert.equal(timer.cleared, true, 'a timed-out attempt clears its own timer');
 });
+
+test('a request started before an SPA navigation is not shared with the new URL', async () => {
+    const context = loadRuntime();
+    let url = 'https://example.test/first';
+    let sendCount = 0;
+    const pending = [];
+    const client = context.createLazyModuleClient({
+        moduleName: 'ui',
+        sendMessage: () => {
+            sendCount += 1;
+            return new Promise((resolve, reject) => pending.push({ resolve, reject }));
+        },
+        isReady: () => false,
+        getUrl: () => url,
+        now: () => 0,
+        requestTimeoutMs: 8000,
+    });
+
+    const onFirstPage = client.ensure();
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(sendCount, 1);
+
+    // SPA 遷移後に ensure() を呼ぶ。旧 URL の要求は共有しない。
+    url = 'https://example.test/second';
+    const onSecondPage = client.ensure();
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(sendCount, 2, 'a request is sent for the current URL');
+
+    // 旧 URL の要求は navigation-mismatch で失敗する。
+    pending[0].reject(Object.assign(new Error('navigation-mismatch')));
+    pending[1].resolve({ success: true });
+    await assert.rejects(onFirstPage, /navigation-mismatch/);
+    // 遷移後の呼び出しは、旧 URL の失敗を受け取らずに自分の結果を得る。
+    await onSecondPage;
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(client.isLoaded(), true);
+    assert.equal(sendCount, 2, 'one request per URL');
+    // 旧 URL の失敗は旧 URL に紐づくので、現在の URL の再要求は抑制されない。
+    const again = await client.ensure();
+    assert.equal(again.success, true);
+    assert.equal(sendCount, 2, 'the loaded module answers without another request');
+});

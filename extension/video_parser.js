@@ -957,7 +957,9 @@ async function scanWebmVideoMetadata(readRange, totalSize, options = {}) {
             if (tagResult.parserState === 'resolved') {
                 mergeWebmTagMetadata(collectedMetadata, tagResult);
             } else if (tagResult.parserState === 'empty-confirmed') {
-                if (tagResult.suppressedMetadata) suppressedMetadata = tagResult.suppressedMetadata;
+                if (tagResult.suppressedMetadata) {
+                    mergeWebmTagMetadata(collectedMetadata, tagResult.suppressedMetadata);
+                }
             } else {
                 return tagResult;
             }
@@ -1014,7 +1016,11 @@ function extractWebmVideoMetadata(input, options = {}) {
                 if (tagsResult.parserState === 'resolved') {
                     mergeWebmTagMetadata(collectedMetadata, tagsResult);
                 } else if (tagsResult.parserState === 'empty-confirmed') {
-                    if (tagsResult.suppressedMetadata) suppressedMetadata = tagsResult.suppressedMetadata;
+                    // 内部走査では未分類のタグも集約し、表示ゲートは最後に一度だけ
+                    // 当てる（PROMPT と同居する来歴を捨てない）。
+                    if (tagsResult.suppressedMetadata) {
+                        mergeWebmTagMetadata(collectedMetadata, tagsResult.suppressedMetadata);
+                    }
                 } else {
                     return tagsResult;
                 }

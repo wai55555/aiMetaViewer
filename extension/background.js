@@ -1577,7 +1577,7 @@ const NON_PNG_LOCAL_FILE = /\.(?:jpe?g|jfif|pjpeg|jpe|webp|gif|avif|bmp|dib|tiff
  */
 async function probePngInfo(imageUrl) {
     if (typeof imageUrl !== 'string' || imageUrl.length === 0) return { success: false };
-    const cached = pngInfoProbeCache.get(imageUrl);
+    const cached = pngInfoProbeCacheable(imageUrl) ? pngInfoProbeCache.get(imageUrl) : undefined;
     if (cached) return cached;
 
     // file:// はローカル読み出しなので Range に意味がなく、ヘッダを付けると
@@ -1622,12 +1622,24 @@ async function probePngInfo(imageUrl) {
 }
 
 /**
+ * probe 結果をキャッシュしてよい URL か。
+ * @param {string} imageUrl
+ * @returns {boolean}
+ */
+function pngInfoProbeCacheable(imageUrl) {
+    return !/^file:/i.test(String(imageUrl || ''));
+}
+
+/**
  * probe 結果を上限付きでキャッシュする。
  * @param {string} imageUrl
  * @param {Object} result
  * @returns {Object} - 渡された result
  */
 function rememberPngInfoProbe(imageUrl, result) {
+    // ローカルファイルは同じパスのまま差し替わり得る。キャッシュすると
+    // 差し替え後も古い判定（not-png 等）が残り、ボタンが出なくなる。
+    if (!pngInfoProbeCacheable(imageUrl)) return result;
     if (pngInfoProbeCache.size >= PNG_INFO_PROBE_CACHE_LIMIT) {
         const oldest = pngInfoProbeCache.keys().next().value;
         if (oldest !== undefined) pngInfoProbeCache.delete(oldest);
@@ -5318,9 +5330,11 @@ async function handleFetchImageMetadata(imageUrl) {
                     return candidateResult;
                 }
                 // IENDまで到達したnot-foundだけを、版数付きnegative cacheへ保存する。
+                // 署名プローブが候補にした画像は、強制走査で中身が読めなかった
+                // 時点で候補を取り下げる（残すと再訪のたびにバッジだけが出る）。
                 // PNG と分かっているのでアニメーション WebP ではない。明示しないと
                 // skip 指定の要求で「不明」として毎回取り直しになる。
-                if (!forcedStealthScan) {
+                if (!forcedStealthScan || stealthCandidate) {
                     await metadataCache.set(imageUrl, {}, {
                         scannerVersion: PNG_SCANNER_CACHE_VERSION,
                         parserState: 'empty-confirmed',

@@ -554,10 +554,22 @@ test('every cache write states the animation state and the gate has one call sit
     const calls = [];
     let index = source.indexOf('metadataCache.set(');
     while (index >= 0) {
-        const end = source.indexOf('});', index);
-        assert.ok(end > index, 'each cache write has a closed argument object');
-        calls.push(source.slice(index, end));
-        index = source.indexOf('metadataCache.set(', index + 1);
+        // 呼び出しの実終端（対応する閉じ括弧）までを切り出す。`});` を探すと
+        // `},` + `);` で閉じる呼び出しで隣のブロックまで含めてしまう。
+        const openIndex = source.indexOf('(', index);
+        let depth = 0;
+        let end = -1;
+        for (let cursor = openIndex; cursor < source.length; cursor += 1) {
+            const char = source[cursor];
+            if (char === '(') depth += 1;
+            else if (char === ')') {
+                depth -= 1;
+                if (depth === 0) { end = cursor; break; }
+            }
+        }
+        assert.ok(end > openIndex, 'each cache write has a closed argument list');
+        calls.push(source.slice(index, end + 1));
+        index = source.indexOf('metadataCache.set(', end);
     }
     assert.ok(calls.length >= 8, `all cache writes are inspected (${calls.length})`);
     for (const call of calls) {
@@ -566,4 +578,14 @@ test('every cache write states the animation state and the gate has one call sit
     // 下位ヘルパは定義 1 箇所と、判定の入口 1 箇所からのみ使う。
     assert.equal((source.match(/resolveAnimatedWebpCacheUse\(/g) || []).length, 2);
     assert.equal((source.match(/resolveImageCacheRead\(/g) || []).length, 2);
+});
+
+test('a probe candidate is downgraded when the forced scan finds nothing', () => {
+    const source = fs.readFileSync(path.join(REPO, 'extension/background.js'), 'utf8');
+    // 候補を残したままだと、再訪のたびにバッジだけが出て走査しても「なし」になる。
+    // 強制走査の not-found でも、候補だった画像は空確定へ書き換える。
+    assert.match(
+        source,
+        /if \(!forcedStealthScan \|\| stealthCandidate\) \{[\s\S]{0,260}parserState: 'empty-confirmed'/
+    );
 });

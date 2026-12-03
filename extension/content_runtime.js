@@ -120,6 +120,7 @@
             : LAZY_MODULE_RETRY_DEFAULTS.requestTimeoutMs;
         let loaded = false;
         let inFlight = null;
+        let inFlightUrl = '';
         let failures = 0;
         let lastFailureAt = 0;
         let failureUrl = getUrl();
@@ -148,7 +149,11 @@
                 loaded = true;
                 return Promise.resolve({ success: true, cached: true });
             }
-            if (inFlight) return inFlight;
+            // 進行中の要求は、同じ URL のためのものだけを共有する。SPA 遷移後は
+            // 旧 URL の要求が navigation-mismatch で失敗するため、新しい URL の
+            // 呼び出しにその失敗を引き継がない。
+            const currentUrl = getUrl();
+            if (inFlight && inFlightUrl === currentUrl) return inFlight;
             if (!retryAllowed()) {
                 const suppressed = injectionFailedError();
                 suppressed.suppressed = true;
@@ -156,9 +161,10 @@
             }
             // 失敗回数は「要求を始めたときの URL」に紐づける。ナビゲーション後に
             // 旧 URL の要求が失敗しても、新 URL の失敗回数へは引き継がれない。
-            const requestUrl = getUrl();
+            const requestUrl = currentUrl;
             let timeoutId = null;
-            inFlight = Promise.resolve()
+            let request = null;
+            request = Promise.resolve()
                 .then(() => Promise.race([
                     sendMessage({ action: 'ensureModule', module: moduleName }),
                     new Promise((resolve, reject) => {
@@ -189,9 +195,15 @@
                 .finally(() => {
                     if (timeoutId != null) clearTimeout(timeoutId);
                     timeoutId = null;
-                    inFlight = null;
+                    // 追い越された要求が、後から始まった要求の記録を消さない。
+                    if (inFlight === request) {
+                        inFlight = null;
+                        inFlightUrl = '';
+                    }
                 });
-            return inFlight;
+            inFlight = request;
+            inFlightUrl = requestUrl;
+            return request;
         }
 
         return {

@@ -23,7 +23,15 @@ const {
     extractWebmVideoMetadata,
     scanWebmVideoMetadata,
 } = require('../../extension/video_parser.js');
-const { loadScannerContext, exactArrayBuffer, makePng, pngChunk, textChunk, ztxtChunk } = require('./phase3_helpers.cjs');
+const {
+    loadScannerContext,
+    loadParserContext,
+    exactArrayBuffer,
+    makePng,
+    pngChunk,
+    textChunk,
+    ztxtChunk,
+} = require('./phase3_helpers.cjs');
 
 const REPO = path.resolve(__dirname, '../..');
 const backgroundSource = fs.readFileSync(path.join(REPO, 'extension/background.js'), 'utf8');
@@ -273,17 +281,43 @@ test('the PNG header probe is not attempted for a local non-PNG file', async () 
     assert.deepEqual(fetches, []);
 });
 
-test('the PNG header probe still reads a local PNG', async () => {
+test('the PNG header probe reports a PNG for a local PNG', async () => {
     const { probePngInfo, fetches } = loadPngProbe();
     const result = await probePngInfo('file:///C:/Users/y/Downloads/stealth.png');
     assert.equal(fetches.length, 1);
     assert.equal(result.success, true);
+    // 実際に PNG と識別できていること（識別が壊れれば not-png になる）。
+    assert.equal(result.format, 'png');
+    assert.equal(result.colorType, 6);
+    assert.equal(result.stealthEligible, true);
 });
 
 test('the PNG header probe keeps HTTP URLs on the Range path', async () => {
     const { probePngInfo, fetches } = loadPngProbe();
     await probePngInfo('https://example.test/a.jfif');
     assert.equal(fetches.length, 1, 'remote URLs are still probed (the server decides the type)');
+    assert.equal(fetches[0].options.headers.Range, 'bytes=0-63');
+});
+
+test('the probe cache follows a replaced local file but reuses a remote answer', async () => {
+    // ローカルファイルは同じパスのまま差し替わり得る。キャッシュすると
+    // 差し替え後も古い判定が残る。
+    let content = 'not-a-png';
+    const local = loadPngProbe({
+        head: () => (content === 'png' ? pngHeaderBytes() : new Uint8Array(0)),
+    });
+    const first = await local.probePngInfo('file:///C:/Users/y/Downloads/a.png');
+    assert.equal(first.format, 'not-png');
+    content = 'png';
+    const second = await local.probePngInfo('file:///C:/Users/y/Downloads/a.png');
+    assert.equal(second.format, 'png');
+    assert.equal(local.fetches.length, 2, 'the replaced file is probed again');
+
+    // リモートは同じ判定を使い回す（毎回 Range を投げない）。
+    const remote = loadPngProbe();
+    await remote.probePngInfo('https://example.test/a.png');
+    await remote.probePngInfo('https://example.test/a.png');
+    assert.equal(remote.fetches.length, 1);
 });
 
 test('a remote non-PNG never costs a probe request (analysis primed the answer)', async () => {
@@ -752,11 +786,26 @@ function loadInstrumentedScanner() {
  * ローカル非PNGファイルで取得を試みないこと（＝拒否メッセージを出さないこと）を
  * 実物のコードで検証するため。
  */
-function loadPngProbe() {
+/** 最小の PNG ヘッダ（signature + IHDR）を組み立てる。 */
+function pngHeaderBytes({ width = 8, height = 8, bitDepth = 8, colorType = 6 } = {}) {
+    const bytes = Buffer.alloc(33);
+    Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]).copy(bytes, 0);
+    bytes.writeUInt32BE(13, 8);
+    bytes.write('IHDR', 12, 'ascii');
+    bytes.writeUInt32BE(width, 16);
+    bytes.writeUInt32BE(height, 20);
+    bytes[24] = bitDepth;
+    bytes[25] = colorType;
+    return new Uint8Array(bytes);
+}
+
+function loadPngProbe(options = {}) {
     const start = backgroundSource.indexOf('const PNG_INFO_PROBE_BYTES = 64;');
     const end = backgroundSource.indexOf('/**\n * レスポンス先頭の必要 bytes だけを読み、残りは破棄する。', start);
     if (start < 0 || end < 0) throw new Error('probePngInfo source not found');
     const fetches = [];
+    const head = options.head || pngHeaderBytes();
+    const parserContext = loadParserContext();
     const context = vm.createContext({
         console,
         Map,
@@ -775,10 +824,11 @@ function loadPngProbe() {
         Response,
         Uint8Array,
         HTTP_PARTIAL_CONTENT_STATUS: 206,
-        parsePngIhdrInfo: () => null,
-        readHeadBytes: async () => new Uint8Array(0),
-        fetch: async url => {
-            fetches.push(url);
+        // 実物の判定を通す（PNG の識別が壊れればここで落ちる）。
+        parsePngIhdrInfo: options.parsePngIhdrInfo || parserContext.parsePngIhdrInfo,
+        readHeadBytes: async () => (typeof options.head === 'function' ? options.head() : head),
+        fetch: async (url, fetchOptions) => {
+            fetches.push({ url, options: fetchOptions });
             return { ok: true, status: 200, url };
         },
     });

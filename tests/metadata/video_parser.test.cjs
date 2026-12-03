@@ -755,3 +755,24 @@ test('provenance-only video metadata stays in the extraction for the cache', asy
     assert.equal(tagsOnly.parserState, 'empty-confirmed');
     assert.equal(tagsOnly.suppressedMetadata?.['Video Tag: ENCODER'], 'Lavf58.45.100');
 });
+
+test('provenance in a separate Tags element survives when a prompt exists', async () => {
+    // ENCODER と PROMPT が別々の Tags 要素に分かれている。
+    const encoderTags = webmTags('ENCODER', 'Lavf58.45.100');
+    const promptTags = webmTags('PROMPT', 'a fox under snow');
+    const info = ebmlElement('1549a966', Buffer.alloc(0));
+    const segment = ebmlElement('18538067', Buffer.concat([info, encoderTags, promptTags]));
+    const header = ebmlElement('1a45dfa3', ebmlElement('4282', utf8('webm')));
+    const bytes = Buffer.concat([header, segment]);
+
+    const extracted = extractWebmVideoMetadata(bytes, { inputComplete: true });
+    assert.equal(extracted.parserState, 'resolved');
+    assert.equal(extracted.prompt, 'a fox under snow');
+    // 別要素の来歴もキャッシュへ渡せる。
+    assert.equal(extracted['Video Tag: ENCODER'], 'Lavf58.45.100');
+
+    const scanned = await scanWebmVideoMetadata(async (offset, length) =>
+        bytes.subarray(offset, offset + length), bytes.length);
+    assert.equal(scanned.parserState, 'resolved');
+    assert.equal(scanned['Video Tag: ENCODER'], 'Lavf58.45.100');
+});
