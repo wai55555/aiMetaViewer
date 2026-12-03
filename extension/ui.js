@@ -2622,9 +2622,12 @@ async function createModal(metadata, imageUrl = null, options = {}) {
                 );
                 const isOther = sectionId === 'genSettings' || sectionId === 'other' ||
                     dataFields.some(field => ['parameters_settings', 'other'].includes(field));
-                if (isPositive) payload.positive = readAreaText(area);
-                else if (isNegative) payload.negative = readAreaText(area);
-                else if (isOther) payload.other = readAreaText(area);
+                // 書き戻しもコピーと同じ規則で読む: 編集したセクションは編集後の
+                // 本文、上限で切り詰めた（読み取り専用の）セクションは元データ全文。
+                // DOM をそのまま読むと、切り詰め表示がそのまま書き戻されて欠ける。
+                if (isPositive) payload.positive = readCopyText(area);
+                else if (isNegative) payload.negative = readCopyText(area);
+                else if (isOther) payload.other = readCopyText(area);
             });
             const hasStealthData = metadata && Object.keys(metadata).some(key => key.startsWith('Stealth PNG Info'));
             const warning = hasStealthData ? '\n\n⚠ この画像にはアルファチャンネルに隠されたステルスメタデータが含まれています。\n保存後もステルスデータは残ります。' : '';

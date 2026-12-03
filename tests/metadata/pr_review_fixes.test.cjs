@@ -304,6 +304,34 @@ test('the analysis primes the probe cache for every non-PNG format', () => {
 });
 
 // ---------------------------------------------------------------------------
+// 未決2: プローブの展開は 4KB ずつ区切り、必要行に達したら止める
+// ---------------------------------------------------------------------------
+
+test('the probe feeds pako in small slices and stops once the rows are read', () => {
+    const { context, pushes } = loadInstrumentedScanner();
+    // 64x64 の RGBA。IDAT は 64MB のゼロ（約 65KB に圧縮）で、必要行は先頭だけ。
+    const width = 64;
+    const height = 64;
+    const png = makePng(context, {
+        width,
+        height,
+        colorType: 6,
+        idat: zlib.deflateSync(Buffer.alloc(64 * 1024 * 1024)),
+    });
+    const startedAt = Date.now();
+    const probe = context.probeStealthSignature(exactArrayBuffer(png));
+    const elapsed = Date.now() - startedAt;
+    assert.equal(probe, null);
+    // 1 回に渡すのは 4KB 以下。
+    for (const size of pushes) assert.ok(size <= 4096, `pushed ${size} bytes at once`);
+    // 必要行（64 行 = 16,448 bytes）に達した時点で止まる。圧縮データ全体を
+    // 展開しないので、push は数回に収まる。
+    assert.ok(pushes.length <= 4, `stopped early (${pushes.length} pushes)`);
+    // 時間の上限（実測 5-10ms。分割前は 120-150ms）。
+    assert.ok(elapsed < 100, `probe took ${elapsed}ms`);
+});
+
+// ---------------------------------------------------------------------------
 // 項目4: WebM の未完了時の状態
 // ---------------------------------------------------------------------------
 
@@ -686,6 +714,41 @@ function webmFile(tagEntries, options = {}) {
         ebmlElement('1a45dfa3', ebmlElement('4282', utf8('webm'))),
         Buffer.concat([ebmlId('18538067'), ebmlSize(declared), segmentPayload]),
     ]);
+}
+
+/**
+ * pako へ渡した量を計測できるスキャナコンテキストを作る。
+ * 署名プローブが「必要行で止まる」ことを実測するため。
+ */
+function loadInstrumentedScanner() {
+    const context = vm.createContext({
+        console,
+        TextDecoder,
+        TextEncoder,
+        Uint8Array,
+        ArrayBuffer,
+        DataView,
+    });
+    context.window = context;
+    vm.runInContext(fs.readFileSync(path.join(REPO, 'extension/parser.js'), 'utf8'), context, { filename: 'parser.js' });
+    vm.runInContext(fs.readFileSync(path.join(REPO, 'extension/pako.js'), 'utf8'), context, { filename: 'pako.js' });
+    vm.runInContext(`
+        globalThis.__probePushes = [];
+        (function () {
+            const Original = pako.Inflate;
+            pako.Inflate = function (options) {
+                const instance = new Original(options);
+                const originalPush = instance.push.bind(instance);
+                instance.push = function (data, final) {
+                    if (data && typeof data.length === 'number') globalThis.__probePushes.push(data.length);
+                    return originalPush(data, final);
+                };
+                return instance;
+            };
+        })();
+    `, context, { filename: 'instrument-pako.js' });
+    vm.runInContext(fs.readFileSync(path.join(REPO, 'extension/png_metadata_scanner.js'), 'utf8'), context, { filename: 'png_metadata_scanner.js' });
+    return { context, pushes: context.__probePushes };
 }
 
 /**

@@ -176,7 +176,7 @@ function createDocument() {
 /**
  * ui.js をスタブ上で読み込み、クリップボードへ渡された文字列を記録する。
  */
-function loadUi(handlers = {}) {
+function loadUi(handlers = {}, { settings = {}, writes = [] } = {}) {
     const clipboard = [];
     const dispatch = [];
     const document = createDocument();
@@ -216,10 +216,20 @@ function loadUi(handlers = {}) {
     context.window = context;
     context.MetadataClassifier = MetadataClassifier;
     context.ComfyUIParser = ComfyUIParser;
-    context.settings = {};
+    context.settings = settings;
+    // メタデータ書き戻し（Update & Download）の送信先。
+    context.browserAPI = {
+        runtime: {
+            sendMessage: async message => {
+                writes.push(message);
+                return { success: true };
+            },
+        },
+    };
+    context.window.confirm = () => true;
     vm.createContext(context);
     vm.runInContext(uiSource, context, { filename: 'ui.js' });
-    return { context, document, clipboard, dispatch, body: document.body };
+    return { context, document, clipboard, dispatch, writes, body: document.body };
 }
 
 // ---------------------------------------------------------------------------
@@ -524,4 +534,53 @@ test('項目5b: the stealth result is rendered through the bounded path', async 
     assert.match(area.textContent, /display limited: showing the first 65536/);
     // 保持しているデータは全文のまま。
     assert.equal(area.aiMetaSourceText, hugePayload);
+});
+
+// ---------------------------------------------------------------------------
+// 未決4: メタデータ書き戻しも上限つき表示に引きずられない
+// ---------------------------------------------------------------------------
+
+const WRITE_SETTINGS = { advancedModeEnabled: true, enableExperimentalWriting: true };
+
+function clickUpdateAndDownload(overlay) {
+    const button = overlay.querySelectorAll('.ai-meta-copy-all-btn')
+        .find(node => node.textContent === 'Update & Download');
+    assert.ok(button, 'the write button is offered in advanced mode');
+    button.click();
+}
+
+test('未決4: a display-limited section is written back from the full source', async () => {
+    const writes = [];
+    const { context, document } = loadUi({}, { settings: WRITE_SETTINGS, writes });
+    const longPositive = 'a'.repeat(70000);
+    const overlay = await openModal(context, document, {
+        parameters: `${longPositive}\nSteps: 20, Sampler: Euler a`,
+    }, 'https://example.test/a.png');
+    const content = overlay.querySelector('.ai-meta-modal-content');
+    // 表示は上限で切り詰められている。
+    const area = sectionNode(content, 'positive').querySelector('.ai-meta-text-area');
+    assert.ok(area.textContent.length <= context.AI_META_RENDER_LIMITS.sectionText + 512);
+    assert.equal(area.contentEditable, 'inherit', 'the section is read-only');
+    clickUpdateAndDownload(overlay);
+    await new Promise(resolve => setTimeout(resolve, 10));
+    assert.equal(writes.length, 1);
+    // 書き戻しは元データ全文（切り詰め表示ではなく）。
+    assert.equal(writes[0].metadata.positive, longPositive);
+});
+
+test('未決4: an edited section is written back with the edited text', async () => {
+    const writes = [];
+    const { context, document } = loadUi({}, { settings: WRITE_SETTINGS, writes });
+    const overlay = await openModal(context, document, {
+        parameters: 'a fox under snow\nSteps: 20, Sampler: Euler a',
+    }, 'https://example.test/a.png');
+    const content = overlay.querySelector('.ai-meta-modal-content');
+    const area = sectionNode(content, 'positive').querySelector('.ai-meta-text-area');
+    assert.equal(area.contentEditable, 'true');
+    area.textContent = 'edited positive';
+    area.dispatch('input');
+    clickUpdateAndDownload(overlay);
+    await new Promise(resolve => setTimeout(resolve, 10));
+    assert.equal(writes.length, 1);
+    assert.equal(writes[0].metadata.positive, 'edited positive');
 });
