@@ -343,24 +343,34 @@ test('a UI-format seed linked to a value node reaches the grid', () => {
     assert.equal(result.grid.find(row => row.key === 'Seed').value, '424242');
 });
 
-test('a merged value graph resolves within the shared work budget', () => {
-    // 1 つの値ノードへ多数のサンプラーが合流する。探索は共有予算とメモで
-    // 頭打ちになる（値はすべて同じ）。
-    const nodes = { '1': { class_type: 'PrimitiveInt', inputs: { value: 31337 } } };
-    for (let index = 0; index < 200; index += 1) {
-        nodes[String(10 + index)] = {
-            class_type: 'KSampler',
-            inputs: { seed: ['1', 0], steps: 20, positive: ['900', 0] },
+test('a merged value graph is bounded by the shared scalar budget', () => {
+    // 値を持たない上流へ、深さ 7 の菱形で 40 本のサンプラーが合流する。
+    // メモ化が無いと 1 サンプラーあたり 2^7 回たどり、共有予算（2000）を
+    // 使い切る。壁時計ではなく、その上限に当たったかで判定する。
+    const nodes = { '1': { class_type: 'Note', inputs: { note: 'no numeric value here' } } };
+    let previous = '1';
+    for (let level = 0; level < 7; level += 1) {
+        const id = String(10 + level);
+        nodes[id] = {
+            class_type: 'PrimitiveFloat',
+            inputs: { a: [previous, 0], b: [previous, 0] },
         };
+        previous = id;
     }
     nodes['900'] = { class_type: 'CLIPTextEncode', inputs: { text: 'shared positive' } };
-    nodes['901'] = { class_type: 'SaveImage', inputs: { images: ['10', 0] } };
+    for (let index = 0; index < 40; index += 1) {
+        const samplerId = String(100 + index);
+        nodes[samplerId] = {
+            class_type: 'KSampler',
+            inputs: { seed: [previous, 0], steps: 20, positive: ['900', 0] },
+        };
+        nodes[String(200 + index)] = { class_type: 'SaveImage', inputs: { images: [samplerId, 0] } };
+    }
 
-    const started = Date.now();
     const result = summarize({ prompt: nodes });
-    const elapsed = Date.now() - started;
-    assert.equal(result.grid.find(row => row.key === 'Seed').value, '31337');
-    assert.ok(elapsed < 2000, `resolution took ${elapsed}ms`);
+    // 値は無いので Seed 行は出ないが、探索は予算内で終わる。
+    assert.equal(result.grid.some(row => row.key === 'Seed'), false);
+    assert.equal(result.limited, false, 'the shared budget is not exhausted');
 });
 
 test('a zeroed branch does not hide the same encoder reached directly', () => {
@@ -420,4 +430,30 @@ test('a loader literal follows the verified output slot, not the consumer name',
         '3': { class_type: 'SaveImage', inputs: { images: ['2', 0] } },
     } });
     assert.deepEqual(result.positive.map(entry => entry.text), ['loader negative']);
+});
+
+test('a widget value is used when the linked input cannot be resolved', () => {
+    // seed は、値を持たないノードへリンクされている（ウィジェットは 7）。
+    const result = summarize({ workflow: {
+        nodes: [
+            { id: 1, type: 'VAEDecode', inputs: [] },
+            {
+                id: 2,
+                type: 'KSampler',
+                widgets_values: [7, 'fixed', 20, 5, 'euler', 'normal', 1],
+                inputs: [
+                    { name: 'seed', type: 'INT', link: 1 },
+                    { name: 'positive', type: 'CONDITIONING', link: 2 },
+                ],
+            },
+            { id: 3, type: 'CLIPTextEncode', widgets_values: ['a prompt'], inputs: [] },
+            { id: 4, type: 'SaveImage', inputs: [{ name: 'images', link: 3 }] },
+        ],
+        links: [
+            [1, 1, 0, 2, 0, 'INT'],
+            [2, 3, 0, 2, 1, 'CONDITIONING'],
+            [3, 2, 0, 4, 0, 'LATENT'],
+        ],
+    } });
+    assert.equal(result.grid.find(row => row.key === 'Seed').value, '7', 'the widget value is the fallback');
 });

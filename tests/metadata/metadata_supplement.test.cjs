@@ -376,12 +376,14 @@ test('追補5: a large non-stealth PNG is not decompressed in full', () => {
     const width = 800;
     const height = 800;
     const rowBytes = width * 4;
+    // 圧縮が効きにくい決定的な擬似乱数で埋める（展開量の見積りを安定させる）。
     const raw = Buffer.alloc(height * (rowBytes + 1));
+    let seed = 123456789;
     for (let y = 0; y < height; y += 1) {
-        // フィルタ 1（Sub）で、先頭行以外は前の画素との差分を持つ。
-        raw[y * (rowBytes + 1)] = 1;
+        raw[y * (rowBytes + 1)] = 0;
         for (let index = 0; index < rowBytes; index += 1) {
-            raw[y * (rowBytes + 1) + 1 + index] = (index * 31 + y * 7) & 0xff;
+            seed = (seed * 1103515245 + 12345) & 0x7fffffff;
+            raw[y * (rowBytes + 1) + 1 + index] = seed >>> 16;
         }
     }
     const png = makePng(context, { width, height, colorType: 6, idat: zlib.deflateSync(raw) });
@@ -407,10 +409,17 @@ test('追補5: a large non-stealth PNG is not decompressed in full', () => {
     // 署名と長さフィールドに必要な先頭行だけを見る（全文展開しない）。
     assert.equal(probe, null);
     // 1 回に渡す圧縮データ（4KB）がまとめて展開されるため、必要行ちょうどには
-    // ならない。全文（height 行）を展開していないことを決定的に確認する。
+    // ならない。必要行の数倍を超えて展開していないことを決定的に確認する
+    // （壁時計ではなく展開バイト数で見る）。
+    const neededRows = Math.min(height, 160, 152);
+    const neededBytes = neededRows * (rowBytes + 1);
     const fullBytes = height * (rowBytes + 1);
     assert.equal(inflated.bytes > 0, true, 'the probe does inflate the head');
-    assert.equal(inflated.bytes < fullBytes, true, `inflated ${inflated.bytes} of ${fullBytes} bytes`);
+    assert.equal(
+        inflated.bytes <= neededBytes * 2.5,
+        true,
+        `inflated ${inflated.bytes} bytes (needed ${neededBytes}, full ${fullBytes})`
+    );
 });
 
 test('追補5: the display gate keeps a stealth candidate visible', () => {

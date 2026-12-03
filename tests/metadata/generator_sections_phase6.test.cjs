@@ -214,3 +214,37 @@ test('a record JSON in Comment is not attributed to NovelAI', () => {
     const sections = buildSections(metadata);
     assert.equal(sections.some(section => section.id === 'comfySummaryPositive'), true);
 });
+
+test('a Steps: line in the prompt body does not open a settings section', () => {
+    // 本文の手順書きに `Steps: 1.` があり、その後に Version: ComfyUI の行が続く。
+    const metadata = {
+        parameters: 'a poster explaining the recipe\nSteps: 1.\nThen add Version: ComfyUI\nSteps: 20, Sampler: Euler a',
+    };
+    assert.equal(detectGenerator(metadata), 'Stable Diffusion WebUI');
+    // 本当の設定欄に Version: ComfyUI がある場合は引き続き ComfyUI。
+    assert.equal(
+        detectGenerator({ parameters: 'a prompt\nSteps: 20, Sampler: Euler a, Version: ComfyUI' }),
+        'ComfyUI'
+    );
+});
+
+test('an InvokeAI record in Comment is attributed to InvokeAI', () => {
+    const metadata = {
+        Comment: JSON.stringify({
+            invokeai_metadata: {
+                positive_prompt: 'invoke comment prompt',
+                negative_prompt: 'invoke comment negative',
+                seed: 4242,
+                steps: 30,
+                cfg_scale: 6.5,
+                scheduler: 'euler',
+            },
+        }),
+    };
+    assert.equal(detectGenerator(metadata), 'InvokeAI');
+    const grid = buildGrid(metadata);
+    assert.equal(grid.some(row => row.key === 'Seed' && row.value === '4242'), true, 'the grid follows the record');
+    assert.equal(grid.some(row => row.key === 'Steps' && row.value === '30'), true);
+    const sections = buildSections(metadata);
+    assert.equal(sections.some(section => section.id === 'comfySummaryPositive'), true);
+});

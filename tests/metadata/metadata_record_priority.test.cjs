@@ -354,6 +354,10 @@ test('REQ-C2: the record fills a grid field the graph does not carry', () => {
     assert.equal(rows.Steps, '20', 'the graph wins for a field it has');
     assert.equal(rows.CFG, '6.5', 'the record fills the field the graph lacks');
     assert.equal(rows.Seed, '7');
+    // 本文はグラフが正（記録の prompt で上書きしない）。
+    assert.deepEqual(Array.from(summary.positive, entry => entry.text), ['graph positive']);
+    assert.deepEqual(Array.from(summary.negative, entry => entry.text), ['graph negative']);
+    assert.equal(summary.primary, 'graph');
 });
 
 test('REQ-L2: sentinel detection covers the seed-family keys, not just seed', () => {

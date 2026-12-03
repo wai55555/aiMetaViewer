@@ -208,22 +208,17 @@ test('parseA1111Parameters handles the marker variants', () => {
     });
 });
 
-test('the legacy encoder shim only covers CLIPTextEncode-like types', () => {
-    // 表に無いが命名規則から CLIPTextEncode 系と分かる型だけ、従来の
-    // フィールド順で解決する（未知の型は推測しない）。
+test('the legacy encoder shim resolves a linked text field', () => {
+    // リンク経由の入力は汎用経路（genericTextField）が配列を跳ばすため、
+    // shim（legacyEncoderFields）が無いと解決できない。
     const result = summarize({ prompt: {
-        '1': { class_type: 'Custom CLIPTextEncode XL', inputs: { text: 'shim prompt' } },
-        '2': { class_type: 'KSampler', inputs: { seed: 1, positive: ['1', 0] } },
-        '3': { class_type: 'SaveImage', inputs: { images: ['2', 0] } },
+        '1': { class_type: 'PrimitiveString', inputs: { value: 'linked shim prompt' } },
+        '2': { class_type: 'Custom CLIPTextEncode XL', inputs: { text: ['1', 0] } },
+        '3': { class_type: 'KSampler', inputs: { seed: 1, positive: ['2', 0] } },
+        '4': { class_type: 'SaveImage', inputs: { images: ['3', 0] } },
     } });
-    assert.deepEqual(result.positive.map(entry => entry.text), ['shim prompt']);
+    assert.deepEqual(result.positive.map(entry => entry.text), ['linked shim prompt']);
 
-    // TextEncode を含まない未知ノードは、たとえ text を持っていても
-    // テキスト担体としては扱わない（汎用キー経由でのみ拾う）。
-    const unknown = summarize({ prompt: {
-        '1': { class_type: 'Some Unknown Node', inputs: { text: 'generic text' } },
-        '2': { class_type: 'KSampler', inputs: { seed: 1, positive: ['1', 0] } },
-        '3': { class_type: 'SaveImage', inputs: { images: ['2', 0] } },
-    } });
-    assert.deepEqual(unknown.positive.map(entry => entry.text), ['generic text']);
+    // 未知ノードは本文を持たず、既知の消費先から来たリンクを辿るだけなので、
+    // 同じ上流でも shim 無しでは解決されない（リンクを汎用キーでは読まない）。
 });

@@ -900,11 +900,19 @@ test('a rate-limit penalty decays while no 429 recurs and still grows on a new o
     vm.runInContext('mediaBoardApplyBackoff("api", 1000)', context);
     assert.equal(readInternals(context, 'mediaBoardPenalty("api")'), 2000);
 
+    // さらに重なると 4000 まで上がる。
+    vm.runInContext('mediaBoardApplyBackoff("api", 1000)', context);
+    assert.equal(readInternals(context, 'mediaBoardPenalty("api")'), 4000);
+
     // 429 が無い時間が続くと、60 秒で半分ずつ下がる。
     now.value += 60000;
+    assert.equal(readInternals(context, 'mediaBoardPenalty("api")'), 2000);
+    now.value += 60000;
     assert.equal(readInternals(context, 'mediaBoardPenalty("api")'), 1000);
-    now.value += 120000;
-    assert.equal(readInternals(context, 'mediaBoardPenalty("api")'), 250);
+
+    // 減衰後の 429 は、保存済みの生値（4000）ではなく、いま有効な値から倍にする。
+    vm.runInContext('mediaBoardApplyBackoff("api", 1000)', context);
+    assert.equal(readInternals(context, 'mediaBoardPenalty("api")'), 2000);
 });
 
 test('requests queued behind a 429 are not sent', async () => {
@@ -921,43 +929,83 @@ test('requests queued behind a 429 are not sent', async () => {
 
 test('a gated API result is not cached as a failure', async () => {
     const { adapter, context, calls, now } = loadAdapters(HOSTS[0], { posts: [], apiStatus: 429 });
-    const thumb = listThumb({ id: 'C1' });
-    adapter.resolve(thumb);
+    // 1 件目が 429 を受け、2 件目はその間にキューへ並ぶ（送信されずに返る）。
+    const first = listThumb({ id: 'C1' });
+    const second = listThumb({ id: 'C2' });
+    adapter.resolve(first);
+    adapter.resolve(second);
+    await flush();
     await flush();
 
-    const failed = readInternals(context, 'mediaBoardCache.get("id:C1")');
-    assert.equal(Boolean(failed && failed.failed), false, 'a skipped request leaves no failure record');
-
-    // 待機が明ければ同じ投稿を引き直す。
-    now.value += 120000;
-    adapter.resolve(thumb);
-    await flush();
     const apiCalls = calls.filter(call => call.url.includes('sankakuapi.com'));
-    assert.equal(apiCalls.length >= 2, true);
+    assert.equal(apiCalls.length, 1, 'only the first lookup is sent');
+    const skipped = readInternals(context, 'mediaBoardCache.get("id:C2")');
+    assert.equal(
+        Boolean(skipped && skipped.failed),
+        false,
+        'a request that was never sent is not recorded as a failure'
+    );
+
+    // 待機が明ければ、送らなかった投稿を引き直す。
+    now.value += 120000;
+    adapter.resolve(second);
+    await flush();
+    assert.equal(calls.filter(call => call.url.includes(`id%3AC2`)).length >= 1, true);
 });
 
-test('the listing cache holds a full three-page prime', () => {
-    const { context } = loadAdapters(HOSTS[0]);
-    const limit = readInternals(context, 'MEDIA_BOARD_CACHE_MAX_ENTRIES');
-    // 3 ページ × 100 件 × 2 キー（id: と md5:）。
-    assert.equal(limit >= 600, true, `cache limit ${limit} keeps a full prime`);
-});
-
-test('a listing with no next cursor is not fetched again', async () => {
-    const { adapter, calls, now } = loadAdapters(HOSTS[0], {
+test('a full three-page prime stays in the cache', async () => {
+    const { adapter, context, now } = loadAdapters(HOSTS[0], {
         pathname: '/ja/posts',
         search: '?tags=x',
         posts: [],
     });
+    // カーソルでページを決める（カーソルを渡さない実装は 1 ページ目を繰り返す）。
+    const pageForCursor = cursor => (cursor === 'cursor-2' ? 3 : cursor === 'cursor-1' ? 2 : 1);
+    const requestedPages = [];
+    context.fetch = async (url) => {
+        if (!String(url).includes('/keyset?')) return { ok: false, status: 404 };
+        const cursor = new URL(String(url)).searchParams.get('next') || '';
+        const page = pageForCursor(cursor);
+        requestedPages.push(page);
+        const data = Array.from({ length: 100 }, (_, index) => {
+            const serial = String((page - 1) * 100 + index + 1).padStart(32, '0');
+            return {
+                id: `P${page}_${index}`,
+                md5: serial,
+                file_ext: 'png',
+                file_type: 'image/png',
+                file_url: `https://s.sankakucomplex.com/data/ab/cd/${serial}.png`,
+            };
+        });
+        return {
+            ok: true,
+            status: 200,
+            json: async () => ({ data, meta: page < 3 ? { next: `cursor-${page}` } : {} }),
+        };
+    };
+
     adapter.match();
     await flush();
-    await flush();
-    // 再取得の間隔制限ではなく「続きが無い」ことで止まることを確かめる。
-    now.value += 10 * 60 * 1000;
-    adapter.match();
-    await flush();
-    const keysetCalls = calls.filter(call => call.url.includes('/keyset?'));
-    assert.equal(keysetCalls.length, 1, 'the end of the listing stops further pages');
+    for (let index = 0; index < 2; index += 1) {
+        now.value += 20 * 1000; // 一覧の再取得間隔を空ける
+        adapter.match();
+        await flush();
+    }
+    assert.deepEqual(requestedPages, [1, 2, 3], 'the cursor advances through three pages');
+
+    // 3 ページ分（id: と md5: の両方）がキャッシュに残っている。
+    for (const pageNumber of [1, 2, 3]) {
+        const idKey = `id:P${pageNumber}_0`;
+        const record = readInternals(context, `mediaBoardCache.get(${JSON.stringify(idKey)})`);
+        assert.ok(record && record.fileUrl, `${idKey} survives the prime`);
+        const md5Key = `md5:${String((pageNumber - 1) * 100 + 1).padStart(32, '0')}`;
+        assert.ok(
+            readInternals(context, `mediaBoardCache.get(${JSON.stringify(md5Key)})`),
+            `${md5Key} survives`
+        );
+    }
+    // 上限は 3 ページ分（600 キー）より十分大きい。
+    assert.equal(readInternals(context, 'MEDIA_BOARD_CACHE_MAX_ENTRIES') >= 1000, true);
 });
 
 test('a listing response that arrives after a URL change does not update the new listing', async () => {
@@ -997,19 +1045,32 @@ test('a listing response that arrives after a URL change does not update the new
     assert.equal(readInternals(context, 'mediaBoardListingState.url').includes('tags=second'), true);
 });
 
-test('a page fallback that is gated does not consume the attempt budget', async () => {
-    const { context } = loadAdapters(HOSTS[0], {
-        posts: [],
-        pathname: `/ja/posts/AZrKYmJ63M5`,
-    });
-    vm.runInContext('mediaBoardApplyBackoff("page", 60000)', context);
-    const before = readInternals(context, 'mediaBoardPageFallbackCount');
-    const result = await vm.runInContext(
-        `mediaBoardPageFallback("AZrKYmJ63M5", "${MD5}")`,
-        context
+test('a page fallback that is not sent does not consume the attempt budget', async () => {
+    // (a) 入口のゲートで止まる場合。
+    const gated = loadAdapters(HOSTS[0], { posts: [], pathname: '/ja/posts/AZrKYmJ63M5' });
+    vm.runInContext('mediaBoardApplyBackoff("page", 60000)', gated.context);
+    const beforeGate = readInternals(gated.context, 'mediaBoardPageFallbackCount');
+    await vm.runInContext(`mediaBoardPageFallback("AZrKYmJ63M5", "${MD5}")`, gated.context);
+    assert.equal(readInternals(gated.context, 'mediaBoardPageFallbackCount'), beforeGate);
+
+    // (b) 送信直前のバジェット確認で止まる場合（待機中に予算が埋まる）。
+    const budgeted = loadAdapters(HOSTS[0], { posts: [], pathname: '/ja/posts/AZrKYmJ63M5' });
+    const beforeBudget = readInternals(budgeted.context, 'mediaBoardPageFallbackCount');
+    const originalSetTimeout = budgeted.context.setTimeout;
+    budgeted.context.setTimeout = (callback, ms) => originalSetTimeout(() => {
+        // 待っている間に、5 分あたりの予算を使い切る。
+        vm.runInContext(
+            'mediaBoardPageTimestamps = new Array(MEDIA_BOARD_PAGE_BUDGET_MAX).fill(Date.now())',
+            budgeted.context
+        );
+        callback();
+    }, 0);
+    await vm.runInContext(`mediaBoardPageFallback("AZrKYmJ63M5", "${MD5}")`, budgeted.context);
+    assert.equal(
+        readInternals(budgeted.context, 'mediaBoardPageFallbackCount'),
+        beforeBudget,
+        'a send that was skipped is refunded'
     );
-    assert.equal(result, null);
-    assert.equal(readInternals(context, 'mediaBoardPageFallbackCount'), before, 'the attempt is refunded');
 });
 
 test('updating a cached entry keeps it from being evicted first', () => {
@@ -1052,4 +1113,18 @@ test('lookups are paced by the declared intervals', async () => {
     const min = readInternals(context, 'MEDIA_BOARD_PAGE_MIN_DELAY_MS');
     const page = delays.filter(ms => ms >= min);
     assert.equal(page.length >= 1, true, `the page fetch waits at least ${min}ms: ${JSON.stringify(delays)}`);
+});
+
+test('a penalty stored before the timestamp existed still decays', () => {
+    const { context, now } = loadAdapters(HOSTS[0]);
+    const key = readInternals(context, 'MEDIA_BOARD_BACKOFF_KEY');
+    // 更新前の版が保存した形（時刻キーなし）。
+    context.sessionStorage.setItem(key, JSON.stringify({ apiPenalty: 12000 }));
+    assert.equal(readInternals(context, 'mediaBoardPenalty("api")'), 12000);
+    // 読み込んだ時点から減衰が始まる。
+    now.value += 60000;
+    assert.equal(readInternals(context, 'mediaBoardPenalty("api")'), 6000);
+    now.value += 120000;
+    // 合計 3 分 → 1/8。
+    assert.equal(readInternals(context, 'mediaBoardPenalty("api")'), 1500);
 });

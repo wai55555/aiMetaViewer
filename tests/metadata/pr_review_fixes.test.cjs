@@ -498,14 +498,26 @@ test('D2: a record pair beats a container prompt when both exist', () => {
 
 test('D2: models and LoRAs come from the authoritative record and graphs only', () => {
     const summary = ComfyUIParser.summarize({
-        generation_data: { prompt: 'record positive', negativePrompt: 'record negative', model: 'record-model.safetensors' },
-        // 正ではない記録（extraMetadata）のモデル名は混ぜない。
-        extraMetadata: { prompt: 'other positive', model: 'stray-model.safetensors' },
+        generation_data: {
+            prompt: 'record positive',
+            negativePrompt: 'record negative',
+            model: 'record-model.safetensors',
+            lora: 'record-lora.safetensors',
+        },
+        // 正ではない記録（extraMetadata）のモデル名・LoRA は混ぜない。
+        extraMetadata: {
+            prompt: 'other positive',
+            model: 'stray-model.safetensors',
+            lora: 'stray-lora.safetensors',
+        },
     });
     assert.equal(summary.primary, 'record');
     const texts = summary.models.map(entry => entry.text);
     assert.ok(texts.includes('record-model.safetensors'));
     assert.equal(texts.includes('stray-model.safetensors'), false);
+    // LoRA も正の記録だけを採る（欠落も漏洩も検出できるようにする）。
+    const loras = summary.loras.map(entry => entry.text);
+    assert.deepEqual(loras, ['record-lora.safetensors']);
 });
 
 test('D2: the platform wrapper is not unwrapped when the top level has record fields', () => {
@@ -957,12 +969,9 @@ void pngChunk;
 void textChunk;
 
 test('a failed probe is remembered briefly instead of refetched on every open', async () => {
-    let attempts = 0;
+    let status = 403;
     const probe = loadPngProbe({
-        fetch: async () => {
-            attempts += 1;
-            return { ok: false, status: 403 };
-        },
+        fetch: async () => ({ ok: false, status }),
     });
     const url = 'https://example.test/denied.png';
     const first = await probe.probePngInfo(url);
@@ -976,7 +985,9 @@ test('a failed probe is remembered briefly instead of refetched on every open', 
 
     // 期限が切れたら取り直す（権限や配信が回復した場合に備える）。
     probe.clock.value += 31 * 1000;
-    await probe.probePngInfo(url);
+    status = 401;
+    const third = await probe.probePngInfo(url);
     assert.equal(probe.fetches.length, 2, 'the failure expires and is probed again');
-    void attempts;
+    assert.equal(third.success, false, 'the refetch reports its own result');
+    assert.equal(third.status, 401, 'the new failure is returned instead of the cached one');
 });

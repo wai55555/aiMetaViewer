@@ -533,5 +533,8 @@ test('the WebP stream scanner decides at the VP8X animation flag', () => {
     const stillScanner = context.createWebpMetadataStreamScanner({ skipAnimated: true });
     stillScanner.push(stillWebp);
     const stillSnapshot = stillScanner.snapshot();
-    assert.notEqual(stillSnapshot.state, 'unsupported-format');
+    // 静止画は打ち切らない: 対象外にならず、渡した分だけ読んで継続する。
+    assert.equal(stillSnapshot.state, 'unresolved');
+    assert.equal(stillSnapshot.webpAnimated, false);
+    assert.equal(stillSnapshot.bytesRead, stillWebp.length, 'the still image is read to the end');
 });
