@@ -229,47 +229,39 @@ test('the normal path keeps its baseline result', () => {
     assert.equal(MetadataClassifier.hasDisplaySignal(metadata), false);
 });
 
-/* --------------------------- 全文復号の結果をバッジの材料へ届ける経路 */
+/* --------------------------- 全文復号の結果がバッジの材料になっているか */
 
-function loadAttachHelper() {
-    const start = contentSource.indexOf('function attachFullStealthPayload(metadata, stealth)');
-    assert.ok(start > 0, 'attachFullStealthPayload is present');
-    let depth = 0;
-    let end = -1;
-    for (let index = contentSource.indexOf('{', start); index < contentSource.length; index += 1) {
-        if (contentSource[index] === '{') depth += 1;
-        else if (contentSource[index] === '}') {
-            depth -= 1;
-            if (depth === 0) { end = index + 1; break; }
-        }
-    }
-    assert.ok(end > start, 'the helper is closed');
-    const context = { Object, String, Array, Boolean, RegExp };
-    vm.createContext(context);
-    vm.runInContext(`${contentSource.slice(start, end)}\nglobalThis.__attach = attachFullStealthPayload;`, context);
-    return context.__attach;
-}
-
-test('a full decode reaches the badge metadata, an unreadable one does not', () => {
-    const attach = loadAttachHelper();
-    const metadata = { Software: 'ezgif.com', Comment: 'edited' };
-    assert.equal(attach(metadata, { state: 'full', mode: 'Alpha', value: A1111 }), true);
-    assert.equal(metadata['Stealth PNG Info (Alpha)'], A1111);
-    assert.equal(MetadataClassifier.hasDisplaySignal(metadata), true);
+test('the decoded payload is part of the metadata the badge is judged on', () => {
+    // バッジの表示可否は metadata の `Stealth PNG Info ...` を見て決まる。
+    // 全文復号の結果は、Level 2 の走査ではスキャナがこのキーとして metadata に
+    // 載せる（応答の `stealth` だけに入ることはない）。
+    const { context, png } = stealthImage();
+    const metadata = context.scanPngMetadataBuffer(exactArrayBuffer(png), {
+        debugAllDetections: true,
+        salvage: true,
+    }).metadata || {};
+    assert.equal(Object.keys(metadata).some(key => key.startsWith('Stealth PNG Info')), true);
     assert.equal(badgeLabel(metadata), 'View Metadata');
+});
 
-    // 2 回目は何もしない（同じキーを増やさない）。
-    assert.equal(attach(metadata, { state: 'full', mode: 'Alpha', value: A1111 }), false);
+test('a ComfyUI graph carried only by stealth is not dumped twice', () => {
+    const ui = loadUi();
+    const sections = ui.buildSections({ 'Stealth PNG Info (Alpha)': COMFY, Software: 'ezgif.com' });
+    const other = sections.find(section => section.id === 'other');
+    assert.ok(other, 'the raw carrier section exists');
+    // 注入した `parameters` は生ダンプに出さない（同じ本文の二重表示になる）。
+    assert.equal(other.text.includes('"parameters"'), false);
+    // 担体そのもの（Stealth の鍵）は 1 回だけ残る。
+    assert.equal(other.text.includes('Stealth PNG Info'), true);
+    assert.equal((other.text.match(/class_type/g) || []).length, 3, 'one copy of the three-node graph');
 
-    // 部分復号・復号不能・空は載せない。
-    for (const stealth of [
-        { state: 'partial', mode: 'Alpha', value: 'a fox' },
-        { state: 'undecodable', mode: 'Alpha', value: '' },
-        { state: 'full', mode: 'Alpha', value: '   ' },
-        null,
-    ]) {
-        const fresh = { Software: 'ezgif.com' };
-        assert.equal(attach(fresh, stealth), false);
-        assert.deepEqual(Object.keys(fresh), ['Software']);
-    }
+    // 元から `parameters` がある画像の表示は変えない。
+    const withParameters = ui.buildSections({ parameters: 'a fox\nSteps: 20, Sampler: Euler a' });
+    assert.deepEqual(Array.from(withParameters, section => section.id), ['positive', 'genSettings']);
+    const comfyWithParameters = ui.buildSections({
+        prompt: COMFY,
+        parameters: 'legacy text',
+    });
+    const rawOther = comfyWithParameters.find(section => section.id === 'other');
+    assert.ok(rawOther && rawOther.text.includes('"parameters"'), 'an existing parameters value is kept');
 });

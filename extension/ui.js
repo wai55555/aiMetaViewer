@@ -976,8 +976,14 @@ function metadataRoute(source, generatorName) {
  */
 function buildSectionsInternal(metadata) {
     // 完全復号できた Stealth は `parameters` と同じ担体として解釈する。
-    const source = { ...withStealthCarrier(metadata) };
+    const base = metadata && typeof metadata === 'object' ? metadata : {};
+    const originalParameters = typeof base.parameters === 'string' ? base.parameters.trim() : '';
+    const source = { ...withStealthCarrier(base) };
     delete source.__debugDetection;
+    // 注入した `parameters` は、生の `Stealth PNG Info ...` と同じ本文なので、
+    // 生ダンプ側では二重に出さない（元からあった parameters は残す）。
+    const stealthParametersInjected = originalParameters === '' &&
+        typeof source.parameters === 'string' && source.parameters !== '';
     const generatorName = detectGenerator(source);
     const sections = [];
     const parametersText = typeof source.parameters === 'string' ? source.parameters.trim() : '';
@@ -1117,6 +1123,9 @@ function buildSectionsInternal(metadata) {
         delete other.prompt;
         delete other.workflow;
         delete other.generation_data;
+        // Stealth の本文を `parameters` として注入した場合、同じ本文が
+        // `Stealth PNG Info ...` にも残っている。生ダンプでは片方だけにする。
+        if (stealthParametersInjected) delete other.parameters;
         const otherText = formatComfyJson(other);
         if (otherText && otherText !== '{}') {
             sections.push(createSectionModel(
