@@ -1439,6 +1439,17 @@ const MAX_PENDING_ANALYSIS_QUEUE = 32;
 /** content script から同時に送る解析要求の上限 */
 const MAX_INFLIGHT_VIEWPORT_ANALYSES = 4;
 
+/**
+ * 待機列からあふれて捨てた画像を、少し後に交差判定へ戻すまでの待ち時間。
+ * 画面内に留まったままの要素は IntersectionObserver が再発火しないため、
+ * 何もしないと「解析が一度も走らない」ままになる。
+ */
+const QUEUE_REQUEUE_DELAY_MS = 1500;
+/** 同じ要素を戻す試行の上限（列が埋まり続けても無限に往復しない）。 */
+const QUEUE_REQUEUE_MAX_ATTEMPTS = 5;
+/** 要素ごとの再入列の試行回数。 */
+const queueRequeueAttempts = new WeakMap();
+
 // アダプターが requestIntervalMs を宣言しているサイトでは、解析の開始間隔を空ける。
 // 一覧サムネイルをスクロールしただけで原本へ連続アクセスするのを避けるためで、
 // ユーザー操作（hover）はこの間隔を通さない。
@@ -1566,7 +1577,33 @@ const viewportAnalysisQueue = {
                 src: (farthest.src || '').substring(0, 80),
                 distance: farthestDistance
             });
+            this.requeueDropped(farthest);
         }
+    },
+
+    /**
+     * 待機列から捨てた画像を、少し後に交差判定へ戻す。
+     * 画面内に留まったままの要素は observer が再発火しないため、明示的に
+     * observe し直して解析の機会を作る（回数に上限あり）。
+     * @param {HTMLImageElement} img
+     */
+    requeueDropped(img) {
+        const attempts = (queueRequeueAttempts.get(img) || 0) + 1;
+        queueRequeueAttempts.set(img, attempts);
+        if (attempts > QUEUE_REQUEUE_MAX_ATTEMPTS) return;
+        const observer = this.observer;
+        if (!observer) return;
+        setTimeout(() => {
+            if (!img.isConnected || this.pending.has(img) || this.running.has(img)) return;
+            if (processedImages.has(img)) return;
+            try {
+                observer.unobserve(img);
+                observer.observe(img);
+                logImageDiagnostic('queue-enqueue', img, { requeued: true });
+            } catch (error) {
+                // 再入列の失敗は解析機会を失うだけで、他へ影響させない。
+            }
+        }, QUEUE_REQUEUE_DELAY_MS * attempts);
     },
 
     /**
