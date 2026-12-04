@@ -188,9 +188,19 @@ test('R3: Software names attribution only when there is no generator evidence', 
     assert.equal(ui.attributionLabel({}), '');
 });
 
-test('R11: the pending-badge timer only clears the badge it created', () => {
-    assert.match(contentSource, /const state = imageAnalyzingBadgeStates\.get\(img\);/);
-    assert.match(contentSource, /if \(state && state\.badge !== pendingBadge\) return;/);
+test('R11: an old pending timer cannot clear a newer badge', () => {
+    // 保留表示の見張りは、状態を引き取った時点で止める。後から始まった解析の
+    // バッジを、古いタイマーが消さないための仕組み。
+    const keeperStart = contentSource.indexOf('function takePendingAnalyzingBadge(img)');
+    assert.ok(keeperStart > 0, 'takePendingAnalyzingBadge is present');
+    const take = contentSource.slice(keeperStart, contentSource.indexOf('function adapterAnalysisPending(', keeperStart));
+    assert.match(take, /state\.keeper\.stop\(\{ hide: false \}\)/, 'the timer is disarmed');
+    assert.match(take, /imageAnalyzingBadgeStates\.delete\(img\)/, 'the pending state is removed');
+    // 片付けでは見張りを止めてからバッジを消す（消した後に再表示しない）。
+    const clearStart = contentSource.indexOf('function clearImageAnalyzingBadge(img, expectedRunId = null)');
+    const clear = contentSource.slice(clearStart, contentSource.indexOf('const PENDING_BADGE_RECHECK_MS', clearStart));
+    assert.match(clear, /state\.keeper\.stop\(\{ hide: false \}\)/);
+    assert.match(clear, /removeAnalyzingBadge\(state\.badge\)/);
 });
 
 test('R12: the listing prime asks the keyset endpoint only', () => {

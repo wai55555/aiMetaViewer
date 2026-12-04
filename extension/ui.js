@@ -3900,6 +3900,23 @@ function videoSourceKey(value) {
     return parsed.toString();
 }
 
+/**
+ * 動画の解析中バッジを出す。画像側の状態（imageAnalyzingBadgeStates）とは
+ * 別に持つ（動画は取得に時間がかかり、画像の解析とは経路が違う）。
+ * @param {Element} element
+ * @returns {Object|null}
+ */
+function showVideoAnalyzingBadge(element) {
+    if (typeof addAnalyzingBadge !== 'function') return null;
+    if (window.settings && window.settings.showAnalyzingBadge === false) return null;
+    if (typeof imageAnalyzingBadgeStates !== 'undefined' && imageAnalyzingBadgeStates.has(element)) return null;
+    try {
+        return addAnalyzingBadge(element);
+    } catch (error) {
+        return null;
+    }
+}
+
 async function runVideoAnalysis(element, url) {
     if (!isExtensionContextValid()) return;
     const state = { url, cancelled: false };
@@ -3907,6 +3924,9 @@ async function runVideoAnalysis(element, url) {
     runningVideoAnalyses.add(element);
     const candidates = videoAnalysisCandidates(element, url);
     videoDebug('analysis start', { tag: element.tagName, candidates: candidates.length });
+    // 動画の取得は数秒かかることがある。何も出ないと反応が無いように見えるため、
+    // 解析中は画像と同じ Analyzing を出す。
+    const analyzingBadge = showVideoAnalyzingBadge(element);
     try {
         for (const [candidateIndex, candidate] of candidates.entries()) {
             const response = await sendMessageToBrave({ action: 'fetchVideoMetadata', videoUrl: candidate });
@@ -3966,6 +3986,9 @@ async function runVideoAnalysis(element, url) {
             });
         }
     } finally {
+        if (analyzingBadge) {
+            try { removeAnalyzingBadge(analyzingBadge); } catch (error) { /* ignore */ }
+        }
         if (activeVideoAnalysisStates.get(element) === state) activeVideoAnalysisStates.delete(element);
         runningVideoAnalyses.delete(element);
         drainVideoAnalyses();

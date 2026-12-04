@@ -427,8 +427,139 @@ function clearImageAnalyzingBadge(img, expectedRunId = null) {
     const state = imageAnalyzingBadgeStates.get(img);
     if (!state || (expectedRunId !== null && state.runId !== expectedRunId)) return;
     if (state.timer !== null) clearTimeout(state.timer);
+    // 保留表示の見張りも一緒に止める（片付け後に再表示しない）。
+    // バッジの除去はこの関数が行うので、見張り側では消さない。
+    if (state.keeper && typeof state.keeper.stop === 'function') state.keeper.stop({ hide: false });
     if (state.badge) removeAnalyzingBadge(state.badge);
     imageAnalyzingBadgeStates.delete(img);
+}
+
+/** 保留中の見張り間隔。この間隔で「まだ解決待ちか」を確かめる。 */
+const PENDING_BADGE_RECHECK_MS = 20000;
+/** 保留表示を出し続ける上限（1 要素あたり）。 */
+const PENDING_BADGE_MAX_AGE_MS = 5 * 60 * 1000;
+
+/**
+ * 保留中の解析中バッジを保つ。一定間隔で「まだ原本の解決待ちか」を確かめ、
+ * 待っている間は出したままにする（要素ごとの上限つき）。
+ * @param {Object} options
+ * @param {HTMLImageElement} options.img
+ * @param {() => boolean} options.isStillPending - まだ解決待ちか
+ * @param {() => boolean} options.show - バッジを出す（失敗したら false）
+ * @param {() => void} options.hide - バッジを片付ける
+ * @param {number} options.intervalMs
+ * @param {number} options.maxAgeMs
+ * @param {Function} [options.now]
+ * @param {Function} [options.setTimer]
+ * @param {Function} [options.clearTimer]
+ * @returns {{stop: () => void, isRunning: () => boolean}}
+ */
+function createPendingAnalyzingBadgeKeeper(options) {
+    const img = options.img;
+    const now = options.now || (() => Date.now());
+    const setTimer = options.setTimer || ((callback, ms) => setTimeout(callback, ms));
+    const clearTimer = options.clearTimer || (id => clearTimeout(id));
+    const startedAt = now();
+    let timer = null;
+    let stopped = false;
+
+    const stop = (stopOptions = {}) => {
+        if (stopped) return;
+        stopped = true;
+        if (timer !== null) {
+            clearTimer(timer);
+            timer = null;
+        }
+        if (stopOptions.hide !== false) options.hide();
+    };
+
+    const arm = () => {
+        timer = setTimer(() => {
+            timer = null;
+            if (stopped) return;
+            const expired = now() - startedAt >= options.maxAgeMs;
+            if (!img || img.isConnected !== true || expired || options.isStillPending() !== true) {
+                stop();
+                return;
+            }
+            arm();
+        }, options.intervalMs);
+    };
+
+    if (options.show() !== true) {
+        stopped = true;
+        return { stop: () => {}, isRunning: () => false };
+    }
+    arm();
+    return { stop, isRunning: () => !stopped };
+}
+
+/**
+ * 解析中バッジを引き取る（直後の解析に同じバッジを引き継ぐ）。
+ * @param {HTMLImageElement} img
+ * @returns {Object|null} 引き継ぐバッジ
+ */
+function takePendingAnalyzingBadge(img) {
+    const state = imageAnalyzingBadgeStates.get(img);
+    if (!state || state.pending !== true) return null;
+    if (state.keeper && typeof state.keeper.stop === 'function') {
+        // 見張りだけ止める（バッジは解析へ引き継ぐ）。
+        state.keeper.stop({ hide: false });
+        state.keeper = null;
+    }
+    if (state.badge === null) {
+        imageAnalyzingBadgeStates.delete(img);
+        return null;
+    }
+    imageAnalyzingBadgeStates.delete(img);
+    return state.badge;
+}
+
+/**
+ * アダプターが「原本の解決待ち」と言っているか。
+ * @param {Element} img
+ * @returns {boolean}
+ */
+function adapterAnalysisPending(img) {
+    if (!Array.isArray(window.SiteAdapters)) return false;
+    for (const adapter of window.SiteAdapters) {
+        if (!adapter || typeof adapter.match !== 'function' || typeof adapter.isAnalysisPending !== 'function') continue;
+        try {
+            if (adapter.match() !== true) continue;
+            if (adapter.isAnalysisPending(img) === true) return true;
+        } catch (error) {
+            return false;
+        }
+    }
+    return false;
+}
+
+/**
+ * 保留中の解析中バッジを出す（既に出ていればそのまま）。
+ * @param {HTMLImageElement} img
+ * @returns {Object|null}
+ */
+function ensurePendingAnalyzingBadge(img) {
+    const existing = imageAnalyzingBadgeStates.get(img);
+    if (existing && existing.pending === true) return existing;
+    if (settings.showAnalyzingBadge === false) return null;
+    const state = { runId: null, badge: null, timer: null, pending: true, keeper: null };
+    state.keeper = createPendingAnalyzingBadgeKeeper({
+        img,
+        intervalMs: PENDING_BADGE_RECHECK_MS,
+        maxAgeMs: PENDING_BADGE_MAX_AGE_MS,
+        isStillPending: () => adapterAnalysisPending(img),
+        show: () => {
+            const badge = addAnalyzingBadge(img);
+            if (!badge) return false;
+            state.badge = badge;
+            return true;
+        },
+        hide: () => clearImageAnalyzingBadge(img, null),
+    });
+    if (state.badge) imageAnalyzingBadgeStates.set(img, state);
+    else state.keeper.stop();
+    return state.badge ? state : null;
 }
 
 function getCurrentImageSource(img) {
@@ -636,22 +767,10 @@ async function checkImageMetadata(img, requestOptions = {}) {
                 // 順序を逆にすると、未確定の投稿がすべて除外扱いになり
                 // Analyzing が出ないまま何も表示されない。
                 if (adapter.isAnalysisPending?.(img) === true) {
-                    // 何も出ないと「壊れている」ように見えるので Analyzing を出し、
-                    // 解決後の再解析（または失効タイマー）で消す。
-                    if (!imageAnalyzingBadgeStates.has(img) && settings.showAnalyzingBadge !== false) {
-                        const pendingBadge = addAnalyzingBadge(img);
-                        if (pendingBadge) {
-                            const PENDING_BADGE_TIMEOUT_MS = 20000;
-                            const timer = setTimeout(() => {
-                                // 後から始まった解析が新しいバッジを出している場合、
-                                // このタイマーは自分のバッジだけを片付ける（R11）。
-                                const state = imageAnalyzingBadgeStates.get(img);
-                                if (state && state.badge !== pendingBadge) return;
-                                clearImageAnalyzingBadge(img);
-                            }, PENDING_BADGE_TIMEOUT_MS);
-                            imageAnalyzingBadgeStates.set(img, { runId: null, badge: pendingBadge, timer });
-                        }
-                    }
+                    // 何も出ないと「壊れている」ように見えるので Analyzing を出す。
+                    // 原本の解決は混雑すると数分かかるので、待っている間は出したままに
+                    // する（要素ごとに上限あり）。解決後の再解析へバッジを引き継ぐ。
+                    ensurePendingAnalyzingBadge(img);
                     logImageDiagnostic('analysis-skip', img, { reason: 'adapter-pending' });
                     return;
                 }
@@ -758,7 +877,9 @@ async function checkImageMetadata(img, requestOptions = {}) {
     const isLocalFile = targetUrl && (Array.isArray(targetUrl) ? targetUrl[0] : targetUrl).startsWith('file://');
     const shouldShowBadge = shouldShowAnalyzingBadge({ isPixiv, isLocalFile, isLinkedImage }, settings);
 
-    const analyzingBadgeState = { runId, badge: null, timer: null };
+    // 保留表示が出ていれば、そのバッジを解析中の表示として引き継ぐ
+    // （消えてから出し直すまでの無表示を作らない）。
+    const analyzingBadgeState = { runId, badge: takePendingAnalyzingBadge(img), timer: null };
     const scheduleAnalyzingBadge = () => {
         if (analyzingBadgeState.badge || analyzingBadgeState.timer !== null || !shouldShowBadge || !settings.showAnalyzingBadge) return;
         imageAnalyzingBadgeStates.set(img, analyzingBadgeState);
