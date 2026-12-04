@@ -35,6 +35,19 @@
                 "*://*.pixiv.net/*",
                 "*://civitai.com/*",
                 "*://*.civitai.com/*",
+                "*://civitai.red/*",
+                "*://*.civitai.red/*",
+                "*://aibooru.online/*",
+                "*://*.aibooru.online/*",
+                "*://chan.sankakucomplex.com/*",
+                "*://beta.sankakucomplex.com/*",
+                "*://www.sankakucomplex.com/*",
+                "*://sankaku.app/*",
+                "*://*.donmai.us/*",
+                "*://*.gelbooru.com/*",
+                "*://*.safebooru.org/*",
+                "*://*.rule34.xxx/*",
+                "*://*.xbooru.com/*",
                 "file:///*"
             ],
             "js": [
@@ -50,6 +63,7 @@
             ],
             "js": [
                 "shared_diagnostics.js",
+                "metadata_classifier.js",
                 "settings_loader.js",
                 "content_runtime.js",
                 "badge_controller.js",

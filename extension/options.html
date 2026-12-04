@@ -103,6 +103,19 @@
             background-color: #f5f5f5;
         }
 
+        /* Level 2 有効時は Level 1 が「Level 2 に含まれる」ため操作不可にする。 */
+        .setting-item-muted .setting-label {
+            opacity: 0.55;
+        }
+
+        .setting-item-muted .setting-label:hover {
+            background-color: transparent;
+        }
+
+        .setting-item-muted .setting-label input[type="checkbox"] {
+            cursor: not-allowed;
+        }
+
         .setting-label input[type="checkbox"] {
             width: 20px;
             height: 20px;
@@ -483,9 +496,9 @@
                     <label class="setting-label">
                         <input type="checkbox" id="debugAllDetections">
                         <div class="setting-label-text">
-                            <div class="setting-label-title" data-i18n="labelDebugAllDetections">Enable Full-Detection Debug</div>
+                            <div class="setting-label-title" data-i18n="labelDebugAllDetections">Enable Full-Detection Debug (Level 1)</div>
                             <div class="setting-label-desc" data-i18n="descDebugAllDetections">
-                                Disable logical detection suppressions and show all observed carriers. No extra network fetch; results are not cached.
+                                Disable logical detection suppressions and show all observed carriers. No extra network fetch; results are not cached. Level 2 (Force Full Fetch) includes this mode, so the two cannot be enabled together.
                             </div>
                         </div>
                     </label>
@@ -496,7 +509,7 @@
                         <div class="setting-label-text">
                             <div class="setting-label-title" data-i18n="labelDebugForceFullFetch">Force Full Fetch (Level 2)</div>
                             <div class="setting-label-desc" data-i18n="descDebugForceFullFetch">
-                                Skip the initial Range request and acquire from byte 0. Includes Level 1 full-detection debug; existing safety limits still apply.
+                                Skip the initial Range request and acquire from byte 0. Includes Level 1 full-detection debug. This is heavier than normal: every analysed image is downloaded in full (no Range, no cache reuse) and the full-body PNG gate throttles how many run at once, so pages with many large images get noticeably slower.
                             </div>
                         </div>
                     </label>

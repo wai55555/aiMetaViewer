@@ -274,9 +274,68 @@ function startExtensionHealthCheck() {
     }, 60000); // 60秒ごとにチェック（頻度を下げる）
 }
 
+/**
+ * 診断情報を Service Worker 側のコンソールへ送る（デバッグログ有効時のみ）。
+ * ページ側のコンソールではなく、background.js の行として表示される。
+ * @param {Object} payload
+ */
+function sendAdapterDiagnostics(payload) {
+    try {
+        if (!window.settings || window.settings.debugMode !== true) return;
+        if (!chrome?.runtime?.sendMessage) return;
+        chrome.runtime.sendMessage({ action: 'adapterDiagnostics', payload }, () => {
+            void chrome.runtime.lastError;
+        });
+    } catch (error) {
+        // 診断の送信失敗は本処理に影響させない。
+    }
+}
+window.__aiMetaViewerAdapterDiagnostics = sendAdapterDiagnostics;
+
+/**
+ * アダプターの注入状況を 1 行だけ記録する（デバッグログ有効時のみ）。
+ * debugLog は既知フィールド以外を落とすため、ここはコンソールへ直接出す。
+ */
+function logAdapterDiagnostics() {
+    try {
+        if (!window.settings || window.settings.debugMode !== true) return;
+        const adapters = Array.isArray(window.SiteAdapters) ? window.SiteAdapters : [];
+        let matchedIndex = -1;
+        let matchedIntervalMs = null;
+        if (adapters.length > 0) {
+            matchedIndex = adapters.findIndex(adapter => {
+                try { return Boolean(adapter) && adapter.match() === true; } catch (error) { return false; }
+            });
+            if (matchedIndex >= 0 && Number.isFinite(adapters[matchedIndex].requestIntervalMs)) {
+                matchedIntervalMs = adapters[matchedIndex].requestIntervalMs;
+            }
+        }
+        const host = String(window.location.hostname || '');
+        const suffix = host.split('.').slice(-3).join('.');
+        let patterns = [];
+        try {
+            const declared = chrome?.runtime?.getManifest?.().content_scripts?.[0]?.matches || [];
+            patterns = declared.filter(pattern => String(pattern).includes(suffix) || String(pattern).includes(host));
+        } catch (error) {
+            patterns = [];
+        }
+        sendAdapterDiagnostics({
+            label: 'adapter diagnostics',
+            host,
+            adapterCount: adapters.length,
+            matchedAdapterIndex: matchedIndex,
+            matchedIntervalMs,
+            adapterPatternsForHost: patterns,
+        });
+    } catch (error) {
+        // 診断の失敗は初期化を妨げない。
+    }
+}
+
 // 初期化時に設定を読み込む (settings_loader.js で定義された loadSettings を使用)
 loadSettings().then(() => {
     contentSettingsReady = true;
+    logAdapterDiagnostics();
     debugLog('[AI Meta Viewer] Settings loaded:', settings);
 
     // 除外サイトチェック
@@ -547,16 +606,45 @@ async function checkImageMetadata(img, requestOptions = {}) {
     // ターゲットURLの解決
     let targetUrl = src;
     let isLinkedImage = false;
+    // サムネイルが解析の入口になるサイト（booru 系など）はサイズ下限を適用しない。
+    let adapterIgnoresSizeLimits = false;
+    // アニメーション WebP を即打ち切りするサイト（アダプターの宣言）。
+    let adapterSkipsAnimatedWebp = false;
 
     // アダプターを使ってオリジナル画像を探索（対象ホストでのみ adapters.js が読み込まれる）
     if (Array.isArray(window.SiteAdapters)) {
         for (const adapter of SiteAdapters) {
             if (adapter.match()) {
+                // 原本の解決待ちを先に見る（excluded は「動画」等の確定除外だけ）。
+                // 順序を逆にすると、未確定の投稿がすべて除外扱いになり
+                // Analyzing が出ないまま何も表示されない。
+                if (adapter.isAnalysisPending?.(img) === true) {
+                    // 何も出ないと「壊れている」ように見えるので Analyzing を出し、
+                    // 解決後の再解析（または失効タイマー）で消す。
+                    if (!imageAnalyzingBadgeStates.has(img) && settings.showAnalyzingBadge !== false) {
+                        const pendingBadge = addAnalyzingBadge(img);
+                        if (pendingBadge) {
+                            const PENDING_BADGE_TIMEOUT_MS = 20000;
+                            const timer = setTimeout(() => {
+                                // 後から始まった解析が新しいバッジを出している場合、
+                                // このタイマーは自分のバッジだけを片付ける（R11）。
+                                const state = imageAnalyzingBadgeStates.get(img);
+                                if (state && state.badge !== pendingBadge) return;
+                                clearImageAnalyzingBadge(img);
+                            }, PENDING_BADGE_TIMEOUT_MS);
+                            imageAnalyzingBadgeStates.set(img, { runId: null, badge: pendingBadge, timer });
+                        }
+                    }
+                    logImageDiagnostic('analysis-skip', img, { reason: 'adapter-pending' });
+                    return;
+                }
                 if (adapter.isAnalysisExcluded?.(img)) {
                     logImageDiagnostic('analysis-skip', img, { reason: 'site-excluded' });
                     debugLog('[AI Meta Viewer] Image is excluded by site adapter:', src.substring(0, 80));
                     return;
                 }
+                if (adapter.ignoreSizeLimits === true) adapterIgnoresSizeLimits = true;
+                if (adapter.skipAnimatedWebp === true) adapterSkipsAnimatedWebp = true;
                 const resolvedUrl = adapter.resolve(img);
                 if (resolvedUrl) {
                     targetUrl = resolvedUrl;
@@ -598,12 +686,14 @@ async function checkImageMetadata(img, requestOptions = {}) {
     let isTooSmall = false;
 
     // リンク画像でない場合（直接表示など）は、設定された最小画素数でチェック
-    if (!debugAllDetections && !isLinkedImage && pixelCount < settings.minPixelCount) {
+    if (!debugAllDetections && !adapterIgnoresSizeLimits && !isLinkedImage && pixelCount < settings.minPixelCount) {
         isTooSmall = true;
     }
 
-    // リンク画像の場合でも、設定された最小サイズ未満は除外（デフォルト200x200）
-    if (!debugAllDetections && isLinkedImage && (actualWidth < settings.minImageSize || actualHeight < settings.minImageSize)) {
+    // リンク画像の場合でも、設定された最小サイズ未満は除外（デフォルト200x200）。
+    // ただしアダプターが「サムネイルが入口」と宣言しているサイトは下限を外す。
+    if (!debugAllDetections && !adapterIgnoresSizeLimits && isLinkedImage &&
+        (actualWidth < settings.minImageSize || actualHeight < settings.minImageSize)) {
         isTooSmall = true;
     }
 
@@ -681,6 +771,9 @@ async function checkImageMetadata(img, requestOptions = {}) {
                 if (response?.metadataPartial === true || response?.metadata?.metadataPartial === true) {
                     return 'unresolved';
                 }
+                // 追補5 A': 画素 LSB の署名だけを確認できた PNG は、通常メタデータが
+                // 無くてもバッジを出す（全文抽出はモーダルでオンデマンド）。
+                if (response?.stealthCandidate === true) return 'resolved';
                 return hasMetadata ? 'resolved' : 'failure';
             }
             if (explicitState === 'confirmed-empty') {
@@ -695,6 +788,7 @@ async function checkImageMetadata(img, requestOptions = {}) {
         // analysisState をまだ返さない既存 HTTP 応答との後方互換分類。
         if (response?.success === true && response.metadata && typeof response.metadata === 'object') {
             if (response.metadataPartial === true || response.metadata.metadataPartial === true) return 'unresolved';
+            if (response.stealthCandidate === true) return 'resolved';
             return Object.keys(response.metadata).length > 0 ? 'resolved' : 'confirmed-empty';
         }
         return 'failure';
@@ -723,7 +817,9 @@ async function checkImageMetadata(img, requestOptions = {}) {
                         ? 'hit-positive'
                         : 'hit-empty',
                 });
-                if (cachedMetadata && Object.keys(cachedMetadata).length > 0) {
+                // 署名プローブの候補は中身が空でも「表示あり」として扱う。
+                if (cachedMetadata && (Object.keys(cachedMetadata).length > 0 ||
+                    cachedMetadata.stealthCandidate === true)) {
                     metadata = cachedMetadata;
                     successUrl = url;
                     analysisOutcome = 'resolved';
@@ -741,7 +837,8 @@ async function checkImageMetadata(img, requestOptions = {}) {
             // 優先度は action で表現し、fetchImageMetadata の契約へ項目を追加しない
             const message = {
                 action: fetchAction,
-                imageUrl: url
+                imageUrl: url,
+                ...(adapterSkipsAnimatedWebp ? { skipAnimatedWebp: true } : {}),
             };
 
             // ローカルファイル (file://) の場合
@@ -779,7 +876,18 @@ async function checkImageMetadata(img, requestOptions = {}) {
                         metadata.__debugDetection === undefined) {
                         metadata.__debugDetection = response.debug;
                     }
-                    if (!debugAllDetections) contentMetadataCache.set(url, metadata);
+                    if (!debugAllDetections) {
+                        // 候補（画素 LSB の署名のみ）は空のメタデータでも
+                        // ページ内キャッシュで「あり」として覚える（PR前 1b）。
+                        if (response?.stealthCandidate === true && metadata && typeof metadata === 'object') {
+                            Object.defineProperty(metadata, 'stealthCandidate', {
+                                value: true,
+                                enumerable: false,
+                                configurable: true,
+                            });
+                        }
+                        contentMetadataCache.set(url, metadata);
+                    }
                     successUrl = url;
                     analysisOutcome = 'resolved';
                     break; // 成功したらループを抜ける
@@ -973,7 +1081,7 @@ function logContentAnalysisFailure(response) {
  */
 function observeSiteSpecificElements() {
     // Civitai の deepScan は adapters.js 側に移した。Civitai 以外では実行しない。
-    const isCivitai = window.location.hostname.includes('civitai.com') || document.title.includes('Civitai');
+    const isCivitai = /(^|\.)civitai\.(?:com|red)$/i.test(window.location.hostname) || document.title.includes('Civitai');
     if (isCivitai && typeof runCivitaiRetryCheck === 'function' && typeof executeDeepScanAndAddBadges === 'function') {
         const startRetry = () => {
             if (typeof resetCivitaiRetryCheck === 'function') resetCivitaiRetryCheck();
@@ -1041,7 +1149,7 @@ function handleSpaUrlChange(currentUrl, previousUrl) {
     debugLog(`[AI Meta Viewer] Cleanup complete. Badges removed: ${existingBadges.length} (Current in DOM: ${document.querySelectorAll('.ai-meta-badge').length}), Map entries cleared: ${beforeMapSize}`);
 
     setTimeout(() => {
-        const isCivitai = window.location.hostname.includes('civitai.com') || document.title.includes('Civitai');
+        const isCivitai = /(^|\.)civitai\.(?:com|red)$/i.test(window.location.hostname) || document.title.includes('Civitai');
         if (isCivitai && typeof runCivitaiRetryCheck === 'function') {
             if (typeof resetCivitaiRetryCheck === 'function') resetCivitaiRetryCheck();
             runCivitaiRetryCheck();
@@ -1198,6 +1306,34 @@ const MAX_PENDING_ANALYSIS_QUEUE = 32;
 /** content script から同時に送る解析要求の上限 */
 const MAX_INFLIGHT_VIEWPORT_ANALYSES = 4;
 
+// アダプターが requestIntervalMs を宣言しているサイトでは、解析の開始間隔を空ける。
+// 一覧サムネイルをスクロールしただけで原本へ連続アクセスするのを避けるためで、
+// ユーザー操作（hover）はこの間隔を通さない。
+let siteRequestIntervalMsCache = null;
+function siteRequestIntervalMs() {
+    if (siteRequestIntervalMsCache !== null) return siteRequestIntervalMsCache;
+    siteRequestIntervalMsCache = 0;
+    // adapters.js がまだ読まれていない場合は判定しない（次回に持ち越す）。
+    if (!Array.isArray(window.SiteAdapters)) {
+        siteRequestIntervalMsCache = null;
+        return 0;
+    }
+    for (const adapter of window.SiteAdapters) {
+        if (!adapter || typeof adapter.match !== 'function') continue;
+        const interval = Number(adapter.requestIntervalMs);
+        if (!(interval > 0)) continue;
+        try {
+            if (adapter.match() === true) {
+                siteRequestIntervalMsCache = interval;
+                break;
+            }
+        } catch (error) {
+            // 判定できないアダプターは無視する。
+        }
+    }
+    return siteRequestIntervalMsCache;
+}
+
 const viewportAnalysisQueue = {
     /** @type {Map<HTMLImageElement, {sequence: number}>} */
     pending: new Map(),
@@ -1206,6 +1342,10 @@ const viewportAnalysisQueue = {
     sequence: 0,
     observer: null,
     drainScheduled: false,
+    /** 解析中の要素に届いた「終わったらもう一度」要求 */
+    afterRunCallbacks: new Map(),
+    lastStartAt: 0,
+    pacingTimer: null,
 
     /**
      * viewport へ入った画像を待機列へ入れ、実行枠があればすぐに解析する。
@@ -1326,7 +1466,20 @@ const viewportAnalysisQueue = {
 
     /** 実行枠が空いている間、待機列から新しいものを取り出して開始する */
     drain() {
+        if (this.pacingTimer !== null) return;
+        const interval = siteRequestIntervalMs();
         while (this.running.size < MAX_INFLIGHT_VIEWPORT_ANALYSES && this.pending.size > 0) {
+            if (interval > 0) {
+                const wait = this.lastStartAt + interval - Date.now();
+                if (wait > 0) {
+                    this.pacingTimer = setTimeout(() => {
+                        this.pacingTimer = null;
+                        this.drain();
+                    }, wait);
+                    return;
+                }
+                this.lastStartAt = Date.now();
+            }
             const taken = this.takeNext();
             if (!taken) return;
             this.start(taken.img, taken.entry);
@@ -1388,6 +1541,13 @@ const viewportAnalysisQueue = {
                     running: false,
                 });
                 clearActiveAnalysis(img);
+                const afterRun = this.afterRunCallbacks.get(img);
+                if (afterRun) {
+                    this.afterRunCallbacks.delete(img);
+                    for (const callback of afterRun) {
+                        try { callback(); } catch (error) { /* ignore */ }
+                    }
+                }
                 // 解析が確定した画像だけ監視を解除する。
                 // 未確定(サイズ未定などで processedImages から外れた)ものは
                 // 再度 viewport 判定を受けられるように監視を維持する。
@@ -1441,6 +1601,42 @@ function cleanupRemovedImage(img) {
     cleanupVideoElement(img);
 }
 
+/**
+ * アダプターが非同期で原本を解決したあと、その要素をもう一度解析させる。
+ * （署名付き URL を API で取る系列では、1 回目の解析時点では原本が未確定）
+ * @param {Element} element
+ */
+function reanalyzeElement(element) {
+    if (!element || !element.isConnected) return;
+    if (typeof window.observeVideoCandidate === 'function') {
+        try { window.observeVideoCandidate(element); } catch (error) { /* ignore */ }
+    }
+    if (element.tagName !== 'IMG') return;
+    const run = () => {
+        try {
+            clearImageAnalyzingBadge(element);
+            processedImages.delete(element);
+            imageAnalyzedSources.delete(element);
+            viewportAnalysisQueue.enqueue(element);
+        } catch (error) {
+            // 再解析の失敗は表示済みの結果を壊さない。
+        }
+    };
+    // 解析中に原本が確定した場合、いま enqueue しても already-running で捨てられる。
+    // その場合は現在の解析が終わってから 1 回だけ回す。
+    if (viewportAnalysisQueue.running.has(element)) {
+        viewportAnalysisQueue.afterRunCallbacks.set(element, [run]);
+        return;
+    }
+    run();
+}
+window.__aiMetaViewerReanalyze = reanalyzeElement;
+// 原本の解決が「失敗」で終わったときにも Analyzing を片付けるための通知口。
+window.__aiMetaViewerAnalysisSettled = element => {
+    if (!element) return;
+    try { clearImageAnalyzingBadge(element); } catch (error) { /* ignore */ }
+};
+
 function isVideoMetadataUrl(value) {
     if (typeof value !== 'string' || !value) return false;
     try {
@@ -1467,12 +1663,63 @@ function getVideoLinkedAnchor(img) {
         : null;
 }
 
+/**
+ * アダプターが「この要素の原本は動画」と申告している場合の候補 URL 列。
+ * booru の一覧サムネイルは <a href> が投稿ページを指すため、リンク判定では拾えない。
+ * 拡張子が URL から分からないサイトがあるので、候補を順に試せるよう配列で返す。
+ * @param {Element} element
+ * @returns {string[]}
+ */
+function getAdapterVideoCandidates(element) {
+    if (!element || !Array.isArray(window.SiteAdapters)) return [];
+    for (const adapter of window.SiteAdapters) {
+        if (!adapter || typeof adapter.match !== 'function') continue;
+        try {
+            if (adapter.match() !== true) continue;
+            if (typeof adapter.videoCandidates === 'function') {
+                const list = adapter.videoCandidates(element);
+                if (Array.isArray(list)) {
+                    const urls = list.filter(value => typeof value === 'string' && value);
+                    if (urls.length > 0) return urls;
+                }
+            }
+            if (typeof adapter.videoOriginal === 'function') {
+                const value = adapter.videoOriginal(element);
+                if (typeof value === 'string' && value) return [value];
+            }
+        } catch (error) {
+            // アダプターの失敗は動画判定そのものを壊さない。
+        }
+    }
+    return [];
+}
+
+/**
+ * アダプターが申告する第一候補（無ければ null）。
+ * @param {Element} element
+ * @returns {string|null}
+ */
+function getAdapterVideoOriginal(element) {
+    const candidates = getAdapterVideoCandidates(element);
+    return candidates.length > 0 ? candidates[0] : null;
+}
+
 function isVideoLinkedThumbnail(img) {
-    return Boolean(getVideoLinkedAnchor(img));
+    return Boolean(getVideoLinkedAnchor(img)) || Boolean(getAdapterVideoOriginal(img));
 }
 
 function getVideoMetadataSource(element) {
     if (!element || !element.isConnected) return null;
+    // アダプターが原本を返すならそれを優先する（<video src> はサンプル版のことがある）。
+    const adapterSource = getAdapterVideoOriginal(element);
+    if (adapterSource) {
+        try {
+            const url = new URL(adapterSource, document.baseURI);
+            if (['http:', 'https:', 'file:'].includes(url.protocol)) return url.href;
+        } catch (error) {
+            // 解決できない場合は従来の経路へ落とす。
+        }
+    }
     let value = '';
     if (element.tagName === 'VIDEO') {
         value = element.currentSrc || element.src || element.querySelector('source[src]')?.src || '';

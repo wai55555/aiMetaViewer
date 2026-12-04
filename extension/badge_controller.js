@@ -179,22 +179,181 @@ function requestUiForBadge(badge) {
 }
 
 /**
+ * 投稿ページへのリンクや投稿要素から数字の投稿IDを抜き出す。
+ * 一覧・検索ページでは URL に投稿IDが無いため、サムネイルの祖先要素から拾う。
+ *
+ * 対象: 祖先の <a href="/posts/123">、Gelbooru 系の
+ * <a id="p123" href="index.php?page=post&s=view&id=123">、
+ * <article id="post_123" data-id="123"> など。
+ * @param {Element} element - バッジ対象の img/video
+ * @returns {string} - 見つかった投稿ID（数字のみ）。無ければ空文字
+ */
+const POST_ID_LINK_PATTERN = new RegExp(
+    '(?:/(?:posts?|images?|artworks?|post/show)/|[?&]page=post\\b[^#]*?[?&]id=)(\\d+)(?:[/?#&]|$)',
+    'i'
+);
+
+function postIdFromElement(element) {
+    if (!element || typeof element.closest !== 'function') return '';
+    const holders = element.closest('[data-post-id], [data-id]');
+    if (holders) {
+        const value = String(
+            holders.getAttribute('data-post-id') || holders.getAttribute('data-id') || ''
+        ).trim();
+        if (/^\d+$/.test(value)) return value;
+    }
+    const postNode = element.closest('[id^="post_"]');
+    if (postNode) {
+        const value = String(postNode.id || '').replace(/^post_/, '');
+        if (/^\d+$/.test(value)) return value;
+    }
+    // Gelbooru 系の一覧は <a id="p123" href="...&id=123"> でサムネイルを包む。
+    const anchor = element.closest('a[id]');
+    if (anchor) {
+        const value = String(anchor.id || '').match(/^p(\d+)$/);
+        if (value) return value[1];
+    }
+    let node = element;
+    for (let depth = 0; node && depth < 6; depth++) {
+        if (node.tagName === 'A' && node.href) {
+            const match = String(node.href).match(POST_ID_LINK_PATTERN);
+            if (match) return match[1];
+        }
+        node = node.parentElement;
+    }
+    return '';
+}
+
+/**
+ * サイト側の状態（レート制限で待機中など）を右上に控えめに表示する。
+ * 待ち時間が見えないまま「バッジが出ない」状態になるのを避けるための表示で、
+ * 操作は受け付けない（pointer-events: none）。
+ */
+let siteStatusElement = null;
+let siteStatusTimer = null;
+
+function ensureSiteStatusElement() {
+    if (siteStatusElement && siteStatusElement.isConnected) return siteStatusElement;
+    if (!document.body) return null;
+    const element = document.createElement('div');
+    element.id = 'ai-meta-site-status';
+    element.className = 'ai-meta-site-status';
+    element.setAttribute('aria-live', 'polite');
+    document.body.appendChild(element);
+    siteStatusElement = element;
+    return element;
+}
+
+function clearSiteStatusTimer() {
+    if (siteStatusTimer !== null) {
+        clearInterval(siteStatusTimer);
+        siteStatusTimer = null;
+    }
+}
+
+/**
+ * 「待機中」を表示する。終了時刻を過ぎたら自動で消える。
+ * @param {number} untilMs - 待機が明ける時刻（Date.now() 基準）
+ * @param {string} label - 短い理由（例: 'post pages'）
+ */
+function showSiteStatusWait(untilMs, label = '') {
+    const element = ensureSiteStatusElement();
+    if (!element) return;
+    const render = () => {
+        const remaining = Math.max(0, Number(untilMs) - Date.now());
+        if (remaining <= 0) {
+            hideSiteStatus();
+            return;
+        }
+        const minutes = Math.floor(remaining / 60000);
+        const seconds = Math.floor((remaining % 60000) / 1000);
+        const clock = minutes > 0 ? `${minutes}:${String(seconds).padStart(2, '0')}` : `${seconds}s`;
+        element.textContent = `AI Meta Viewer · analysis paused${label ? ` (${label})` : ''} · retrying in ${clock}`;
+        element.style.opacity = '0.75';
+    };
+    clearSiteStatusTimer();
+    render();
+    siteStatusTimer = setInterval(render, 1000);
+}
+
+function hideSiteStatus() {
+    clearSiteStatusTimer();
+    if (siteStatusElement) {
+        siteStatusElement.remove();
+        siteStatusElement = null;
+    }
+}
+
+/**
+ * 待機以外の短い状態（解決中など）を出す。カウントダウンはしない。
+ * 429 の待機表示が出ている間は上書きしない。
+ */
+function showSiteStatusBusy(message) {
+    if (!message) {
+        hideSiteStatus();
+        return;
+    }
+    const element = ensureSiteStatusElement();
+    if (!element) return;
+    // 429 の待機カウントダウン表示中は上書きしない（待機が消えて見える）。
+    if (siteStatusTimer != null) return;
+    clearSiteStatusTimer();
+    element.textContent = message;
+    element.style.opacity = '0.6';
+}
+
+window.__aiMetaViewerSiteStatus = {
+    waiting: showSiteStatusWait,
+    busy: showSiteStatusBusy,
+    clear: hideSiteStatus,
+};
+
+/**
  * バッジ要素を生成してメタデータ・URLを設定する
  * @param {Object} metadata
  * @param {string} originalUrl
+ * @param {string} mediaType
+ * @param {string} postId - 保存名に使う投稿ID（不明なら空）
  * @returns {HTMLElement}
  */
-function createBadgeElement(metadata, originalUrl, mediaType = 'image') {
+function createBadgeElement(metadata, originalUrl, mediaType = 'image', postId = '') {
     const badge = createResidentBadge();
     badge.style.zIndex = '2147483640';
     badge._metadata = metadata;
     badge._originalUrl = originalUrl;
+    badge._postId = /^\d+$/.test(String(postId || '')) ? String(postId) : '';
     badge._mediaType = mediaType === 'video' ? 'video' : 'image';
     if (badge._mediaType === 'video') badge.setAttribute('aria-label', 'Click to view video metadata');
     applyRichBadgePresentation(badge);
     applyDebugBadgeLabel(badge);
     badge.addEventListener('mouseenter', () => requestUiForBadge(badge), { once: true });
     return badge;
+}
+
+/**
+ * 同じバッジ要素の中身だけを差し替える。
+ * 要素を作り直すと、クリックの最中に DOM から消えて操作が落ちるため、
+ * メタデータが更新されたときはこの関数で使い回す。
+ * @param {HTMLElement} badge
+ * @param {Object} metadata
+ * @param {string} originalUrl
+ * @param {string} mediaType
+ * @param {string} postId
+ */
+function updateBadgeInPlace(badge, metadata, originalUrl, mediaType, postId) {
+    if (!badge || typeof badge !== 'object') return false;
+    badge._metadata = metadata;
+    badge._originalUrl = originalUrl;
+    badge._postId = /^\d+$/.test(String(postId || '')) ? String(postId) : '';
+    badge._mediaType = mediaType === 'video' ? 'video' : 'image';
+    if (badge._mediaType === 'video') {
+        badge.setAttribute('aria-label', 'Click to view video metadata');
+    } else if (typeof badge.removeAttribute === 'function') {
+        badge.removeAttribute('aria-label');
+    }
+    applyRichBadgePresentation(badge);
+    applyDebugBadgeLabel(badge);
+    return true;
 }
 
 /**
@@ -207,20 +366,38 @@ function attachBadgeClickHandler(badge) {
         e.stopPropagation();
         if (badge._modalCreationInFlight) return;
 
+        // モーダルに渡す4点は await の前にまとめて読む。待機中に
+        // updateBadgeInPlace() が走っても、metadata と URL／種別の組が
+        // 食い違わない。
         const currentMetadata = badge._metadata;
+        const originalUrl = badge._originalUrl;
+        const mediaType = badge._mediaType;
+        const postId = badge._postId;
         if (!currentMetadata || !document.body) return;
 
         badge._modalCreationInFlight = true;
+        // 生成が返ってこない（拡張のコンテキスト無効化など）場合でも、
+        // 次のクリックを永久に塞がないよう必ず解除する。
+        const watchdogMs = Number(window.__aiMetaViewerModalWatchdogMs) > 0
+            ? Number(window.__aiMetaViewerModalWatchdogMs)
+            : 8000;
+        const creationWatchdog = setTimeout(() => {
+            badge._modalCreationInFlight = false;
+        }, watchdogMs);
         try {
             await ensureLazyUiModule();
             applyRichBadgePresentation(badge);
-            const modal = await createModal(currentMetadata, badge._originalUrl, { mediaType: badge._mediaType }); // ui.js
+            const modal = await createModal(currentMetadata, originalUrl, {
+                mediaType,
+                postId,
+            }); // ui.js
             if (document.body) document.body.appendChild(modal);
         } catch (error) {
             if (typeof debugLog === 'function') {
                 debugLog('[AI Meta Viewer] Failed to create metadata modal.');
             }
         } finally {
+            clearTimeout(creationWatchdog);
             badge._modalCreationInFlight = false;
         }
     });
@@ -319,6 +496,13 @@ function createPositionUpdater(el, badge, { isDiscord = false, isPixiv = false }
 }
 
 /**
+ * 画像バッジのホバー表示遅延。
+ * モーダルを閉じた直後はポインタが画像の上に戻るため、この遅延がそのまま
+ * 「バッジが戻るまでの待ち時間」になる。体感で遅いので短くする。
+ */
+const IMAGE_BADGE_SHOW_DELAY_MS = 50;
+
+/**
  * ホバー制御（表示/非表示の遅延）を設定する
  * @param {HTMLElement} el
  * @param {HTMLElement} badge
@@ -367,17 +551,20 @@ function attachBadgeToDirectImage(img, badge) {
     const parent = img.parentElement;
     if (!parent) return;
 
-    if (window.getComputedStyle(parent).position === 'static') {
-        parent.style.position = 'relative';
-    }
+    // バッジはビューポート固定（下の position: fixed）なので、親の position を
+    // 書き換える必要はない。書き換えるとページ側のレイアウトに副作用が残る（R14）。
 
+    // 直接表示では画像が画面より大きいことがあり、画像基準の座標だと
+    // バッジが画面外（負の top）に出てしまう。ビューポート固定の左上に置く。
     const updateBadgeOnDirectImage = () => {
-        badge.style.left = `${img.offsetLeft}px`;
-        badge.style.top = `${img.offsetTop}px`;
+        badge.style.left = '12px';
+        badge.style.top = '12px';
     };
 
+    badge.style.position = 'fixed';
+    badge.classList.add('visible');
     updateBadgeOnDirectImage();
-    parent.appendChild(badge);
+    document.body.appendChild(badge);
 
     if (!img.complete) {
         img.addEventListener('load', updateBadgeOnDirectImage);
@@ -419,7 +606,7 @@ function attachBadgeToWebPage(img, badge) {
     window.addEventListener('scroll', onScroll, { passive: true, capture: true });
     resizeObserver.observe(img);
 
-    const showDelay = (isDiscord || isPixiv) ? 0 : 300;
+    const showDelay = (isDiscord || isPixiv) ? 0 : IMAGE_BADGE_SHOW_DELAY_MS;
     const { showBadge, hideBadge } = createHoverController(img, badge, { isDiscord, isPixiv, updatePosition, showDelay });
 
     processedImages.set(img, {
@@ -449,15 +636,17 @@ function addBadgeToImage(img, metadata, originalUrl) {
         const existing = processedImages.get(img);
         if (existing && existing.badge) {
             if (existing.badge._originalUrl === originalUrl && existing.badge._mediaType !== 'video') return;
-            debugLog('[AI Meta Viewer] URL changed for the same element. Refreshing badge.', {
+            debugLog('[AI Meta Viewer] URL changed for the same element. Refreshing badge in place.', {
                 old: existing.badge._originalUrl,
                 new: originalUrl
             });
-            removeBadge(img);
+            // 要素は使い回す（作り直すとクリックを取り落とす）。
+            updateBadgeInPlace(existing.badge, metadata, originalUrl, 'image', postIdFromElement(img));
+            return;
         }
     }
 
-    const badge = createBadgeElement(metadata, originalUrl);
+    const badge = createBadgeElement(metadata, originalUrl, 'image', postIdFromElement(img));
 
     const imgRect = img.getBoundingClientRect();
     debugLog('[AI Meta Viewer] Badge created for image:', {
@@ -496,13 +685,14 @@ function addBadgeToElement(el, metadata, originalUrl, options = {}) {
         const existing = processedImages.get(el);
         if (existing && existing.badge) {
             if (existing.badge._originalUrl === originalUrl && existing.badge._mediaType === mediaType) return true;
-            removeBadge(el);
+            // 動画バッジも同じ要素を使い回す。
+            return updateBadgeInPlace(existing.badge, metadata, originalUrl, mediaType, postIdFromElement(el));
         }
     }
 
     if (!document.body) return false;
 
-    const badge = createBadgeElement(metadata, originalUrl, mediaType);
+    const badge = createBadgeElement(metadata, originalUrl, mediaType, postIdFromElement(el));
     attachBadgeClickHandler(badge);
 
     badge.style.position = 'fixed';

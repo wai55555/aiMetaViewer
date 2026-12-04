@@ -3,6 +3,8 @@ const assert = require('node:assert/strict');
 const {
     detectVideoContainer,
     extractVideoMetadata,
+    extractMp4VideoMetadata,
+    extractWebmVideoMetadata,
     parseWebmTagsElement,
     readMp4BoxHeader,
     scanMp4VideoMetadata,
@@ -27,6 +29,10 @@ function isoBox(type, payload, extended = false) {
     if (extended) return Buffer.concat([uint32(1), typeBytes, uint64(body.length + 16), body]);
     return Buffer.concat([uint32(body.length + 8), typeBytes, body]);
 }
+
+// 自然文の Description 単独では表示の根拠にならない（REQ-G5）。アトム走査や
+// デコードを見るテストは、生成記録として解釈できる本文（A1111 の設定行）を使う。
+const GENERATION_CAPTION = text => `${text}\nSteps: 20, Sampler: Euler a`;
 
 function makeMp4(comment) {
     const data = isoBox('data', Buffer.concat([uint32(1), uint32(0), utf8(comment)]));
@@ -133,14 +139,17 @@ test('QuickTime legacy user-data comment decodes MacRoman and BOM-marked UTF-16 
             isoBox('moov', isoBox('udta', comment)),
         ]);
     };
-    const macRoman = extractVideoMetadata(makeComment(Buffer.from([0x63, 0x61, 0x66, 0x8E]), 0x7FFF), { inputComplete: true });
-    const utf16 = extractVideoMetadata(makeComment(Buffer.from([0xFE, 0xFF, 0x00, 0x72, 0x00, 0x65, 0x00, 0x64]), 0x0409), { inputComplete: true });
-    assert.equal(macRoman.Description, 'café');
-    assert.equal(utf16.Description, 'red');
+    const suffix = Buffer.from('\nSteps: 20', 'latin1');
+    const macRoman = extractVideoMetadata(makeComment(Buffer.concat([Buffer.from([0x63, 0x61, 0x66, 0x8E]), suffix]), 0x7FFF), { inputComplete: true });
+    const utf16 = extractVideoMetadata(makeComment(Buffer.concat([Buffer.from([0xFE, 0xFF, 0x00, 0x72, 0x00, 0x65, 0x00, 0x64]), Buffer.from([0x00, 0x0A, 0x00, 0x53, 0x00, 0x74, 0x00, 0x65, 0x00, 0x70, 0x00, 0x73, 0x00, 0x3A, 0x00, 0x20, 0x00, 0x32, 0x00, 0x30])]), 0x0409), { inputComplete: true });
+    assert.equal(macRoman.parserState, 'resolved');
+    assert.equal(macRoman.Description, 'café\nSteps: 20');
+    assert.equal(utf16.parserState, 'resolved');
+    assert.equal(utf16.Description, 'red\nSteps: 20');
 });
 
 test('MP4 can parse a moov atom supplied as an absolute-offset tail range', () => {
-    const bytes = makeMp4('plain generation note');
+    const bytes = makeMp4(GENERATION_CAPTION('plain generation note'));
     const moovOffset = bytes.indexOf(Buffer.from('moov')) - 4;
     const tail = bytes.subarray(moovOffset);
     const metadata = extractVideoMetadata(tail, {
@@ -151,15 +160,15 @@ test('MP4 can parse a moov atom supplied as an absolute-offset tail range', () =
         atBoxBoundary: true,
     });
     assert.equal(metadata.parserState, 'resolved');
-    assert.equal(metadata.Description, 'plain generation note');
+    assert.equal(metadata.Description, GENERATION_CAPTION('plain generation note'));
 });
 
 test('QuickTime files beginning with moov are recognized as ISO BMFF', () => {
-    const source = makeMp4('quicktime note');
+    const source = makeMp4(GENERATION_CAPTION('quicktime note'));
     const moovOffset = source.indexOf(Buffer.from('moov')) - 4;
     const quickTime = source.subarray(moovOffset);
     assert.equal(detectVideoContainer(quickTime), 'mp4');
-    assert.equal(extractVideoMetadata(quickTime, { inputComplete: true, atBoxBoundary: true }).Description, 'quicktime note');
+    assert.equal(extractVideoMetadata(quickTime, { inputComplete: true, atBoxBoundary: true }).Description, GENERATION_CAPTION('quicktime note'));
 });
 
 test('MP4 suffix parsing does not promote a byte-pattern inside an unknown range to a top-level atom', () => {
@@ -191,7 +200,7 @@ test('MP4 parser reports the next verified top-level atom boundary after a large
 });
 
 test('MP4 range scan resumes when the head ends inside an extended-size atom header', async () => {
-    const moov = makeMp4('metadata after extended mdat');
+    const moov = makeMp4(GENERATION_CAPTION('metadata after extended mdat'));
     const moovOffset = moov.indexOf(Buffer.from('moov')) - 4;
     const ftyp = isoBox('ftyp', Buffer.from('isom\0\0\0\0isom', 'latin1'));
     const mdatStart = 256 * 1024 - 8;
@@ -209,7 +218,7 @@ test('MP4 range scan resumes when the head ends inside an extended-size atom hea
         { startOffset: prefixResult.nextBoxOffset }
     );
     assert.equal(result.parserState, 'resolved');
-    assert.equal(result.Description, 'metadata after extended mdat');
+    assert.equal(result.Description, GENERATION_CAPTION('metadata after extended mdat'));
 });
 
 test('MP4 full-buffer parser stops at its top-level atom count limit', () => {
@@ -222,7 +231,7 @@ test('MP4 top-level scan skips embedded moov-looking bytes in mdat', async () =>
     const fake = makeMp4('embedded metadata');
     const fakeMoovOffset = fake.indexOf(Buffer.from('moov')) - 4;
     const fakeMoov = fake.subarray(fakeMoovOffset);
-    const actual = makeMp4('top-level metadata');
+    const actual = makeMp4(GENERATION_CAPTION('top-level metadata'));
     const actualMoovOffset = actual.indexOf(Buffer.from('moov')) - 4;
     const file = Buffer.concat([
         isoBox('ftyp', Buffer.from('isom\0\0\0\0isom', 'latin1')),
@@ -234,7 +243,7 @@ test('MP4 top-level scan skips embedded moov-looking bytes in mdat', async () =>
         file.length,
     );
     assert.equal(metadata.parserState, 'resolved');
-    assert.equal(metadata.Description, 'top-level metadata');
+    assert.equal(metadata.Description, GENERATION_CAPTION('top-level metadata'));
 
     const noTopLevelMoov = file.subarray(0, file.length - actual.length + actualMoovOffset);
     const empty = await scanMp4VideoMetadata(
@@ -537,10 +546,17 @@ test('WebM binary TagBinary values are recorded by size instead of decoded as te
         ebmlElement('45a3', utf8('BINARY')),
         ebmlElement('4485', Buffer.from('PROMPT\0hidden', 'latin1')),
     ]));
-    const tags = ebmlElement('1254c367', ebmlElement('7373', binaryTag));
+    // バイナリタグ単独は来歴なので表示の根拠にならない（REQ-G1）。生成記録と
+    // 同居させた状態で、バイナリ値がテキスト化されないことだけを見る。
+    const promptTag = simpleTag('PROMPT', 'a fox under snow');
+    const tags = ebmlElement('1254c367', Buffer.concat([
+        ebmlElement('7373', binaryTag),
+        ebmlElement('7373', promptTag),
+    ]));
     const metadata = parseWebmTagsElement(tags, { inputComplete: true });
     assert.equal(metadata.parserState, 'resolved');
-    assert.deepEqual(metadata['WebM Tags'], [{ name: 'BINARY', binaryLength: 13 }]);
+    assert.equal(metadata.prompt, 'a fox under snow');
+    assert.ok(metadata['WebM Tags'].some(tag => tag.name === 'BINARY' && tag.binaryLength === 13));
     assert.equal(metadata['Video Tag: BINARY'], undefined);
 });
 
@@ -618,4 +634,145 @@ test('WebM range scanner honors zero byte and request limits', async () => {
     assert.equal((await scanWebmVideoMetadata(readRange, bytes.length, { maxBytes: 0 })).parserState, 'resource-limit');
     assert.equal((await scanWebmVideoMetadata(readRange, bytes.length, { maxReads: 0 })).parserState, 'resource-limit');
     assert.equal(reads, 0);
+});
+
+/*
+ * エンコーダ（来歴）タグのみのメタデータは「メタデータなし」として扱う。
+ * `©too` は ffmpeg/libavformat のバージョン、`ENCODER` は変換ツール名で、
+ * 生成情報でも workflow でもない。値ではなくタグ族で判定する。
+ */
+function makeMp4Items(items) {
+    const ilst = isoBox('ilst', Buffer.concat(items.map(([type, value]) => {
+        const data = isoBox('data', Buffer.concat([uint32(1), uint32(0), utf8(value)]));
+        return isoBox(type, data);
+    })));
+    const meta = isoBox('meta', Buffer.concat([Buffer.alloc(4), ilst]));
+    const moov = isoBox('moov', isoBox('udta', meta), true);
+    const ftyp = isoBox('ftyp', Buffer.from('isom\0\0\0\0isom', 'latin1'));
+    return Buffer.concat([ftyp, moov]);
+}
+
+test('MP4 with only the encoder tag confirms empty metadata (Lavf58.45.100)', () => {
+    const bytes = makeMp4Items([['\u00A9too', 'Lavf58.45.100']]);
+    const metadata = extractVideoMetadata(bytes, { inputComplete: true, totalSize: bytes.length });
+    assert.equal(metadata.parserState, 'empty-confirmed');
+    assert.deepEqual(Object.keys(metadata), []);
+});
+
+test('MP4 with only the encoder tag confirms empty metadata (Lavf62.12.103)', () => {
+    const bytes = makeMp4Items([['\u00A9too', 'Lavf62.12.103']]);
+    const metadata = extractVideoMetadata(bytes, { inputComplete: true, totalSize: bytes.length });
+    assert.equal(metadata.parserState, 'empty-confirmed');
+    assert.deepEqual(Object.keys(metadata), []);
+    assert.equal(metadata['Video Tag: \u00A9too'], undefined);
+});
+
+test('an incomplete MP4 carrying only the encoder tag stays unresolved', () => {
+    const bytes = makeMp4Items([['\u00A9too', 'Lavf58.45.100']]);
+    const metadata = extractMp4VideoMetadata(bytes, { inputComplete: false });
+    assert.equal(metadata.parserState, 'unresolved');
+    assert.deepEqual(Object.keys(metadata), []);
+});
+
+test('an encoder tag next to real metadata keeps both entries', () => {
+    const bytes = makeMp4Items([
+        ['\u00A9too', 'Lavf58.45.100'],
+        ['\u00A9cmt', GENERATION_CAPTION('a fox under snow')],
+    ]);
+    const metadata = extractVideoMetadata(bytes, { inputComplete: true, totalSize: bytes.length });
+    assert.equal(metadata.parserState, 'resolved');
+    assert.equal(metadata.Description, GENERATION_CAPTION('a fox under snow'));
+    assert.equal(metadata['Video Tag: \u00A9too'], 'Lavf58.45.100');
+});
+
+test('the MP4 range scan does not resolve on the encoder tag alone', async () => {
+    const bytes = makeMp4Items([['\u00A9too', 'Lavf58.45.100']]);
+    const metadata = await scanMp4VideoMetadata(async (offset, length) =>
+        bytes.subarray(offset, offset + length), bytes.length);
+    assert.equal(metadata.parserState, 'empty-confirmed');
+    assert.deepEqual(Object.keys(metadata), []);
+});
+
+test('WebM with only the ENCODER tag confirms empty metadata', async () => {
+    const tags = webmTags('ENCODER', 'Lavf58.45.100');
+    const info = ebmlElement('1549a966', Buffer.alloc(0));
+    const segment = ebmlElement('18538067', Buffer.concat([info, tags]));
+    const header = ebmlElement('1a45dfa3', ebmlElement('4282', utf8('webm')));
+    const bytes = Buffer.concat([header, segment]);
+
+    const extracted = extractWebmVideoMetadata(bytes, { inputComplete: true });
+    assert.equal(extracted.parserState, 'empty-confirmed');
+    assert.deepEqual(Object.keys(extracted), []);
+
+    const scanned = await scanWebmVideoMetadata(async (offset, length) =>
+        bytes.subarray(offset, offset + length), bytes.length);
+    assert.equal(scanned.parserState, 'empty-confirmed');
+    assert.deepEqual(Object.keys(scanned), []);
+
+    // タグ要素単体でも resolved にしない。
+    const tagsOnly = parseWebmTagsElement(tags, { inputComplete: true });
+    assert.equal(tagsOnly.parserState, 'empty-confirmed');
+    assert.deepEqual(Object.keys(tagsOnly), []);
+});
+
+test('WebM keeps ENCODER when real tags are present', async () => {
+    const tags = webmTagsMany([
+        ['ENCODER', 'Lavf58.45.100'],
+        ['PROMPT', 'a fox under snow'],
+    ]);
+    const info = ebmlElement('1549a966', Buffer.alloc(0));
+    const segment = ebmlElement('18538067', Buffer.concat([info, tags]));
+    const header = ebmlElement('1a45dfa3', ebmlElement('4282', utf8('webm')));
+    const bytes = Buffer.concat([header, segment]);
+
+    const metadata = extractWebmVideoMetadata(bytes, { inputComplete: true });
+    assert.equal(metadata.parserState, 'resolved');
+    assert.equal(metadata.prompt, 'a fox under snow');
+    assert.equal(metadata['Video Tag: ENCODER'], 'Lavf58.45.100');
+    assert.ok(Array.isArray(metadata['WebM Tags']));
+});
+
+test('provenance-only video metadata stays in the extraction for the cache', async () => {
+    const tags = webmTags('ENCODER', 'Lavf58.45.100');
+    const info = ebmlElement('1549a966', Buffer.alloc(0));
+    const segment = ebmlElement('18538067', Buffer.concat([info, tags]));
+    const header = ebmlElement('1a45dfa3', ebmlElement('4282', utf8('webm')));
+    const bytes = Buffer.concat([header, segment]);
+
+    // 表示は空のままだが、落とした来歴は結果に残る（キャッシュへ渡せる）。
+    const extracted = extractWebmVideoMetadata(bytes, { inputComplete: true });
+    assert.equal(extracted.parserState, 'empty-confirmed');
+    assert.deepEqual(Object.keys(extracted), []);
+    assert.equal(extracted.suppressedMetadata?.['Video Tag: ENCODER'], 'Lavf58.45.100');
+
+    const scanned = await scanWebmVideoMetadata(async (offset, length) =>
+        bytes.subarray(offset, offset + length), bytes.length);
+    assert.equal(scanned.parserState, 'empty-confirmed');
+    assert.deepEqual(Object.keys(scanned), []);
+    assert.equal(scanned.suppressedMetadata?.['Video Tag: ENCODER'], 'Lavf58.45.100');
+
+    const tagsOnly = parseWebmTagsElement(tags, { inputComplete: true });
+    assert.equal(tagsOnly.parserState, 'empty-confirmed');
+    assert.equal(tagsOnly.suppressedMetadata?.['Video Tag: ENCODER'], 'Lavf58.45.100');
+});
+
+test('provenance in a separate Tags element survives when a prompt exists', async () => {
+    // ENCODER と PROMPT が別々の Tags 要素に分かれている。
+    const encoderTags = webmTags('ENCODER', 'Lavf58.45.100');
+    const promptTags = webmTags('PROMPT', 'a fox under snow');
+    const info = ebmlElement('1549a966', Buffer.alloc(0));
+    const segment = ebmlElement('18538067', Buffer.concat([info, encoderTags, promptTags]));
+    const header = ebmlElement('1a45dfa3', ebmlElement('4282', utf8('webm')));
+    const bytes = Buffer.concat([header, segment]);
+
+    const extracted = extractWebmVideoMetadata(bytes, { inputComplete: true });
+    assert.equal(extracted.parserState, 'resolved');
+    assert.equal(extracted.prompt, 'a fox under snow');
+    // 別要素の来歴もキャッシュへ渡せる。
+    assert.equal(extracted['Video Tag: ENCODER'], 'Lavf58.45.100');
+
+    const scanned = await scanWebmVideoMetadata(async (offset, length) =>
+        bytes.subarray(offset, offset + length), bytes.length);
+    assert.equal(scanned.parserState, 'resolved');
+    assert.equal(scanned['Video Tag: ENCODER'], 'Lavf58.45.100');
 });

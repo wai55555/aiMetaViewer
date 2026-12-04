@@ -254,6 +254,181 @@ function assignVideoTag(metadata, key, text) {
     }
 }
 
+// エンコーダ（変換・多重化の来歴）を表すタグ。値は判定に使わない。
+const VIDEO_ENCODER_TAG_LEAVES = Object.freeze(['\u00A9too', 'encoder', 'encodedby']);
+
+/**
+ * タグキーの末尾要素（assignVideoTag と同じ正規化）。
+ * @param {string} key
+ * @returns {string}
+ */
+function videoTagLeafName(key) {
+    const leaf = String(key || '').split(/[/:.]/).pop() || '';
+    return leaf.toLowerCase().replace(/[\s_.-]/g, '');
+}
+
+/**
+ * エンコーダタグ族か（値は見ない）。
+ * @param {string} key
+ * @returns {boolean}
+ */
+function isVideoEncoderTag(key) {
+    return VIDEO_ENCODER_TAG_LEAVES.includes(videoTagLeafName(key));
+}
+
+/**
+ * エンコーダタグ族だけで構成されたメタデータか。
+ * WebM のタグ一覧（WebM Tags）は各エントリの name で判定する。
+ * 抽出済みキーの線形走査のみで、追加の取得や再解析は行わない。
+ * @param {Object} metadata
+ * @returns {boolean}
+ */
+function isVideoEncoderOnlyMetadata(metadata) {
+    if (!metadata || typeof metadata !== 'object') return false;
+    const keys = Object.keys(metadata);
+    if (keys.length === 0) return false;
+    for (const key of keys) {
+        if (key === 'WebM Tags') {
+            const tags = metadata[key];
+            if (!Array.isArray(tags) || tags.length === 0) return false;
+            if (!tags.every(tag => tag && typeof tag.name === 'string' && isVideoEncoderTag(tag.name))) return false;
+            continue;
+        }
+        if (!isVideoEncoderTag(key)) return false;
+    }
+    return true;
+}
+
+/**
+ * 表示ゲート用の分類器（metadata_classifier.js）。
+ * Service Worker では importScripts のグローバル、Node テストでは require で得る。
+ * どちらも無い場合はエンコーダ単独判定だけを従来どおり行う。
+ */
+const videoMetadataClassifier = (() => {
+    if (typeof MetadataClassifier !== 'undefined' && MetadataClassifier) return MetadataClassifier;
+    if (typeof require === 'function') {
+        try { return require('./metadata_classifier.js'); } catch (_) { return null; }
+    }
+    return null;
+})();
+
+/**
+ * 名前付きフィールドへ昇格するタグ名か（assignVideoTag と同じ正規化）。
+ * @param {string} key
+ * @returns {boolean}
+ */
+const PROMOTED_VIDEO_TAG_LEAVES = new Set([
+    'prompt', 'mdtaprompt', 'positiveprompt',
+    'workflow', 'mdtaworkflow',
+    'negativeprompt', 'uc',
+    'parameters', 'generationparameters',
+    'description', 'comment', '\u00A9cmt',
+    'model', 'modelname',
+]);
+
+function isPromotedVideoTag(key) {
+    const leaf = String(key || '').split(/[/:.]/).pop() || '';
+    const lower = leaf.toLowerCase().replace(/[\s_.-]/g, '');
+    return PROMOTED_VIDEO_TAG_LEAVES.has(lower);
+}
+
+/**
+ * `WebM Tags` の重複を整理する（追補3）。
+ *
+ * - 名前付きフィールド（prompt／workflow／Description 等）へ昇格したタグは、
+ *   値を落として名前（とサイズ）だけを残す。生セクションと Other Settings に
+ *   同じ本文が二重に出るのを、発生源で止める。
+ * - 同名タグの重複（DURATION が 2 件等）は最初の 1 件に畳む。
+ *
+ * 値は名前付きフィールド側に残るので、情報は失わない。
+ * @param {Object} metadata
+ */
+function dedupeWebmTags(metadata) {
+    const tags = metadata && metadata['WebM Tags'];
+    if (!Array.isArray(tags)) return;
+    const seen = new Set();
+    const result = [];
+    for (const tag of tags) {
+        if (!tag || typeof tag.name !== 'string' || !tag.name) continue;
+        // 同名判定は大文字小文字を区別しない（PROMPT と prompt を二重に出さない）。
+        const key = tag.name.toLowerCase();
+        if (seen.has(key)) continue;
+        seen.add(key);
+        if (isPromotedVideoTag(tag.name) && typeof tag.value === 'string') {
+            // 値は名前付きフィールド側に全文がある。ここには「どれくらいの
+            // 大きさだったか」だけを残し、二重表示を避ける（D4）。
+            result.push({
+                name: tag.name,
+                length: tag.value.length,
+                ...(Number.isSafeInteger(tag.binaryLength) ? { binaryLength: tag.binaryLength } : {}),
+                promoted: true,
+            });
+            continue;
+        }
+        result.push(tag);
+    }
+    metadata['WebM Tags'] = result;
+}
+
+/**
+ * 来歴しか無かったときの状態。走査が完了していると確認できたときだけ
+ * 「メタデータなし確定」にし、未完了なら unresolved を保つ（MP4 と同じ扱い）。
+ * @param {boolean} complete - 対象区間を最後まで走査できたか
+ * @param {string} reason - 未完了の理由
+ * @returns {{state:string, details:Object}}
+ */
+function videoEmptyStateAfterGate(complete, reason) {
+    return complete
+        ? { state: 'empty-confirmed', details: {} }
+        : { state: 'unresolved', details: { reason: reason || 'incomplete-scan' } };
+}
+
+/**
+ * 動画メタデータの最終整形。重複排除してから表示ゲートを当てる。
+ *
+ * 重複排除はここ（最終結果）でだけ行う。parseWebmTagsElement の時点で値を
+ * 落とすと、ストリーミング経路の mergeWebmTagMetadata が名前付きフィールドを
+ * 組み立てられなくなるため。
+ * @param {Object} metadata
+ * @returns {boolean} 中身を捨てた場合 true
+ */
+function finalizeVideoMetadata(metadata) {
+    dedupeWebmTags(metadata);
+    return dropEncoderOnlyVideoMetadata(metadata);
+}
+
+/**
+ * エンコーダタグ族だけなら中身を捨てる（「メタデータなし」と同じ扱いにする）。
+ * 他の実メタデータと同居する場合は何もしない。
+ * 表示の根拠は生成シグナルか workflow シグナルだけ（原則1）。来歴（エンコーダ、
+ * 編集アプリのタグ、brand、暗号化レコード、Video Tag バケット）だけの動画は
+ * 「メタデータなし」と同じ状態へ落とす（REQ-G1 / REQ-G2）。
+ * @param {Object} metadata
+ * @returns {boolean} 捨てた場合 true
+ */
+function dropEncoderOnlyVideoMetadata(metadata) {
+    if (!metadata || typeof metadata !== 'object') return false;
+    const keys = Object.keys(metadata);
+    if (keys.length === 0) return false;
+    const displayable = videoMetadataClassifier
+        ? videoMetadataClassifier.hasDisplaySignal(metadata)
+        : !isVideoEncoderOnlyMetadata(metadata);
+    if (displayable) return false;
+    // 表示は落とすが、抽出した来歴は捨てない。呼び出し側（background）は
+    // これをキャッシュへ残し、表示だけを空にする。
+    const suppressed = {};
+    for (const key of keys) {
+        suppressed[key] = metadata[key];
+        delete metadata[key];
+    }
+    Object.defineProperty(metadata, 'suppressedMetadata', {
+        value: suppressed,
+        enumerable: false,
+        configurable: true,
+    });
+    return true;
+}
+
 function parseIsoIlst(bytes, ilstBox, keys, metadata) {
     const itemList = readIsoBoxes(bytes, ilstBox.payloadStart, ilstBox.end, { complete: true });
     if (itemList.state !== 'complete') return false;
@@ -412,8 +587,13 @@ function extractMp4VideoMetadata(input, options = {}) {
     if (!parseMp4Moov(bytes, found.box, metadata)) {
         return videoParserResult(metadata, 'unresolved', { format: 'mp4', reason: 'incomplete-moov' });
     }
+    // エンコーダタグ（©too 等）だけなら生成情報ではないので空として扱う。
+    const suppressedMetadata = finalizeVideoMetadata(metadata) ? metadata.suppressedMetadata : null;
     if (Object.keys(metadata).length > 0) return videoParserResult(metadata, 'resolved', { format: 'mp4' });
-    return videoParserResult({}, inputComplete ? 'empty-confirmed' : 'unresolved', { format: 'mp4' });
+    return videoParserResult({}, inputComplete ? 'empty-confirmed' : 'unresolved', {
+        format: 'mp4',
+        ...(suppressedMetadata ? { suppressedMetadata } : {}),
+    });
 }
 
 async function scanMp4VideoMetadata(readRange, totalSize, options = {}) {
@@ -590,8 +770,14 @@ function parseWebmTagsElement(input, options = {}) {
 
     for (const tag of tags) assignVideoTag(metadata, tag.name, tag.value);
     if (tags.length > 0) metadata['WebM Tags'] = tags;
+    // ENCODER 等の来歴タグだけなら空として扱う（呼び出し側は resolved の結果だけを
+    // マージし、empty-confirmed はスキップする）。
+    const suppressedMetadata = dropEncoderOnlyVideoMetadata(metadata) ? metadata.suppressedMetadata : null;
     if (Object.keys(metadata).length > 0) return videoParserResult(metadata, 'resolved', { format: 'webm' });
-    return videoParserResult({}, options.inputComplete === true ? 'empty-confirmed' : 'unresolved', { format: 'webm' });
+    return videoParserResult({}, options.inputComplete === true ? 'empty-confirmed' : 'unresolved', {
+        format: 'webm',
+        ...(suppressedMetadata ? { suppressedMetadata } : {}),
+    });
 }
 
 const webmMetadataTagKeys = new WeakMap();
@@ -669,6 +855,7 @@ async function scanWebmVideoMetadata(readRange, totalSize, options = {}) {
     let reads = 0;
     let bytesRead = 0;
     let budgetBlocked = false;
+    let suppressedMetadata = null;
     const readAt = async (offset, length) => {
         if (!Number.isSafeInteger(offset) || !Number.isSafeInteger(length) || offset < 0 || length < 1) return null;
         if (length > maxBytes) {
@@ -767,8 +954,15 @@ async function scanWebmVideoMetadata(readRange, totalSize, options = {}) {
             const tagBytes = await readAt(offset, header.end);
             if (!tagBytes) return videoParserResult({}, 'unresolved', { format: 'webm', reason: 'tag-unavailable' });
             const tagResult = parseWebmTagsElement(tagBytes, { inputComplete: true });
-            if (tagResult.parserState === 'resolved') mergeWebmTagMetadata(collectedMetadata, tagResult);
-            else if (tagResult.parserState !== 'empty-confirmed') return tagResult;
+            if (tagResult.parserState === 'resolved') {
+                mergeWebmTagMetadata(collectedMetadata, tagResult);
+            } else if (tagResult.parserState === 'empty-confirmed') {
+                if (tagResult.suppressedMetadata) {
+                    mergeWebmTagMetadata(collectedMetadata, tagResult.suppressedMetadata);
+                }
+            } else {
+                return tagResult;
+            }
             offset += header.end;
             continue;
         }
@@ -782,9 +976,22 @@ async function scanWebmVideoMetadata(readRange, totalSize, options = {}) {
         }
         offset = next; // skip Cluster payloads using their validated EBML size
     }
-    return Object.keys(collectedMetadata).length > 0
-        ? videoParserResult(collectedMetadata, 'resolved', { format: 'webm' })
-        : videoParserResult({}, 'empty-confirmed', { format: 'webm' });
+    if (Object.keys(collectedMetadata).length > 0) {
+        if (!finalizeVideoMetadata(collectedMetadata)) {
+            return videoParserResult(collectedMetadata, 'resolved', { format: 'webm' });
+        }
+        suppressedMetadata = collectedMetadata.suppressedMetadata || null;
+    }
+    // 宣言サイズまで走査できたかを最終状態へ反映する。届いていないのに
+    // empty-confirmed を返すと、来歴だけの動画が「メタデータなし確定」で固定される。
+    // サイズ未宣言（unknown-size）は totalSize まで読めた時点で完了とみなす。
+    const scanComplete = declaredSegmentEnd === null || segmentEnd >= declaredSegmentEnd;
+    const empty = videoEmptyStateAfterGate(scanComplete, 'incomplete-segment');
+    return videoParserResult({}, empty.state, {
+        format: 'webm',
+        ...empty.details,
+        ...(suppressedMetadata ? { suppressedMetadata } : {}),
+    });
 }
 
 function extractWebmVideoMetadata(input, options = {}) {
@@ -794,6 +1001,7 @@ function extractWebmVideoMetadata(input, options = {}) {
     let offset = 0;
     let segmentFound = false;
     let elementsVisited = 0;
+    let suppressedMetadata = null;
     const scanSegment = (start, end) => {
         const collectedMetadata = {};
         let childOffset = start;
@@ -805,14 +1013,30 @@ function extractWebmVideoMetadata(input, options = {}) {
             if (child.id === 0x1254C367) {
                 if (child.size > WEBM_MAX_TAG_BYTES) return videoParserResult({}, 'resource-limit', { format: 'webm', reason: 'tag-byte-budget' });
                 const tagsResult = parseWebmTagsElement(bytes.subarray(child.offset, child.end), { inputComplete: true });
-                if (tagsResult.parserState === 'resolved') mergeWebmTagMetadata(collectedMetadata, tagsResult);
-                else if (tagsResult.parserState !== 'empty-confirmed') return tagsResult;
+                if (tagsResult.parserState === 'resolved') {
+                    mergeWebmTagMetadata(collectedMetadata, tagsResult);
+                } else if (tagsResult.parserState === 'empty-confirmed') {
+                    // 内部走査では未分類のタグも集約し、表示ゲートは最後に一度だけ
+                    // 当てる（PROMPT と同居する来歴を捨てない）。
+                    if (tagsResult.suppressedMetadata) {
+                        mergeWebmTagMetadata(collectedMetadata, tagsResult.suppressedMetadata);
+                    }
+                } else {
+                    return tagsResult;
+                }
             }
             childOffset = child.end;
         }
-        return Object.keys(collectedMetadata).length > 0
-            ? videoParserResult(collectedMetadata, 'resolved', { format: 'webm' })
-            : null;
+        if (Object.keys(collectedMetadata).length === 0) return null;
+        if (!finalizeVideoMetadata(collectedMetadata)) {
+            return videoParserResult(collectedMetadata, 'resolved', { format: 'webm' });
+        }
+        // 来歴のみ。区間は最後まで読めているので、入力が完全なら「なし確定」。
+        // 判定は呼び出し側の最終状態へ委ねる（null = 続きの要素を走査する）。
+        if (collectedMetadata.suppressedMetadata) {
+            suppressedMetadata = collectedMetadata.suppressedMetadata;
+        }
+        return null;
     };
     while (offset < bytes.length) {
         if (++elementsVisited > WEBM_MAX_ELEMENTS) return videoParserResult({}, 'resource-limit', { format: 'webm', reason: 'element-limit' });
@@ -834,8 +1058,16 @@ function extractWebmVideoMetadata(input, options = {}) {
         }
         offset = top.end;
     }
-    if (!inputComplete) return videoParserResult({}, 'unresolved', { format: 'webm', reason: 'incomplete-input' });
-    return videoParserResult({}, segmentFound ? 'empty-confirmed' : 'unresolved', { format: 'webm' });
+    // MP4 と同じ規則: 走査が完了していると確認できたときだけ「なし確定」。
+    // 入力が途中で切れている場合は unresolved を保つ（再取得の余地を残す）。
+    const complete = inputComplete;
+    if (!segmentFound) return videoParserResult({}, 'unresolved', { format: 'webm' });
+    const empty = videoEmptyStateAfterGate(complete, 'incomplete-input');
+    return videoParserResult({}, empty.state, {
+        format: 'webm',
+        ...empty.details,
+        ...(suppressedMetadata ? { suppressedMetadata } : {}),
+    });
 }
 
 function detectVideoContainer(input) {

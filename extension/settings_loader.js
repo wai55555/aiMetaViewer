@@ -11,8 +11,11 @@ window.DEFAULT_SETTINGS = {
     showAnalyzingBadge: true,
     analyzeEverywhere: false,
     excludedSites: [],
-    ignoredMetadataKeys: ['XML:com.adobe.xmp'],
-    ignoredSoftware: ['Adobe Photoshop', 'Adobe ImageReady', 'Celsys Studio Tool', 'GIMP', 'Paint.NET'],
+    // ベンダー抑制の既定は持たない（REQ-2.1）。生成記録を持つ画像を
+    // 書き出したソフトで落とさないため、リストはユーザーが明示的に
+    // 追加したときだけ効く。
+    ignoredMetadataKeys: [],
+    ignoredSoftware: [],
     // ウィンドウ配置設定
     modalWidth: 600,
     modalHeight: 500,
@@ -37,6 +40,50 @@ window.DEFAULT_SETTINGS = {
 
 // 現在の設定（グローバル変数として公開）
 window.settings = { ...DEFAULT_SETTINGS };
+
+// 旧既定の抑制リスト。保存済み設定がこれと完全に一致する場合だけ、
+// 抑制なしの新しい既定へ移行する（ユーザーが編集したリストは触らない）。
+// options.js は別ページでこのファイルを読み込まないため、同じ処理
+// （LEGACY_DEFAULT_SUPPRESSION / sameStringSet / migrateLegacyDefaultSettings）を
+// 持つ。どちらかを変えるときは必ず両方を揃えること。
+const LEGACY_DEFAULT_SUPPRESSION = Object.freeze({
+    ignoredMetadataKeys: Object.freeze(['XML:com.adobe.xmp']),
+    ignoredSoftware: Object.freeze([
+        'Adobe Photoshop', 'Adobe ImageReady', 'Celsys Studio Tool', 'GIMP', 'Paint.NET',
+    ]),
+});
+
+function sameStringSet(value, expected) {
+    if (!Array.isArray(value) || value.length !== expected.length) return false;
+    const remaining = value.slice();
+    for (const item of expected) {
+        const index = remaining.indexOf(item);
+        if (index < 0) return false;
+        remaining.splice(index, 1);
+    }
+    return remaining.length === 0;
+}
+
+// 抑制リストの移行は一度だけ適用する。ロードのたびに適用すると、ユーザーが
+// 明示的に同じ値を保存しても毎回消えてしまう。
+const SUPPRESSION_MIGRATION_VERSION = 2;
+
+/**
+ * 旧既定値のままの保存済み抑制リストを新しい既定（抑制なし）へ移行する。
+ * 移行済みの設定はそのまま返す（明示保存した値は触らない）。
+ * 保存済みオブジェクトは変更しない。
+ * @param {Object} stored - chrome.storage から読んだ設定
+ * @returns {Object} 移行後の設定
+ */
+window.migrateLegacyDefaultSettings = function (stored) {
+    if (!stored || typeof stored !== 'object' || Array.isArray(stored)) return stored;
+    if (Number(stored.suppressionDefaultsMigrated) >= SUPPRESSION_MIGRATION_VERSION) return stored;
+    const migrated = { ...stored, suppressionDefaultsMigrated: SUPPRESSION_MIGRATION_VERSION };
+    for (const key of Object.keys(LEGACY_DEFAULT_SUPPRESSION)) {
+        if (sameStringSet(migrated[key], LEGACY_DEFAULT_SUPPRESSION[key])) migrated[key] = [];
+    }
+    return migrated;
+};
 
 // 設定読込前・読込中・読込失敗時は診断出力を許可しない。
 let settingsLoadState = 'unknown';
@@ -187,7 +234,21 @@ window.loadSettings = async function () {
         if (!stored || typeof stored !== 'object' || Array.isArray(stored)) {
             throw new TypeError('Invalid settings storage result');
         }
-        window.settings = { ...DEFAULT_SETTINGS, ...stored }; // デフォルト値に保存済み値を上書き
+        const migrated = window.migrateLegacyDefaultSettings(stored);
+        window.settings = { ...DEFAULT_SETTINGS, ...migrated }; // デフォルト値に保存済み値を上書き
+        // 移行を一度だけにするため、印を保存しておく（失敗しても読み込みは続ける）。
+        if (migrated !== stored && migrated.suppressionDefaultsMigrated) {
+            // 保存できなくても読み込みは続ける。非同期の失敗も握りつぶし、
+            // 未処理の rejection を残さない。
+            try {
+                const saved = chrome.storage.sync.set({
+                    suppressionDefaultsMigrated: migrated.suppressionDefaultsMigrated,
+                });
+                if (saved && typeof saved.catch === 'function') saved.catch(() => {});
+            } catch (_) {
+                // 同期の throw も同じ扱い。
+            }
+        }
         settingsLoadState = 'ready';
         return window.settings;
     } catch (e) {

@@ -4,10 +4,11 @@ const fs = require('node:fs');
 const path = require('node:path');
 const vm = require('node:vm');
 const ComfyUIParser = require('../../extension/comfyui_parser.js');
+const MetadataClassifier = require('../../extension/metadata_classifier.js');
 
 const repoRoot = path.resolve(__dirname, '../..');
 const uiSource = fs.readFileSync(path.join(repoRoot, 'extension/ui.js'), 'utf8');
-const context = { window: { ComfyUIParser }, console };
+const context = { window: { ComfyUIParser, MetadataClassifier }, console };
 vm.runInNewContext(uiSource, context);
 const { buildSections, buildGrid, detectGenerator } = {
     buildSections: context.window.buildSections,
@@ -126,8 +127,124 @@ test('invalid InvokeAI/SwarmUI JSON falls back to Other without throwing', () =>
 });
 
 test('existing generator detection rules remain unchanged', () => {
-    assert.equal(detectGenerator({ Description: 'plain description' }), 'Stable Diffusion WebUI');
+    // REQ-G5: 生成元が不明な場合の既定帰属（無条件に Stable Diffusion WebUI と
+    // 名乗る）をやめた。自然文の Description だけでは帰属しない。
+    assert.equal(detectGenerator({ Description: 'plain description' }), '');
     assert.equal(detectGenerator({ Description: 'NovelAI image' }), 'NovelAI');
     assert.equal(detectGenerator({ parameters: 'positive\nSteps: 20, Sampler: Euler a' }), 'Stable Diffusion WebUI');
     assert.equal(detectGenerator({ workflow: '{}' }), 'ComfyUI');
+    // 根拠（A1111 の本文）が無い parameters では名乗らない。
+    assert.equal(detectGenerator({ parameters: 'Version: ComfyUI' }), 'ComfyUI');
+});
+
+test('a non-JSON Comment is not attributed to NovelAI', () => {
+    // A1111 の平文 Comment が NovelAI と誤判定されない。
+    assert.equal(detectGenerator({ Comment: 'a plain text comment' }), '');
+    assert.equal(detectGenerator({ Comment: 'a plain text comment', parameters: 'a\nSteps: 20' }), 'Stable Diffusion WebUI');
+    // NovelAI の記録（uc を持つ Comment）は従来どおり。
+    assert.match(
+        detectGenerator({ Comment: '{"prompt":"cat","uc":"lowres","steps":28,"sampler":"k_euler"}' }),
+        /^NovelAI/
+    );
+    // NovelAI 固有の形を持たない JSON では名乗らない。
+    assert.equal(detectGenerator({ Comment: '{"prompt":"cat","steps":28}' }), '');
+});
+
+test('structured carriers win over a NovelAI mention in Description', () => {
+    assert.equal(detectGenerator({ workflow: '{}', Description: 'exported from NovelAI' }), 'ComfyUI');
+    assert.equal(
+        detectGenerator({ sui_image_params: { prompt: 'x' }, Description: 'NovelAI' }),
+        'SwarmUI'
+    );
+    assert.equal(detectGenerator({ Description: 'NovelAI image' }), 'NovelAI');
+});
+
+test('parameters that merely mention ComfyUI are not attributed to ComfyUI', () => {
+    assert.equal(detectGenerator({ parameters: 'a prompt mentioning ComfyUI\nSteps: 20' }), 'Stable Diffusion WebUI');
+    assert.equal(detectGenerator({ parameters: 'ComfyUI' }), '');
+    // 実際の書き出し（Version: ComfyUI）は従来どおり。
+    assert.equal(detectGenerator({ parameters: 'x\nSteps: 20, Version: ComfyUI' }), 'ComfyUI');
+});
+
+test('a graph with a non-JSON Comment still fills the grid', () => {
+    const metadata = {
+        Comment: 'Photo by Alice',
+        prompt: {
+            '1': { class_type: 'CLIPTextEncode', inputs: { text: 'graph positive' } },
+            '2': { class_type: 'KSampler', inputs: { seed: 7, steps: 20, positive: ['1', 0] } },
+            '3': { class_type: 'SaveImage', inputs: { images: ['2', 0] } },
+        },
+    };
+    const grid = buildGrid(metadata);
+    assert.ok(grid.some(row => row.key === 'Steps' && row.value === '20'), 'grid follows the graph');
+    const sections = buildSections(metadata);
+    assert.ok(sections.some(section => section.id === 'comfySummaryPositive'));
+});
+
+test('a Version: ComfyUI inside the prompt body is not a ComfyUI record', () => {
+    // 設定欄（Steps: 以降）に無いので ComfyUI と名乗らない。
+    assert.equal(
+        detectGenerator({ parameters: 'a poster that says Version: ComfyUI\nSteps: 20, Sampler: Euler a' }),
+        'Stable Diffusion WebUI'
+    );
+    // 設定欄にある場合は従来どおり。
+    assert.equal(detectGenerator({ parameters: 'a prompt\nSteps: 20, Version: ComfyUI' }), 'ComfyUI');
+});
+
+test('A1111 grid keeps a quoted comma list on one row', () => {
+    const grid = buildGrid({
+        parameters: 'a prompt\nSteps: 20, Sampler: Euler a, Lora hashes: "a: h1, b: h2", CFG scale: 7',
+    });
+    const keys = grid.map(row => row.key);
+    assert.equal(keys.includes('Lora hashes'), true);
+    assert.equal(keys.includes('b'), false, 'a comma inside the quoted value does not become a row');
+    const lora = grid.find(row => row.key === 'Lora hashes');
+    assert.equal(lora.value, '"a: h1, b: h2"');
+    // 番兵値の除外は維持する。
+    assert.equal(buildGrid({ parameters: 'a prompt\nSteps: 20, Seed: -1' }).some(row => row.key === 'Seed'), false);
+});
+
+test('a record JSON in Comment is not attributed to NovelAI', () => {
+    const metadata = {
+        Comment: JSON.stringify({ sui_image_params: { prompt: 'swarm prompt', seed: 5, steps: 25 } }),
+    };
+    assert.equal(detectGenerator(metadata), 'SwarmUI');
+    const grid = buildGrid(metadata);
+    assert.equal(grid.some(row => row.key === 'Seed' && row.value === '5'), true, 'the grid follows the record');
+    const sections = buildSections(metadata);
+    assert.equal(sections.some(section => section.id === 'comfySummaryPositive'), true);
+});
+
+test('a Steps: line in the prompt body does not open a settings section', () => {
+    // 本文の手順書きに `Steps: 1.` があり、その後に Version: ComfyUI の行が続く。
+    const metadata = {
+        parameters: 'a poster explaining the recipe\nSteps: 1.\nThen add Version: ComfyUI\nSteps: 20, Sampler: Euler a',
+    };
+    assert.equal(detectGenerator(metadata), 'Stable Diffusion WebUI');
+    // 本当の設定欄に Version: ComfyUI がある場合は引き続き ComfyUI。
+    assert.equal(
+        detectGenerator({ parameters: 'a prompt\nSteps: 20, Sampler: Euler a, Version: ComfyUI' }),
+        'ComfyUI'
+    );
+});
+
+test('an InvokeAI record in Comment is attributed to InvokeAI', () => {
+    const metadata = {
+        Comment: JSON.stringify({
+            invokeai_metadata: {
+                positive_prompt: 'invoke comment prompt',
+                negative_prompt: 'invoke comment negative',
+                seed: 4242,
+                steps: 30,
+                cfg_scale: 6.5,
+                scheduler: 'euler',
+            },
+        }),
+    };
+    assert.equal(detectGenerator(metadata), 'InvokeAI');
+    const grid = buildGrid(metadata);
+    assert.equal(grid.some(row => row.key === 'Seed' && row.value === '4242'), true, 'the grid follows the record');
+    assert.equal(grid.some(row => row.key === 'Steps' && row.value === '30'), true);
+    const sections = buildSections(metadata);
+    assert.equal(sections.some(section => section.id === 'comfySummaryPositive'), true);
 });

@@ -162,7 +162,7 @@ test('manifest keeps only the resident files in the all-urls entry and makes ada
     assert.equal(manifest.content_scripts.length, 2);
 
     const always = manifest.content_scripts.find(entry => entry.matches.includes('<all_urls>'));
-    assert.deepEqual(always.js, ['shared_diagnostics.js', 'settings_loader.js', 'content_runtime.js', 'badge_controller.js', 'content.js']);
+    assert.deepEqual(always.js, ['shared_diagnostics.js', 'metadata_classifier.js', 'settings_loader.js', 'content_runtime.js', 'badge_controller.js', 'content.js']);
     assert.deepEqual(always.css, ['styles.css']);
     assert.equal(always.run_at, 'document_start');
     assert.equal(always.all_frames, true);
@@ -205,4 +205,276 @@ test('ui entry contains a navigation abort guard and scanner is all-frame aware'
     assert.match(ui, /window\.__aiMetaViewerUiModuleReady = true;/);
     assert.match(guard, /__aiMetaViewerUiModuleReady = false;/);
     assert.match(guard, /expectedUrl !== actualUrl/);
+});
+
+test('the injected comfyui parser aborts silently instead of throwing', () => {
+    const parserSource = fs.readFileSync(path.join(extensionDir, 'comfyui_parser.js'), 'utf8');
+    const context = vm.createContext({ console });
+    context.window = context;
+    context.__aiMetaViewerAbortUiModule = true;
+    // A throw from an injected file cannot be caught by the extension; it always
+    // becomes an "Uncaught Error" in the page console.
+    assert.doesNotThrow(() => vm.runInContext(parserSource, context, { filename: 'comfyui_parser.js' }));
+    assert.equal(context.ComfyUIParser, undefined);
+
+    context.__aiMetaViewerAbortUiModule = false;
+    assert.doesNotThrow(() => vm.runInContext(parserSource, context, { filename: 'comfyui_parser.js' }));
+    assert.equal(typeof context.ComfyUIParser.summarize, 'function');
+});
+
+test('lazy module client stops retrying a permanently failing page until the URL changes', async () => {
+    const context = loadRuntime();
+    assert.deepEqual(
+        { ...context.LAZY_MODULE_RETRY_DEFAULTS },
+        { maxConsecutiveFailures: 3, failureCooldownMs: 30000, requestTimeoutMs: 8000 }
+    );
+
+    let url = 'https://example.test/product';
+    let clock = 0;
+    let sendCount = 0;
+    const client = context.createLazyModuleClient({
+        moduleName: 'ui',
+        sendMessage: async () => {
+            sendCount += 1;
+            return { success: false, error: 'navigation-mismatch' };
+        },
+        isReady: () => false,
+        getUrl: () => url,
+        now: () => clock,
+    });
+
+    // Three attempts are allowed, then the page is left alone.
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+        await assert.rejects(client.ensure(), /Lazy module injection failed/);
+    }
+    assert.equal(sendCount, 3);
+    assert.equal(client.failureCount(), 3);
+
+    clock += 1000;
+    await assert.rejects(client.ensure(), error => {
+        assert.equal(error.code, 'lazy-module-injection-failed');
+        assert.equal(error.suppressed, true);
+        return true;
+    });
+    assert.equal(sendCount, 3, 'no further message while the cooldown holds');
+
+    // A soft navigation is a new attempt budget.
+    url = 'https://example.test/product?page=2';
+    await assert.rejects(client.ensure(), /Lazy module injection failed/);
+    assert.equal(sendCount, 4);
+    assert.equal(client.failureCount(), 1);
+
+    // The cooldown re-opens retries on the same URL after 30s.
+    clock += 30000;
+    await assert.rejects(client.ensure(), /Lazy module injection failed/);
+    assert.equal(sendCount, 5);
+});
+
+test('the service worker checks the frame URL before injecting the UI files', () => {
+    const background = fs.readFileSync(path.join(extensionDir, 'background.js'), 'utf8');
+    // The setter probe reads the real frame URL and the mismatch branch returns
+    // before any file is injected (no ui_guard abort, no console error).
+    const probeIndex = background.indexOf('const urlProbe = await chrome.scripting.executeScript');
+    const injectIndex = background.indexOf('files: config.scripts');
+    assert.ok(probeIndex > 0, 'URL probe must exist');
+    assert.ok(injectIndex > probeIndex, 'files are injected only after the probe');
+    assert.match(background, /window\.__aiMetaViewerAbortUiModule = actual !== expected;/);
+    assert.match(background, /probedUrl !== expectedUrl/);
+    assert.match(background, /error: 'navigation-mismatch'/);
+    assert.match(background, /error: 'unsupported-frame-url'/);
+    const mismatchIndex = background.indexOf("probedUrl !== expectedUrl");
+    assert.ok(
+        background.slice(mismatchIndex, injectIndex).includes('return { success: false, error: \'navigation-mismatch\' }'),
+        'mismatch must return before injection'
+    );
+});
+
+test('a timed-out module request counts towards the retry cooldown', async () => {
+    const context = loadRuntime();
+    let clock = 0;
+    let sendCount = 0;
+    const client = context.createLazyModuleClient({
+        moduleName: 'ui',
+        sendMessage: () => {
+            sendCount += 1;
+            return new Promise(() => {}); // never answers
+        },
+        isReady: () => false,
+        getUrl: () => 'https://example.test/hanging',
+        now: () => clock,
+        requestTimeoutMs: 5,
+    });
+
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+        await assert.rejects(client.ensure(), /Lazy module injection failed/);
+    }
+    assert.equal(client.failureCount(), 3);
+
+    clock += 1000;
+    await assert.rejects(client.ensure(), error => {
+        assert.equal(error.suppressed, true);
+        return true;
+    });
+    assert.equal(sendCount, 3, 'the cooldown suppresses further requests');
+
+    clock += 30000;
+    await assert.rejects(client.ensure(), /Lazy module injection failed/);
+    assert.equal(sendCount, 4, 'the cooldown re-opens retries');
+});
+
+test('a rejected module message counts as a failure', async () => {
+    const context = loadRuntime();
+    let clock = 0;
+    let sendCount = 0;
+    const client = context.createLazyModuleClient({
+        moduleName: 'ui',
+        sendMessage: async () => {
+            sendCount += 1;
+            throw new Error('message port closed');
+        },
+        isReady: () => false,
+        getUrl: () => 'https://example.test/rejecting',
+        now: () => clock,
+    });
+
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+        await assert.rejects(client.ensure(), /message port closed/);
+    }
+    clock += 1000;
+    await assert.rejects(client.ensure(), error => {
+        assert.equal(error.suppressed, true);
+        return true;
+    });
+    assert.equal(sendCount, 3);
+});
+
+test('a failure started before a navigation does not exhaust the new page budget', async () => {
+    const context = loadRuntime();
+    let url = 'https://example.test/before';
+    let clock = 0;
+    let sendCount = 0;
+    const pending = [];
+    const client = context.createLazyModuleClient({
+        moduleName: 'ui',
+        sendMessage: () => {
+            sendCount += 1;
+            return new Promise(resolve => pending.push(resolve));
+        },
+        isReady: () => false,
+        getUrl: () => url,
+        now: () => clock,
+    });
+
+    const tick = () => new Promise(resolve => setImmediate(resolve));
+    const settle = async (index, response) => {
+        const attempt = client.ensure();
+        await tick();
+        pending[index](response);
+        await assert.rejects(attempt, /Lazy module injection failed/);
+    };
+
+    await settle(0, { success: false });
+    await settle(1, { success: false });
+    assert.equal(client.failureCount(), 2);
+
+    const third = client.ensure();
+    await tick();
+    url = 'https://example.test/after';
+    pending[2]({ success: false });
+    await assert.rejects(third, /Lazy module injection failed/);
+    assert.equal(client.failureCount(), 3, 'the failure belongs to the page it started on');
+
+    const fourth = client.ensure();
+    await tick();
+    assert.equal(sendCount, 4, 'the new page is not under an inherited cooldown');
+    pending[3]({ success: true });
+    await fourth;
+    assert.equal(client.failureCount(), 0);
+});
+
+test('the race timer is cleared on both success and failure', async () => {
+    const context = loadRuntime();
+    const timers = new Map();
+    let nextId = 0;
+    context.setTimeout = (fn, ms) => {
+        nextId += 1;
+        timers.set(nextId, { fn, ms, cleared: false, fired: false });
+        return nextId;
+    };
+    context.clearTimeout = id => {
+        const timer = timers.get(id);
+        if (timer) timer.cleared = true;
+    };
+
+    const successful = context.createLazyModuleClient({
+        moduleName: 'ui',
+        sendMessage: async () => ({ success: true }),
+        isReady: () => false,
+        getUrl: () => 'https://example.test/success',
+        requestTimeoutMs: 8000,
+    });
+    const successTick = new Promise(resolve => setImmediate(resolve));
+    await successful.ensure();
+    await successTick;
+    assert.equal(timers.size, 1);
+    assert.equal([...timers.values()].every(timer => timer.cleared), true, 'success clears the race timer');
+
+    timers.clear();
+    nextId = 0;
+    const failing = context.createLazyModuleClient({
+        moduleName: 'ui',
+        sendMessage: () => new Promise(() => {}),
+        isReady: () => false,
+        getUrl: () => 'https://example.test/failure',
+        requestTimeoutMs: 8000,
+    });
+    const attempt = failing.ensure();
+    await new Promise(resolve => setImmediate(resolve));
+    const [timer] = [...timers.values()];
+    timer.fired = true;
+    timer.fn();
+    await assert.rejects(attempt, /Lazy module injection failed/);
+    assert.equal(timer.cleared, true, 'a timed-out attempt clears its own timer');
+});
+
+test('a request started before an SPA navigation is not shared with the new URL', async () => {
+    const context = loadRuntime();
+    let url = 'https://example.test/first';
+    let sendCount = 0;
+    const pending = [];
+    const client = context.createLazyModuleClient({
+        moduleName: 'ui',
+        sendMessage: () => {
+            sendCount += 1;
+            return new Promise((resolve, reject) => pending.push({ resolve, reject }));
+        },
+        isReady: () => false,
+        getUrl: () => url,
+        now: () => 0,
+        requestTimeoutMs: 8000,
+    });
+
+    const onFirstPage = client.ensure();
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(sendCount, 1);
+
+    // SPA 遷移後に ensure() を呼ぶ。旧 URL の要求は共有しない。
+    url = 'https://example.test/second';
+    const onSecondPage = client.ensure();
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(sendCount, 2, 'a request is sent for the current URL');
+
+    // 旧 URL の要求は navigation-mismatch で失敗する。
+    pending[0].reject(Object.assign(new Error('navigation-mismatch')));
+    pending[1].resolve({ success: true });
+    await assert.rejects(onFirstPage, /navigation-mismatch/);
+    // 遷移後の呼び出しは、旧 URL の失敗を受け取らずに自分の結果を得る。
+    await onSecondPage;
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(client.isLoaded(), true);
+    assert.equal(sendCount, 2, 'one request per URL');
+    // 旧 URL の失敗は旧 URL に紐づくので、現在の URL の再要求は抑制されない。
+    const again = await client.ensure();
+    assert.equal(again.success, true);
+    assert.equal(sendCount, 2, 'the loaded module answers without another request');
 });

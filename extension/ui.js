@@ -5,8 +5,21 @@
 // 全体を per-run スコープに閉じ込め、abort 後の再注入で lexical binding が
 // 衝突しないようにする。
 (function installUiModule() {
+// 中断は throw ではなく return で行う。注入ファイル内の例外は拡張側で捕捉できず、
+// ページのコンソールに「Uncaught Error」として出る（SNS/EC サイトのように
+// UI が不要なページでは操作のたびに再試行され、大量のエラーになる）。
+// グローバルを定義しなければ中断としては十分なので、静かに抜ける。
 if (window.__aiMetaViewerAbortUiModule === true) {
-    throw new Error('AI Meta Viewer UI module aborted by navigation guard');
+    return;
+}
+
+/**
+ * 表示ゲートの分類器（metadata_classifier.js）。原則2 の3層分類はここが唯一の正。
+ * 読み込まれていない場合だけ null を返し、呼び出し側は従来判定へ退避する。
+ * @returns {Object|null}
+ */
+function metadataClassifier() {
+    return (typeof window !== 'undefined' && window.MetadataClassifier) || null;
 }
 
 /**
@@ -51,7 +64,7 @@ function updateBadge(badge, metadata, isError = false) {
         badge.textContent = 'View Metadata';
 
         // ホバープレビュー用のツールチップ設定
-        const generator = detectGenerator(metadata);
+        const generator = attributionLabel(metadata);
         let previewText = generator;
 
         // プロンプトの冒頭を追加
@@ -99,6 +112,57 @@ function showErrorNotification(message) {
 }
 
 /**
+ * A1111 形式の parameters で、`Version: ComfyUI` が設定欄にあるか。
+ *
+ * 本文（プロンプト）に同じ文字列が出てきても ComfyUI と名乗らないよう、
+ * 設定欄（`Steps:` 行以降）だけを見る。設定欄が無い場合は、値全体が
+ * `Version:` で始まるときだけ設定欄とみなす。
+ * @param {string} parameters
+ * @returns {boolean}
+ */
+function comfySaverVersion(parameters) {
+    const text = typeof parameters === 'string' ? parameters.trim() : '';
+    if (!text) return false;
+    // A1111 の設定欄は 1 行（`Steps: 20, Sampler: ...`）で、本文の後ろに置かれる。
+    // 本文中の `Steps: 1.` のような行を設定欄と誤認しないよう、行頭の
+    // `Steps: <数字>` がカンマか行末で続くものだけを設定欄の開始とする。
+    const settingsMarker = text.match(/(?:^|\n)[ \t]*Steps:[ \t]*\d+[ \t]*(?:,|$)/);
+    let settings = '';
+    if (settingsMarker) {
+        const lineStart = settingsMarker.index + (settingsMarker[0].startsWith('\n') ? 1 : 0);
+        const lineEnd = text.indexOf('\n', lineStart);
+        settings = text.slice(lineStart, lineEnd < 0 ? undefined : lineEnd);
+    } else if (/^Version:\s*ComfyUI\b/i.test(text)) {
+        settings = text;
+    }
+    return /\bVersion:\s*ComfyUI\b/i.test(settings);
+}
+
+/**
+ * Comment の JSON が NovelAI の記録か。
+ *
+ * JSON として読めるだけでは名乗らない（SwarmUI／InvokeAI の記録や、単なる
+ * JSON のメモもあり得る）。NovelAI 固有のキーがあるときだけ真を返す。
+ * @param {*} parsed
+ * @returns {boolean}
+ */
+function isNovelAiComment(parsed) {
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return false;
+    const keys = Object.keys(parsed).map(key => key.toLowerCase());
+    // NovelAI の担体（他形式の記録 JSON はここで除外する）。
+    if (keys.some(key => key === 'sui_image_params' || key === 'invokeai_metadata' ||
+        key === 'sd-metadata' || key === 'sd_metadata' || key === 'class_type' || key === 'workflow')) {
+        return false;
+    }
+    if (keys.includes('uc') || keys.includes('v4_prompt') || keys.includes('v4_negative_prompt')) return true;
+    try {
+        return /NovelAI Diffusion V[\d.]+/i.test(JSON.stringify(parsed));
+    } catch (error) {
+        return false;
+    }
+}
+
+/**
  * 生成ツールを判別
  * @param {Object} metadata - 生のメタデータ
  * @returns {string} - ツール名とバージョン（例: "NovelAI V4.5", "ComfyUI workflow", "Civitai", "Stable Diffusion WebUI"）
@@ -129,29 +193,6 @@ function detectGenerator(metadata) {
         }
     }
 
-    // NovelAI
-    // Comment キーが存在する、または Description に NovelAI 特有のパターンがある場合
-    if (source.Comment) {
-        let version = '';
-        try {
-            const json = JSON.parse(source.Comment);
-            // inputフィールドなどからバージョンを探すヒューリスティック
-            // 例: "NovelAI Diffusion V4.5 1229B44F"
-            const jsonStr = JSON.stringify(json);
-            const match = jsonStr.match(/NovelAI Diffusion V([\d.]+)/);
-            if (match) {
-                version = ` V${match[1]}`;
-            }
-        } catch (e) { }
-        return `NovelAI${version}`;
-    }
-
-    // Description のみでは NovelAI と判定しない（Midjourneyと区別するため）
-    // ただし、Description に "NovelAI" という文字列が含まれている場合は例外
-    if (typeof source.Description === 'string' && source.Description.includes('NovelAI')) {
-        return 'NovelAI';
-    }
-
     // Tensor.art
     // generation_dataキーがあり、かつprompt内にECHOCheckpointLoaderSimpleがある場合
     if (source.generation_data && typeof source.prompt === 'string' &&
@@ -160,10 +201,11 @@ function detectGenerator(metadata) {
     }
 
     // ComfyUI
-    // workflowまたはgeneration_dataキーが存在する場合（Tensor.artでない場合）
-    // または parameters 内に ComfyUI という文字列が含まれている場合
-    if (source.workflow || source.generation_data ||
-        (typeof source.parameters === 'string' && source.parameters.includes('ComfyUI'))) {
+    // workflow／generation_data、または ComfyUI の saver が書く
+    // `Version: ComfyUI` 設定行、またはグラフ形式の prompt。
+    // `ComfyUI` という文字列を含むだけの parameters では名乗らない。
+    const parametersText = typeof source.parameters === 'string' ? source.parameters : '';
+    if (source.workflow || source.generation_data || comfySaverVersion(parametersText)) {
         return 'ComfyUI';
     }
     if (window.ComfyUIParser?.normalizeGraph(source.prompt)) {
@@ -173,12 +215,35 @@ function detectGenerator(metadata) {
     // InvokeAI / SwarmUI JSON carriers
     if (source.invokeai_metadata || source['sd-metadata']) return 'InvokeAI';
     if (source.sui_image_params) return 'SwarmUI';
+    // 追補2: 担体（Comment／Description）に入った記録形 JSON からも帰属する。
+    for (const carrier of [source.Comment, source.Description]) {
+        if (typeof carrier !== 'string' || carrier.indexOf('"') < 0) continue;
+        // `"comfyui":` は ComfyUI 側の目印で、SwarmUI の根拠ではない（R2）。
+        if (/"sui_image_params"\s*:/i.test(carrier)) return 'SwarmUI';
+        if (/"(?:invokeai_metadata|sd-metadata)"\s*:/i.test(carrier)) return 'InvokeAI';
+    }
     // SwarmUI writes its JSON to the PNG tEXt `parameters` chunk in real
     // exports. Keep the generic carrier intact, but interpret the nested
     // record when no dedicated key was produced by the parser.
     if (typeof source.parameters === 'string') {
         const structured = parseStructuredMetadata(source.parameters);
         if (structured?.sui_image_params) return 'SwarmUI';
+    }
+
+    // NovelAI
+    // Comment が NovelAI の記録である場合。他形式の記録 JSON を NovelAI と
+    // 誤認しないよう、形を確認してから名乗る。
+    const novelAiComment = source.Comment ? parseCommentObject(source.Comment) : null;
+    if (novelAiComment && isNovelAiComment(novelAiComment)) {
+        let version = '';
+        // inputフィールドなどからバージョンを探すヒューリスティック
+        // 例: "NovelAI Diffusion V4.5 1229B44F"
+        const jsonStr = JSON.stringify(novelAiComment);
+        const match = jsonStr.match(/NovelAI Diffusion V([\d.]+)/);
+        if (match) {
+            version = ` V${match[1]}`;
+        }
+        return `NovelAI${version}`;
     }
 
     // Civitai
@@ -193,8 +258,42 @@ function detectGenerator(metadata) {
         }
     }
 
-    // Stable Diffusion WebUI (デフォルト)
-    return 'Stable Diffusion WebUI';
+    // Stable Diffusion WebUI 系。ここは「根拠がある場合だけ帰属を名乗る」
+    // （REQ-G5）。A1111 の本文（Negative prompt: / Steps:）を持つ parameters が
+    // あるときだけ名乗り、根拠が無ければ空文字を返す（既定帰属をしない）。
+    if (typeof source.parameters === 'string' &&
+        /(?:Negative prompt:|(?:^|\n)\s*Steps:\s*\d)/.test(source.parameters)) {
+        return 'Stable Diffusion WebUI';
+    }
+    // 構造化された担体をすべて見た後の最後の手掛かりとしてだけ、
+    // Description の "NovelAI" を採用する。
+    if (typeof source.Description === 'string' && source.Description.includes('NovelAI')) {
+        return 'NovelAI';
+    }
+    return '';
+}
+
+/**
+ * 帰属表示のラベルを作る。
+ *
+ * 生成元の根拠（判定層が認めたもの）があればそれを返す。無い場合は、
+ * 分類器が「能動」と認めた Software 名（英字を含む名前）だけを返す（R3）。
+ * UUID・版番号のみの Software は不活性なので名乗らない。
+ * @param {Object|null} metadata
+ * @returns {string} - 帰属ラベル。根拠が無ければ空文字
+ */
+function attributionLabel(metadata) {
+    const source = metadata && typeof metadata === 'object' ? metadata : {};
+    const generator = detectGenerator(source);
+    if (generator) return generator;
+    const classifier = metadataClassifier();
+    if (!classifier || typeof classifier.classifyMetadata !== 'function') return '';
+    try {
+        const toolNames = classifier.classifyMetadata(source).toolNames;
+        return Array.isArray(toolNames) && toolNames.length > 0 ? String(toolNames[0]) : '';
+    } catch (error) {
+        return '';
+    }
 }
 
 /**
@@ -371,6 +470,8 @@ function createSectionModel(id, name, kind, defaultOpen, text, extras = {}) {
         section.children = extras.children;
     }
     if (extras.editable === false) section.editable = false;
+    // raw 表示（折り返さない・横スクロール）にするセクション。
+    if (extras.rawText === true) section.rawText = true;
     return section;
 }
 
@@ -565,7 +666,7 @@ function buildDescriptionSections(source, generatorName) {
         if (otherText) {
             sections.push(createSectionModel(
                 'other', 'Other Settings', 'settings', false, otherText,
-                { dataFields: ['other'] }
+                { dataFields: ['other'], rawText: true }
             ));
         }
     }
@@ -696,6 +797,59 @@ function buildSwarmUiGrid(source) {
 }
 
 /**
+ * 値が ComfyUI のグラフ形か（形だけの軽い判定。パースはしない）。
+ * 経路判定は毎回の表示で走るため、巨大な workflow を抱えたまま
+ * normalizeGraph を呼ばない。実際の解釈は summarize() が行う。
+ * @param {*} value
+ * @returns {boolean}
+ */
+function looksLikeGraphPayload(value) {
+    if (value && typeof value === 'object') {
+        if (Array.isArray(value.nodes)) return true;
+        for (const key of Object.keys(value)) {
+            const node = value[key];
+            if (node && typeof node === 'object' && !Array.isArray(node) &&
+                (node.class_type || node.inputs)) return true;
+        }
+        return false;
+    }
+    if (typeof value !== 'string') return false;
+    if (value.trimStart()[0] !== '{') return false;
+    return /"(?:class_type|nodes|links)"\s*:/.test(value);
+}
+
+/**
+ * 解釈経路を決める（REQ-L1）。
+ *
+ * 生成元ラベル（Tensor.art、SwarmUI 等）で経路を決めない。値の形で
+ * 「グラフとして解釈できるか」「プラットフォーム記録か」を先に判定し、
+ * ラベルは帰属表示にだけ使う。
+ * @param {Object} source - 生のメタデータ
+ * @param {string} generatorName - detectGenerator の結果
+ * @returns {string} - 'comfyui' | 'invokeai' | 'swarmui' | 'other'
+ */
+function metadataRoute(source, generatorName) {
+    const parametersText = typeof source.parameters === 'string' ? source.parameters.trim() : '';
+    const structuredParameters = parametersText !== '' && /^[{[]/.test(parametersText);
+    if (looksLikeGraphPayload(source.prompt)) return 'comfyui';
+    if (Boolean(source.workflow)) return 'comfyui';
+    // `parameters` に入ったグラフも同じ解釈段へ合流させる（REQ-C1）。
+    if (structuredParameters && looksLikeGraphPayload(parametersText)) return 'comfyui';
+    // プラットフォーム記録（形で判定する。REQ-C3）。
+    if (typeof window.ComfyUIParser?.parsePlatformRecord === 'function') {
+        // 追補2: 動画の Comment／Description 担体にも形解釈を適用する。
+        for (const value of [source.generation_data, source.extraMetadata, source.Comment, source.Description]) {
+            if (window.ComfyUIParser.parsePlatformRecord(value)) return 'comfyui';
+        }
+    } else if (source.generation_data || source.extraMetadata) {
+        return 'comfyui';
+    }
+    if (generatorName === 'InvokeAI') return 'invokeai';
+    if (generatorName === 'SwarmUI') return 'swarmui';
+    return 'other';
+}
+
+/**
  * parseMetadataToTabs() を置き換える純粋なセクションモデル構築関数。
  * @param {Object|null} metadata - 生のメタデータ
  * @returns {Array<Object>} - 表示セクション
@@ -703,28 +857,33 @@ function buildSwarmUiGrid(source) {
 function buildSectionsInternal(metadata) {
     const source = metadata && typeof metadata === 'object' ? { ...metadata } : {};
     delete source.__debugDetection;
-    const hasNovelAIComment = Boolean(source.Comment);
-    const generatorName = hasNovelAIComment ? 'NovelAI' : detectGenerator(source);
+    const generatorName = detectGenerator(source);
     const sections = [];
-
-    const isA1111Family = ['A1111', 'Civitai', 'Forge', 'Stable Diffusion WebUI']
-        .includes(generatorName);
-    if (isA1111Family && (typeof source.parameters === 'string' || source.parameters_settings)) {
+    const parametersText = typeof source.parameters === 'string' ? source.parameters.trim() : '';
+    const structuredParameters = parametersText !== '' && /^[{[]/.test(parametersText);
+    // `parameters` は A1111 の担体。本文がグラフ／JSON でなければ従来どおり
+    // A1111 経路で読む（設定行の有無は問わない）。構造を持つ値はグラフ解釈段へ
+    // 回す（REQ-C1）。
+    const route = metadataRoute(source, generatorName);
+    if (route === 'other' && !structuredParameters &&
+        (parametersText !== '' || source.parameters_settings)) {
         return buildA1111Sections(source);
     }
 
-    if (generatorName === 'InvokeAI') {
+    if (route === 'invokeai') {
         return buildInvokeAiSections(source);
     }
-    if (generatorName === 'SwarmUI') {
+    if (route === 'swarmui') {
         return buildSwarmUiSections(source);
     }
 
-    const isComfyMetadata = generatorName === 'ComfyUI';
-    const isDescriptionFallback = generatorName.startsWith('Midjourney') ||
-        generatorName === 'Tensor.art' ||
-        (!source.Comment && !isComfyMetadata &&
-            (source.Description || source.prompt) && !generatorName.startsWith('NovelAI'));
+    const isComfyMetadata = route === 'comfyui';
+    // 説明文フォールバックは、グラフもプラットフォーム記録も無い場合だけ。
+    const isDescriptionFallback = !isComfyMetadata && (
+        generatorName.startsWith('Midjourney') ||
+        (!source.Comment && (source.Description || source.prompt) &&
+            !generatorName.startsWith('NovelAI'))
+    );
     if (isDescriptionFallback) {
         return buildDescriptionSections(source, generatorName);
     }
@@ -750,6 +909,15 @@ function buildSectionsInternal(metadata) {
             dataFields: []
         }));
 
+        // (B) プラットフォーム記録が正になった場合は、由来を明示する（REQ-C2）。
+        if (summary.platform) {
+            sections.push(createSectionModel(
+                'comfyRecordOrigin', 'Prompt Source', 'settings', true,
+                `The prompts below come from the ${summary.platform.source} record, `
+                + 'not from the graph. The graph itself is kept in the raw sections below.',
+                { editable: false, highlight: true }
+            ));
+        }
         if (summary.positive.length > 0) {
             sections.push(createSectionModel(
                 'comfySummaryPositive', 'Positive Prompt Summary', 'positive', true, '',
@@ -761,6 +929,29 @@ function buildSectionsInternal(metadata) {
                 'comfySummaryNegative', 'Negative Prompt Summary', 'negative', false, '',
                 { children: makeChildren(summary.negative), editable: false }
             ));
+        }
+        // The graph carried no prompt text at all (custom-node string chains,
+        // SD Prompt Reader round-trips, ...). Fall back to the A1111-style
+        // `parameters` carrier and label the origin instead of guessing.
+        if (summary.fallback) {
+            sections.push(createSectionModel(
+                'comfyFallbackOrigin', 'Prompt Source', 'settings', true,
+                'No prompt text could be resolved from the ComfyUI graph. '
+                + 'The prompts below come from the A1111-format `parameters` carrier.',
+                { editable: false, highlight: true }
+            ));
+            if (summary.fallback.positive) {
+                sections.push(createSectionModel(
+                    'comfyFallbackPositive', 'Positive Prompt (parameters)', 'positive', true,
+                    summary.fallback.positive, { editable: false }
+                ));
+            }
+            if (summary.fallback.negative) {
+                sections.push(createSectionModel(
+                    'comfyFallbackNegative', 'Negative Prompt (parameters)', 'negative', false,
+                    summary.fallback.negative, { editable: false }
+                ));
+            }
         }
         if (summary.unconnected?.length > 0) {
             sections.push(createSectionModel(
@@ -809,7 +1000,7 @@ function buildSectionsInternal(metadata) {
         if (otherText && otherText !== '{}') {
             sections.push(createSectionModel(
                 'other', 'Other Settings', 'settings', false, otherText,
-                { dataFields: ['other'] }
+                { dataFields: ['other'], rawText: true }
             ));
         }
         return sections;
@@ -980,20 +1171,28 @@ function buildSections(metadata) {
  */
 function parseA1111Grid(parameters) {
     if (typeof parameters !== 'string') return [];
-    const stepsIndex = parameters.indexOf('Steps:');
-    if (stepsIndex < 0) return [];
-    const parameterText = parameters.substring(stepsIndex).replace(/,\s*$/, '');
-    return parameterText.split(/,\s*(?=[A-Za-z][^:]*:)/)
-        .map(part => {
-            const separator = part.indexOf(':');
-            if (separator < 0) return null;
-            const key = part.substring(0, separator).trim();
-            let value = part.substring(separator + 1).trim();
-            if (!key || !value) return null;
-            if (key.toLowerCase() === 'size') value = value.replace(/\s*x\s*/i, ' × ');
-            return { key, value };
-        })
-        .filter(Boolean);
+    const parser = window.ComfyUIParser;
+    // 引用符内のカンマを割らない分割は comfyui_parser 側に一本化する
+    // （グラフ経由と A1111 単独経路で Grid の行が食い違わないようにする）。
+    const rows = typeof parser?.a1111GridRows === 'function'
+        ? parser.a1111GridRows(parameters)
+        : [];
+    return rows
+        // seed の -1（未設定）は表示しない（D4）。
+        .filter(row => row && row.key && row.value && !isSentinelGridValue(row.key, row.value));
+}
+
+/**
+ * Grid 行が「未設定」を表す番兵か（D4）。
+ * 判定は comfyui_parser の isSentinelValue に一本化する。
+ * @param {string} key
+ * @param {*} value
+ * @returns {boolean}
+ */
+function isSentinelGridValue(key, value) {
+    const parser = window.ComfyUIParser;
+    if (typeof parser?.isSentinelValue !== 'function') return false;
+    return parser.isSentinelValue(key, value);
 }
 
 /**
@@ -1054,6 +1253,7 @@ function buildComfyGrid(prompt) {
             const input = inputs[key];
             // 0 / false は有効値として残し、null と空文字だけを欠損扱いにする。
             if (seen.has(key) || input == null || input === '') continue;
+            if (isSentinelGridValue(key, input)) continue;
             seen.add(key);
             rows.push({ key, value: toDisplayText(input) });
         }
@@ -1091,8 +1291,15 @@ function buildComfyGrid(prompt) {
 function buildGridInternal(metadata) {
     const source = metadata && typeof metadata === 'object' ? { ...metadata } : {};
     delete source.__debugDetection;
-    const generatorName = source.Comment ? 'NovelAI' : detectGenerator(source);
-    if (['A1111', 'Civitai', 'Forge', 'Stable Diffusion WebUI'].includes(generatorName)) {
+    const generatorName = detectGenerator(source);
+    const route = metadataRoute(source, generatorName);
+    // A1111 の担体（グラフでも JSON でもない parameters／parameters_settings）は
+    // 生成元が名乗れなくても A1111 として読む。
+    const parametersText = typeof source.parameters === 'string' ? source.parameters.trim() : '';
+    const a1111Carrier = route === 'other' && !/^[{[]/.test(parametersText) &&
+        (parametersText !== '' || Boolean(source.parameters_settings));
+    if (route === 'other' &&
+        (['A1111', 'Civitai', 'Forge', 'Stable Diffusion WebUI'].includes(generatorName) || a1111Carrier)) {
         const parameters = typeof source.parameters === 'string' && source.parameters.includes('Steps:')
             ? source.parameters
             : source.parameters_settings;
@@ -1107,13 +1314,13 @@ function buildGridInternal(metadata) {
             : source.parameters_settings;
         return parseA1111Grid(parameters);
     }
-    if (generatorName === 'InvokeAI') {
+    if (route === 'invokeai') {
         return buildInvokeAiGrid(source);
     }
-    if (generatorName === 'SwarmUI') {
+    if (route === 'swarmui') {
         return buildSwarmUiGrid(source);
     }
-    if (generatorName === 'ComfyUI' || source.prompt || source.workflow || source.generation_data) {
+    if (route === 'comfyui') {
         const normalized = window.ComfyUIParser?.summarize(source);
         if (normalized?.grid?.length) return normalized.grid;
         return buildComfyGrid(source.prompt);
@@ -1153,6 +1360,369 @@ function buildGrid(metadata) {
     } catch (error) {
         return [];
     }
+}
+
+// ---------------------------------------------------------------------------
+// ComfyUI graph JSON export
+//
+// A ComfyUI image/video keeps the executed graph in its PNG/MP4 metadata.
+// The modal offers that payload as a file whose name is derived from the
+// original media file, so a saved workflow can be dropped back into ComfyUI
+// without renaming. Sites whose media names carry no information (booru md5
+// hashes, Civitai UUIDs) get a manageable "site_postId" name instead, and
+// board-style threads keep the media name because there it is the post id.
+// ---------------------------------------------------------------------------
+const EXPORT_NAME_FORBIDDEN = /[<>:"/\\|?*\u0000-\u001f\u007f]/g;
+const EXPORT_NAME_DEVICE = /^(?:CON|PRN|AUX|NUL|COM[1-9¹²³]|LPT[1-9¹²³])(?:\.|$)/i;
+const EXPORT_NAME_MAX_BYTES = 200;
+
+const utf8ByteLength = character => {
+    const codePoint = character.codePointAt(0);
+    if (codePoint < 0x80) return 1;
+    if (codePoint < 0x800) return 2;
+    if (codePoint < 0x10000) return 3;
+    return 4;
+};
+
+/**
+ * 保存名として安全な幹（拡張子なし）へ整える。
+ * 禁止文字を置換し、末尾のドット/空白を落とし、UTF-8 で 200 バイトに収める。
+ * Windows の予約名は先頭に "_" を足して回避する。
+ * @param {*} value - 元のファイル名
+ * @returns {string} - 安全な幹
+ */
+function toSafeExportStem(value) {
+    const cleaned = String(value == null ? '' : value).replace(EXPORT_NAME_FORBIDDEN, '-').trim();
+    let stem = '';
+    let bytes = 0;
+    for (const character of cleaned) {
+        const size = utf8ByteLength(character);
+        if (bytes + size > EXPORT_NAME_MAX_BYTES) break;
+        stem += character;
+        bytes += size;
+    }
+    stem = stem.replace(/[. ]+$/, '');
+    if (!stem || stem === '.' || stem === '..') return 'metadata';
+    return EXPORT_NAME_DEVICE.test(stem) ? `_${stem}` : stem;
+}
+
+/**
+ * モーダルを開いた画像/動画の URL から元ファイル名（拡張子なし）を取り出す。
+ * クエリ・ハッシュ・パーセントエスケープは落とし、名前を持たない
+ * blob:/data: URL は既定名にフォールバックする。
+ * @param {*} mediaUrl - 画像/動画の URL
+ * @returns {string} - 拡張子を除いたファイル名
+ */
+function mediaExportStem(mediaUrl) {
+    if (typeof mediaUrl !== 'string' || mediaUrl.length === 0) return 'metadata';
+    if (/^(?:data|blob):/i.test(mediaUrl)) return 'metadata';
+    let url;
+    try {
+        url = new URL(mediaUrl, 'https://media.invalid/');
+    } catch (error) {
+        return 'metadata';
+    }
+    let name = url.pathname.split('/').filter(Boolean).pop() || '';
+    try {
+        name = decodeURIComponent(name);
+    } catch (error) {
+        // 壊れたパーセントエスケープはそのまま使う
+    }
+    if (name.lastIndexOf('.') <= 0) {
+        // ComfyUI の /view?filename=... のように、名前がクエリ側にある URL も拾う。
+        const hinted = url.searchParams.get('filename');
+        if (hinted) name = hinted.split('/').pop() || name;
+    }
+    const dot = name.lastIndexOf('.');
+    if (dot > 0) name = name.slice(0, dot);
+    return name || 'metadata';
+}
+
+/**
+ * ホスト名から保存名用の ASCII スラッグを作る。
+ * 先頭の CDN 用サブドメインを捨て、最初のラベルだけを使う。
+ * @param {*} hostname - 例: cdn.aibooru.online, danbooru.donmai.us
+ * @returns {string} - 例: aibooru, danbooru
+ */
+function hostnameSlug(hostname) {
+    return String(hostname || '')
+        .toLowerCase()
+        .replace(/^(?:www|cdn|image|images|media|static|i|p)\./, '')
+        .split('.')[0]
+        .replace(/[^a-z0-9]+/g, '-')
+        .replace(/^-+|-+$/g, '')
+        .slice(0, 30);
+}
+
+/**
+ * サイト別の保存名ルール。
+ *
+ * `describe(pageUrl, mediaUrl)` は投稿の文脈を返す。null を返すと
+ * そのルールは該当なしとして次へ進む。
+ *   site          保存名に使う ASCII スラッグ
+ *   board         掲示板の板名（あれば site の次に入る）
+ *   postId        数字の投稿ID（スレッドIDを含む）
+ *   keepMediaName 元ファイル名を残すか。ハッシュ名しかないサイトでは false
+ *
+ * 並び順は優先順。`hosts: null` のルールは任意のホストに適用される。
+ */
+/**
+ * ホスト名から機械的に決めたスラッグが実態と合わないサイトの上書き。
+ * 例: chan.sankakucomplex.com の先頭ラベルは "chan" だが、保存名は "sankaku" が分かりやすい。
+ */
+const EXPORT_SITE_SLUGS = [
+    [/(?:^|\.)sankakucomplex\.com$/i, 'sankaku'],
+];
+
+/**
+ * ホスト名から booru 系の保存名用スラッグを決める。
+ * @param {string} hostname
+ * @returns {string}
+ */
+function booruSiteSlug(hostname) {
+    const name = String(hostname || '');
+    for (const [pattern, slug] of EXPORT_SITE_SLUGS) {
+        if (pattern.test(name)) return slug;
+    }
+    return hostnameSlug(name);
+}
+
+/**
+ * booru 系の投稿IDが現れる URL の形。
+ *   Danbooru / e621 / aibooru … /posts/<id>
+ *   Moebooru (yande.re / konachan) … /post/show/<id>
+ *   Gelbooru 系 (gelbooru / safebooru / rule34 / xbooru) … index.php?page=post&s=view&id=<id>
+ */
+const BOORU_POST_ID_PATTERNS = [
+    /\/posts?\/(\d+)(?:[/?#]|$)/i,
+    /\/post\/show\/(\d+)(?:[/?#]|$)/i,
+    /[?&]page=post\b[^#]*?[?&]id=(\d+)/i,
+];
+
+const EXPORT_HASH_NAME =
+    /^(?:(?:thumbnail|sample|preview)[_-])?(?:[0-9a-f]{32}|[0-9a-f]{40}|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/i;
+
+/**
+ * booru 系の URL から投稿IDを抜き出す。
+ * @param {URL} pageUrl
+ * @returns {string} - 数字の投稿ID。見つからなければ空文字
+ */
+function booruPostIdFromUrl(pageUrl) {
+    const target = `${pageUrl.pathname}${pageUrl.search}`;
+    for (const pattern of BOORU_POST_ID_PATTERNS) {
+        const match = target.match(pattern);
+        if (match) return match[1];
+    }
+    return '';
+}
+
+/**
+ * 元ファイル名がハッシュ（md5/sha1/UUID）かどうか。
+ * ハッシュ名のサイトでは投稿IDだけを残し、それ以外では元ファイル名も残す。
+ * @param {string} stem - 拡張子を除いた元ファイル名
+ * @returns {boolean}
+ */
+function looksLikeHashName(stem) {
+    return EXPORT_HASH_NAME.test(String(stem || ''));
+}
+
+const EXPORT_SITE_RULES = [
+    {
+        // 掲示板（ふたば等）: /<board>/res/<thread>.htm と /<board>/src/<timestamp>.jpg。
+        // 元ファイル名がそのまま投稿の識別子なので必ず残す。
+        hosts: /(?:^|\.)2chan\.net$/i,
+        describe: ({ pageUrl }) => {
+            const segments = pageUrl.pathname.split('/').filter(Boolean);
+            const board = /^[a-z][a-z0-9]{0,9}$/.test(segments[0] || '') ? segments[0] : '';
+            const threadId = (pageUrl.pathname.match(/\/res\/(\d+)\.html?$/i) || [])[1] || '';
+            if (!board) return null;
+            return { site: 'futaba', board, postId: threadId, keepMediaName: true };
+        },
+    },
+    {
+        // Pixiv: 元ファイル名は <id>_p<i>.png で、投稿IDとページ番号が入っている。
+        hosts: /(?:^|\.)pixiv\.net$/i,
+        describe: ({ pageUrl, domPostId }) => {
+            const fromQuery = pageUrl.searchParams.get('illust_id') || '';
+            const postId = (pageUrl.pathname.match(/\/artworks\/(\d+)/) || [])[1] ||
+                (/^\d+$/.test(fromQuery) ? fromQuery : '') || domPostId;
+            return postId ? { site: 'pixiv', postId, keepMediaName: true } : null;
+        },
+    },
+    {
+        // Civitai: 元ファイル名は CDN の UUID。投稿IDだけを残す。
+        hosts: /(?:^|\.)civitai\.(?:com|red)$/i,
+        describe: ({ pageUrl, domPostId }) => {
+            const postId = (pageUrl.pathname.match(/\/images\/(\d+)/) || [])[1] || domPostId;
+            return postId ? { site: 'civitai', postId, keepMediaName: false } : null;
+        },
+    },
+    {
+        // Discord: CDN のパスに channel/message のIDが入っている。
+        hosts: /(?:^|\.)discord(?:app)?\.(?:com|net)$/i,
+        describe: ({ pageUrl, mediaUrl }) => {
+            const fromPage = (pageUrl.pathname.match(/\/channels\/[^/]+\/\d+\/(\d+)/) || [])[1] || '';
+            const fromMedia = (mediaUrl.pathname.match(/\/attachments\/\d+\/(\d+)/) || [])[1] || '';
+            const postId = fromPage || fromMedia;
+            return postId ? { site: 'discord', postId, keepMediaName: true } : null;
+        },
+    },
+    {
+        // booru 系の共通ルール（Danbooru / e621 / Moebooru / Gelbooru 系）。
+        // 元ファイル名はハッシュであることが多いので、サイト名＋投稿IDを基本とする。
+        // 検索・一覧ページでは URL にIDが無いため、サムネイルの祖先から拾ったIDを使う。
+        hosts: null,
+        describe: ({ pageUrl, mediaStem, domPostId }) => {
+            const postId = booruPostIdFromUrl(pageUrl) || domPostId;
+            const site = booruSiteSlug(pageUrl.hostname);
+            if (!postId || !site) return null;
+            return { site, postId, keepMediaName: !looksLikeHashName(mediaStem) };
+        },
+    },
+];
+
+/**
+ * ページ URL・メディア URL・DOM から取れた投稿IDから、サイト別の保存名の文脈を返す。
+ * 該当ルールが無い（file:// や一般サイト）場合は null。
+ * @param {string} pageUrl - モーダルを開いているページの URL
+ * @param {string} mediaUrl - 画像/動画の URL
+ * @param {string} [domPostId] - バッジ対象要素の祖先から拾った投稿ID（一覧ページ用）
+ * @returns {{site:string,board?:string,postId?:string,keepMediaName:boolean}|null}
+ */
+function describeExportSite(pageUrl, mediaUrl, domPostId = '') {
+    if (typeof pageUrl !== 'string' || pageUrl.length === 0) return null;
+    let page;
+    let media;
+    try {
+        page = new URL(pageUrl, 'https://media.invalid/');
+        media = new URL(typeof mediaUrl === 'string' && mediaUrl ? mediaUrl : pageUrl, 'https://media.invalid/');
+    } catch (error) {
+        return null;
+    }
+    if (!/^https?:$/i.test(page.protocol)) return null;
+    const context = {
+        pageUrl: page,
+        mediaUrl: media,
+        mediaStem: mediaExportStem(mediaUrl),
+        domPostId: /^\d+$/.test(String(domPostId || '')) ? String(domPostId) : '',
+    };
+    for (const rule of EXPORT_SITE_RULES) {
+        if (rule.hosts && !rule.hosts.test(page.hostname)) continue;
+        const matched = rule.describe(context);
+        if (!matched) continue;
+        if (matched.postId || matched.board) return matched;
+    }
+    return null;
+}
+
+/**
+ * 保存名の幹を決める。サイト別ルールが当たれば <site>[_board][_postId][_元名]、
+ * 当たらなければ元ファイル名だけ。
+ * @param {string} pageUrl - モーダルを開いているページの URL
+ * @param {string} mediaUrl - 画像/動画の URL
+ * @param {string} [domPostId] - バッジ対象要素の祖先から拾った投稿ID
+ * @returns {string} - 拡張子を除いた保存名
+ */
+function exportFileStem(pageUrl, mediaUrl, domPostId = '') {
+    const mediaStem = mediaExportStem(mediaUrl);
+    const context = describeExportSite(pageUrl, mediaUrl, domPostId);
+    if (!context) return mediaStem;
+    const parts = [context.site];
+    if (context.board) parts.push(context.board);
+    if (context.postId) parts.push(context.postId);
+    // 元ファイル名に投稿IDが入っている（Pixiv の <id>_p0 等）場合は繰り返さない。
+    let extra = mediaStem;
+    if (context.postId && extra.startsWith(`${context.postId}_`)) {
+        extra = extra.slice(context.postId.length + 1);
+    }
+    if (extra === 'metadata' || extra === context.postId) extra = '';
+    if (extra && (context.keepMediaName || !context.postId)) parts.push(extra);
+    return parts.join('_');
+}
+
+/**
+ * テキストを Blob にして、ブラウザの download 属性で保存する。
+ *
+ * chrome.downloads.download() に data URL を渡すと、現行の Chrome は
+ * filename を無視して MIME 由来の既定名（download.json）で保存する。
+ * download 属性はその制限を受けず、付けた名前がそのまま使われる。
+ * @param {string} text - 保存する内容
+ * @param {string} filename - 保存名
+ * @param {string} mimeType - Blob の MIME タイプ
+ * @returns {string} - 生成した blob URL（再利用はしない）
+ */
+function saveTextFileWithDownloadAttribute(text, filename, mimeType = 'application/json') {
+    const blob = new Blob([text], { type: mimeType });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = filename;
+    link.style.display = 'none';
+    const parent = document.body || document.documentElement;
+    parent.appendChild(link);
+    link.click();
+    link.remove();
+    // ダウンロードが始まるまで URL を残す。
+    setTimeout(() => URL.revokeObjectURL(url), 60000);
+    return url;
+}
+
+/**
+ * ComfyUI のグラフ JSON をファイル保存するための記述子を組み立てる。
+ * ワークフロー（UI 形式）を主、API 形式のプロンプトを従として返す。
+ * @param {Object|null} metadata - モーダルに渡されたメタデータ
+ * @param {string|null} mediaUrl - 画像/動画の URL（保存名の元）
+ * @param {string} [pageUrl] - モーダルを開いているページの URL（省略時は location）
+ * @param {string} [domPostId] - 一覧ページで祖先要素から拾った投稿ID
+ * @returns {Array<{id:string,label:string,filename:string,text:string}>}
+ */
+function buildComfyJsonExports(metadata, mediaUrl, pageUrl = undefined, domPostId = '') {
+    const source = metadata && typeof metadata === 'object' ? metadata : {};
+    const page = typeof pageUrl === 'string' && pageUrl
+        ? pageUrl
+        : (typeof location !== 'undefined' && location && typeof location.href === 'string' ? location.href : '');
+    const stem = toSafeExportStem(exportFileStem(page, mediaUrl, domPostId));
+    const toJsonText = value => {
+        if (typeof value === 'string') {
+            const text = value.trim();
+            if (!text) return '';
+            try {
+                const parsed = JSON.parse(text);
+                // 元の文字列をそのまま保存する（埋め込み時の改行や空白を保つ）。
+                return parsed && typeof parsed === 'object' ? value : '';
+            } catch (error) {
+                return '';
+            }
+        }
+        if (!value || typeof value !== 'object') return '';
+        try {
+            return JSON.stringify(value, null, 2);
+        } catch (error) {
+            return '';
+        }
+    };
+    const entries = [];
+    const workflowText = toJsonText(source.workflow);
+    if (workflowText) {
+        entries.push({
+            id: 'workflow',
+            label: 'Download Workflow JSON',
+            filename: `${stem}.json`,
+            text: workflowText,
+        });
+    }
+    if (window.ComfyUIParser?.normalizeGraph(source.prompt)) {
+        const promptText = toJsonText(source.prompt);
+        if (promptText) {
+            entries.push({
+                id: 'apiPrompt',
+                label: 'Download API Prompt JSON',
+                filename: `${stem}${entries.length > 0 ? '.api-prompt' : ''}.json`,
+                text: promptText,
+            });
+        }
+    }
+    return entries;
 }
 
 /**
@@ -1220,13 +1790,22 @@ const sectionStateStore = (() => {
         }
     };
 
+    // 拡張のコンテキストが無効化されると chrome.storage のコールバックが
+    // 永遠に来ないことがある。その場合モーダル生成が止まり、バッジが
+    // 無反応のまま残るため、必ず上限で打ち切って既定値で続行する。
+    const STORAGE_CALL_TIMEOUT_MS = Number(window.__aiMetaViewerStorageTimeoutMs) > 0
+        ? Number(window.__aiMetaViewerStorageTimeoutMs)
+        : 1200;
     const callStorageMethod = (method, args) => new Promise((resolve, reject) => {
         let settled = false;
+        let timer = null;
         const finish = (callback, value) => {
             if (settled) return;
             settled = true;
+            if (timer !== null) clearTimeout(timer);
             callback(value);
         };
+        timer = setTimeout(() => finish(reject, new Error('Chrome storage operation timed out')), STORAGE_CALL_TIMEOUT_MS);
         const callback = value => {
             try {
                 if (typeof chrome !== 'undefined' && chrome.runtime && chrome.runtime.lastError) {
@@ -1346,6 +1925,391 @@ function setupCopyButton(button, text) {
  * @param {Object} metadata - メタデータ
  * @returns {Promise<HTMLElement>} - モーダルオーバーレイ要素
  */
+/**
+ * ui.js から background へメッセージを送る薄いラッパー。
+ * @param {Object} message
+ * @returns {Promise<Object>}
+ */
+function sendBackgroundMessage(message) {
+    return new Promise((resolve, reject) => {
+        try {
+            chrome.runtime.sendMessage(message, response => {
+                const lastError = chrome.runtime.lastError;
+                if (lastError) {
+                    reject(new Error(lastError.message || 'Extension message failed'));
+                    return;
+                }
+                resolve(response);
+            });
+        } catch (error) {
+            reject(error);
+        }
+    });
+}
+
+// Stealth 判定は画像ごとに高価なので、モーダル再表示では再実行しない。
+const stealthProbeCache = new Map();
+const stealthScanCache = new Map();
+
+function getCachedStealthProbe(imageUrl) {
+    return stealthProbeCache.get(imageUrl) || null;
+}
+
+async function probePngInfoForModal(imageUrl) {
+    const cached = stealthProbeCache.get(imageUrl);
+    if (cached) return cached;
+    const response = await sendBackgroundMessage({ action: 'probePngInfo', imageUrl });
+    if (response && response.success === true) {
+        stealthProbeCache.set(imageUrl, response);
+        return response;
+    }
+    // 失敗も呼び出し側へ返す。null に潰すと「対象外」と「取得失敗」を
+    // 区別できず、黙ってセクションが消えるだけになる。
+    return response || null;
+}
+
+/**
+ * Stealth メタデータ判定セクションを構築する。
+ * PNG かつ α チャンネル（または 8bit RGB）のときだけ表示する。
+ * @param {string} imageUrl
+ * @returns {HTMLElement} - セクション（対象外なら DOM から外す）
+ */
+function createStealthSection(imageUrl, metadata) {
+    const cachedScan = stealthScanCache.get(imageUrl);
+    if (!cachedScan) {
+        const alreadyFound = metadata && typeof metadata === 'object' &&
+            Object.keys(metadata).some(key => key.startsWith('Stealth PNG Info'));
+        // 通常のスキャンで既に検出済みなら、押しても同じ結果になるだけ。
+        if (alreadyFound) return null;
+    }
+
+    const section = document.createElement('div');
+    section.className = 'ai-meta-section';
+    section.dataset.sectionId = 'stealth';
+    // probe が終わるまでは何も出さない（対象外ならこのまま消す）。
+    section.style.display = 'none';
+
+    const header = document.createElement('div');
+    header.className = 'ai-meta-section-header';
+    header.addEventListener('click', () => section.classList.toggle('collapsed'));
+    const label = document.createElement('span');
+    label.className = 'ai-meta-section-label';
+    label.textContent = 'Stealth Metadata (PNG LSB)';
+    header.appendChild(label);
+    section.appendChild(header);
+
+    const body = document.createElement('div');
+    body.className = 'ai-meta-section-body';
+    const status = document.createElement('div');
+    status.className = 'ai-meta-text-area empty';
+    status.textContent = 'Checking PNG color type…';
+    body.appendChild(status);
+    section.appendChild(body);
+
+    // 実行ボタンはモーダル最下部のフッター行の左端に置く（本文の最下部は
+    // スクロールしないと見えず、押す気にならない）。結果は本文の先頭に出す。
+    let footer = null;
+    let pendingTrigger = null;
+    let trigger = null;
+    const placeTrigger = button => {
+        if (!button) return;
+        if (footer) footer.insertBefore(button, footer.firstChild);
+        else pendingTrigger = button;
+    };
+    const setTrigger = button => {
+        if (trigger) trigger.remove();
+        trigger = button;
+        placeTrigger(button);
+    };
+    const showSection = () => {
+        section.style.display = '';
+    };
+    const hideSection = () => {
+        section.remove();
+        setTrigger(null);
+    };
+    // 押すまでは本文の最下部（従来の位置）に置き、押したら本文の先頭へ移す。
+    // モーダルを開いただけでプロンプトの上に割り込ませないための順序。
+    const promoteToTop = () => {
+        const parent = section.parentNode;
+        if (!parent || parent.firstChild === section) return;
+        parent.insertBefore(section, parent.firstChild);
+    };
+    // 移した先（本文の先頭）が見えるように、スクロールも先頭へ戻す。
+    const revealResult = () => {
+        // モーダル内のスクロール領域だけを対象にする。モーダル境界とページ本体
+        // より上へは辿らない（モーダル外の祖先を触らない / R13）。
+        const isBoundary = node => node === document.body || node === document.documentElement ||
+            Boolean(node.classList && node.classList.contains('ai-meta-modal'));
+        let node = section.parentNode;
+        while (node && node.nodeType === 1 && !isBoundary(node)) {
+            if (node.scrollHeight > node.clientHeight) {
+                node.scrollTop = 0;
+                return;
+            }
+            node = node.parentNode;
+        }
+    };
+    const revealAtTop = () => {
+        promoteToTop();
+        revealResult();
+    };
+    // createStealthSection は本文へ挿入される前に返るため、キャッシュ済みの結果を
+    // 先頭へ出すのは mount（挿入後）に任せる。既に結果が分かっている画像は
+    // 開いた時点で先頭に出したいので、押下を待たない。
+    let promoteWhenMounted = false;
+    const mount = target => {
+        footer = target || null;
+        if (footer && pendingTrigger) {
+            const button = pendingTrigger;
+            pendingTrigger = null;
+            footer.insertBefore(button, footer.firstChild);
+        }
+        if (promoteWhenMounted) {
+            promoteWhenMounted = false;
+            promoteToTop();
+        }
+    };
+
+    const setStatus = text => {
+        status.textContent = text;
+        status.classList.toggle('empty', !text);
+    };
+
+    const createTrigger = text => {
+        const button = document.createElement('button');
+        button.className = 'ai-meta-copy-all-btn';
+        button.textContent = text;
+        // フッターは justify-content: flex-end なので、左端に寄せる。
+        button.style.marginRight = 'auto';
+        return button;
+    };
+
+    const renderResult = result => {
+        body.textContent = '';
+        if (result && result.stealth) {
+            const found = document.createElement('div');
+            found.className = 'ai-meta-text-area';
+            // ペイロード全文をそのまま DOM へ入れない（上限＋トークン省略）。
+            // 保持しているデータは全文のまま。
+            const payload = typeof result.stealth.value === 'string' ? result.stealth.value : '';
+            found.textContent = buildSectionDisplayText(payload);
+            found.aiMetaSourceText = payload;
+            body.appendChild(found);
+            const meta = document.createElement('div');
+            meta.className = 'ai-meta-char-label';
+            meta.textContent = `${result.stealth.key}${result.stealth.compressed ? ' · compressed' : ''}`;
+            body.insertBefore(meta, found);
+            return;
+        }
+        const note = document.createElement('div');
+        note.className = 'ai-meta-text-area empty';
+        const unsupported = Array.isArray(result && result.diagnostics)
+            ? result.diagnostics.find(entry => entry && typeof entry.category === 'string' &&
+                entry.category.startsWith('unsupported-stealth'))
+            : null;
+        note.textContent = unsupported
+            ? `Not checked: ${unsupported.category}.`
+            : 'No stealth payload found in the pixel LSBs.';
+        body.appendChild(note);
+    };
+
+    if (cachedScan) {
+        // 結果が既に分かっている画像では、開いた時点で先頭に出す。
+        promoteWhenMounted = true;
+        showSection();
+        renderResult(cachedScan);
+        return { section, mount };
+    }
+
+    // probe は「対象外（非PNG・非対象レイアウト）」と「取得失敗」を区別する。
+    // 前者はセクションごと消すが、後者は理由を出さないと原因が分からない
+    // （file:// のローカルアクセス制限など）。
+    let failureNodes = [];
+    const clearFailureNodes = () => {
+        for (const node of failureNodes) {
+            if (node.parentNode === body) body.removeChild(node);
+        }
+        failureNodes = [];
+    };
+    const renderProbeFailure = () => {
+        clearFailureNodes();
+        showSection();
+        const note = document.createElement('div');
+        note.className = 'ai-meta-text-area empty';
+        note.textContent = 'Could not read the PNG header, so the pixel LSBs were not checked.';
+        body.appendChild(note);
+        failureNodes = [note];
+        const retry = createTrigger('Retry header check');
+        retry.onclick = event => {
+            event.stopPropagation();
+            startProbe();
+        };
+        setTrigger(retry);
+        revealAtTop();
+    };
+    const renderProbe = info => {
+        clearFailureNodes();
+        if (!info || info.success !== true) {
+            renderProbeFailure();
+            return;
+        }
+        if (info.format !== 'png' || info.stealthEligible !== true) {
+            hideSection();
+            return;
+        }
+        showSection();
+        // REQ-G6: 「既にメタデータがあるので走査しなかった」と言えるのは、
+        // 生成系キーを持つ場合だけ。来歴・日時だけなら空の画像と同じ導線にする。
+        const classifier = metadataClassifier();
+        // 分類器が無いときに「生成情報あり」と決めつけない。来歴だけの画像に
+        // 「すでにメタデータがある」という文言を出さないため。
+        const hasGenerationCarrier = Boolean(classifier &&
+            typeof classifier.hasStealthGenerationCarrier === 'function' &&
+            classifier.hasStealthGenerationCarrier(metadata));
+        setStatus(hasGenerationCarrier
+            ? 'This image already has metadata, so the pixel LSBs were not scanned. '
+                + 'Scanning reads the image again and can take a moment for large PNGs.'
+            : 'Scanning reads the image again and can take a moment for large PNGs.');
+        const button = createTrigger('Check stealth metadata');
+        button.setAttribute('data-tooltip', 'Scan pixel LSBs for stealth_pnginfo (extra read, no cache write)');
+        button.onclick = async event => {
+            event.stopPropagation();
+            button.disabled = true;
+            button.textContent = 'Scanning…';
+            setStatus('Scanning pixel LSBs…');
+            revealAtTop();
+            try {
+                const response = await sendBackgroundMessage({ action: 'scanStealthMetadata', imageUrl });
+                if (!response || response.success !== true) {
+                    setStatus('Stealth scan failed.');
+                    button.disabled = false;
+                    button.textContent = 'Retry stealth scan';
+                    revealAtTop();
+                    return;
+                }
+                stealthScanCache.set(imageUrl, response);
+                renderResult(response);
+                setTrigger(null);
+                revealAtTop();
+            } catch (error) {
+                setStatus('Stealth scan failed.');
+                button.disabled = false;
+                button.textContent = 'Retry stealth scan';
+            }
+        };
+        setTrigger(button);
+    };
+    const startProbe = () => {
+        clearFailureNodes();
+        setStatus('Checking PNG color type…');
+        probePngInfoForModal(imageUrl).then(renderProbe).catch(renderProbeFailure);
+    };
+
+    startProbe();
+
+    return { section, mount };
+}
+
+// ---------------------------------------------------------------------------
+// 表示描画の上限（文書2）
+//
+// 巨大なメタデータ（Base64 の埋め込み画像を含む ComfyUI workflow 等）を
+// 「全文・折り返しあり」で DOM に入れるとレイアウトが破綻する。データは捨てず、
+// **描画する量にだけ上限を設ける**。完全なデータはコピー／保存の経路
+// （元文字列）で担保する。
+//
+// 対象は raw 系だけではなく、すべてのセクションが通る共通の描画経路
+// （createTextArea → buildSectionDisplayText）。
+// ---------------------------------------------------------------------------
+
+/** 1セクションあたりに DOM へ入れる最大文字数。 */
+const SECTION_TEXT_RENDER_LIMIT = 65536;
+
+/** 空白なしの連続トークンを表示上省略する閾値。 */
+const LONG_TOKEN_RENDER_LIMIT = 2000;
+
+/** 省略時に残す先頭と末尾の文字数。 */
+const LONG_TOKEN_HEAD = 128;
+const LONG_TOKEN_TAIL = 64;
+
+/**
+ * 上限を超える本文を切り詰め、理由と全文の入手方法を末尾に付ける。
+ * @param {string} text - 元の本文
+ * @returns {{text:string, truncated:boolean, originalLength:number}}
+ */
+function limitSectionText(text, cap = SECTION_TEXT_RENDER_LIMIT) {
+    const source = typeof text === 'string' ? text : '';
+    const limit = Number.isFinite(cap) && cap >= 0 ? Math.min(cap, SECTION_TEXT_RENDER_LIMIT) : SECTION_TEXT_RENDER_LIMIT;
+    if (source.length <= limit) {
+        return { text: source, truncated: false, originalLength: source.length, limit };
+    }
+    return {
+        text: source.slice(0, safeCutIndex(source, limit)),
+        truncated: true,
+        originalLength: source.length,
+        limit,
+    };
+}
+
+/**
+ * サロゲートペアの途中で切らない位置を返す。
+ * @param {string} text
+ * @param {number} cap
+ * @returns {number}
+ */
+function safeCutIndex(text, cap) {
+    if (cap <= 0) return 0;
+    if (text.length <= cap) return text.length;
+    // 末尾が上位サロゲートなら 1 文字戻す（絵文字が壊れない）。
+    const code = text.charCodeAt(cap - 1);
+    return code >= 0xD800 && code <= 0xDBFF ? cap - 1 : cap;
+}
+
+/**
+ * 空白なしの長大トークン（Base64 の埋め込み画像等）を先頭・末尾＋長さの
+ * 注記へ置き換える。表示専用の変換で、保持している元データは変えない。
+ * @param {string} text
+ * @returns {{text:string, elided:number}}
+ */
+function elideLongTokens(text) {
+    const source = typeof text === 'string' ? text : '';
+    if (source.length <= LONG_TOKEN_RENDER_LIMIT) return { text: source, elided: 0 };
+    let elided = 0;
+    const elidedText = source.replace(/\S{2001,}/g, token => {
+        elided += 1;
+        const head = token.slice(0, LONG_TOKEN_HEAD);
+        const tail = token.slice(token.length - LONG_TOKEN_TAIL);
+        return `${head}…[${token.length} characters]…${tail}`;
+    });
+    return { text: elidedText, elided };
+}
+
+/**
+ * セクション本文を DOM へ入れる形に整える（共通の描画経路）。
+ * 負例コストを増やさないため、行うのは文字列長の判定とトークン走査だけ。
+ * @param {*} text - 元の本文（文字列以外は表示用文字列へ変換）
+ * @returns {string} - 描画用テキスト
+ */
+function buildSectionDisplayText(text, cap = SECTION_TEXT_RENDER_LIMIT) {
+    const source = typeof text === 'string' ? text : toDisplayText(text);
+    if (!source) return '';
+    // 先に長大トークンを省略し、そのあとで上限まで切る。順序を逆にすると
+    // 省略注記の「元の長さ」が切断後の値になってしまう（表示のみの修正）。
+    const elided = elideLongTokens(source);
+    const limited = limitSectionText(elided.text, cap);
+    const notes = [];
+    if (limited.truncated) {
+        notes.push(`[display limited: only the first ${limited.limit} characters are rendered `
+            + `(source: ${source.length} characters) — use Copy or Save to get the full text]`);
+    }
+    if (elided.elided > 0) {
+        notes.push(`[display shortened: ${elided.elided} long token(s) over ${LONG_TOKEN_RENDER_LIMIT} `
+            + 'characters — use Copy or Save to get the full text]');
+    }
+    return notes.length > 0 ? `${limited.text}\n\n${notes.join('\n')}` : limited.text;
+}
+
 async function createModal(metadata, imageUrl = null, options = {}) {
     const mediaType = options?.mediaType === 'video' ? 'video' : 'image';
     let loadedSectionStates = {};
@@ -1357,7 +2321,7 @@ async function createModal(metadata, imageUrl = null, options = {}) {
 
     const sectionModel = buildSections(metadata);
     const gridRows = buildGrid(metadata);
-    const generatorName = detectGenerator(metadata || {});
+    const generatorName = attributionLabel(metadata || {});
     const modalSettings = window.settings && typeof window.settings === 'object'
         ? window.settings
         : {};
@@ -1365,8 +2329,19 @@ async function createModal(metadata, imageUrl = null, options = {}) {
     const existingOverlay = document.getElementById('ai-meta-modal-overlay');
     if (existingOverlay) {
         const existingClose = existingOverlay.closeModal;
-        if (typeof existingClose === 'function') await existingClose();
-        else existingOverlay.remove();
+        if (typeof existingClose === 'function') {
+            // 前のモーダルの後始末（storage 保存）が詰まっていても、新しいモーダルは
+            // 必ず開く。0.5 秒で見切って先へ進む。
+            try {
+                await Promise.race([
+                    existingClose(),
+                    new Promise(resolve => setTimeout(resolve, 500)),
+                ]);
+            } catch (error) {
+                // 失敗しても続行する。
+            }
+        }
+        if (existingOverlay.isConnected) existingOverlay.remove();
     }
 
     const overlay = document.createElement('div');
@@ -1390,7 +2365,9 @@ async function createModal(metadata, imageUrl = null, options = {}) {
     const header = document.createElement('div');
     header.className = 'ai-meta-modal-header';
     const title = document.createElement('h2');
-    title.textContent = `${mediaType === 'video' ? 'Video' : 'Image'} Metadata - ${generatorName}`;
+    // 帰属は根拠がある場合だけ名乗る（REQ-G5）。空なら種別だけを出す。
+    const titleSuffix = generatorName ? ` - ${generatorName}` : '';
+    title.textContent = `${mediaType === 'video' ? 'Video' : 'Image'} Metadata${titleSuffix}`;
     const closeBtn = document.createElement('button');
     closeBtn.className = 'ai-meta-close-btn';
     closeBtn.textContent = '×';
@@ -1418,13 +2395,20 @@ async function createModal(metadata, imageUrl = null, options = {}) {
     const closeModal = () => {
         if (closePromise) return closePromise;
         closePromise = (async () => {
+            // 閉じる操作は待たせない。セクション状態は先に控え、保存は後追いにする
+            // （バッジが再表示されるまでの体感が storage の往復に引きずられるため）。
+            let states = {};
             try {
-                await sectionStateStore.mergeAndSave(collectSectionStates());
+                states = collectSectionStates();
+            } catch (error) {
+                states = {};
+            }
+            overlay.remove();
+            document.removeEventListener('keydown', handleEsc);
+            try {
+                await sectionStateStore.mergeAndSave(states);
             } catch (error) {
                 // 保存失敗時もModalの終了処理は継続する。
-            } finally {
-                overlay.remove();
-                document.removeEventListener('keydown', handleEsc);
             }
         })();
         return closePromise;
@@ -1488,24 +2472,53 @@ async function createModal(metadata, imageUrl = null, options = {}) {
         if (cursor < text.length) target.appendChild(document.createTextNode(text.substring(cursor)));
     };
 
-    const createTextArea = (text, dataFields, highlight = false, sectionEditable = true) => {
+    const createTextArea = (text, dataFields, highlight = false, sectionEditable = true, isRaw = false, maxText = null) => {
         const area = document.createElement('div');
         area.className = 'ai-meta-text-area';
-        const displayText = toDisplayText(text);
+        // 元データはそのまま保持し、描画だけを上限つきの形に整える。
+        // maxText はセクション全体の残り予算（子ブロックで共有する）。
+        const sourceText = toDisplayText(text);
+        const cap = Number.isFinite(maxText) ? Math.max(0, sourceText ? Math.min(maxText, SECTION_TEXT_RENDER_LIMIT) : 0) : SECTION_TEXT_RENDER_LIMIT;
+        const displayText = buildSectionDisplayText(sourceText, cap);
+        area.aiMetaSourceText = sourceText;
+        // 表示が元データより短い（切り詰め／トークン省略）場合、その本文を編集
+        // させると保存・コピーが欠けた文になる。上限が効いたセクションは
+        // 読み取り専用にし、コピーは常に元データを返す（PR前 項目3）。
+        const displayLossy = displayText !== sourceText;
+        if (isRaw) area.classList.add('ai-meta-text-area-raw');
         if (highlight && displayText) appendHighlightedText(area, displayText);
         else area.textContent = displayText || 'None';
         if (!displayText) area.classList.add('empty');
         if (Array.isArray(dataFields) && dataFields.length > 0) {
             area.setAttribute('data-field', dataFields.join(','));
         }
-        if (editingEnabled && sectionEditable) area.contentEditable = 'true';
+        if (editingEnabled && sectionEditable && !displayLossy) {
+            area.contentEditable = 'true';
+            // 利用者が本文を書き換えた場合だけ、コピーも編集後の本文に従う。
+            area.addEventListener('input', () => { area.aiMetaEdited = true; });
+        }
+        if (displayLossy) area.dataset.displayLimited = 'true';
         return area;
+    };
+
+    /**
+     * コピー用の本文。描画用に切り詰めた DOM ではなく、保持している元文字列を返す
+     * （文書2 3.3）。編集された場合だけ編集後の本文を使う。
+     * @param {HTMLElement} area
+     * @returns {string}
+     */
+    const readCopyText = area => {
+        if (!area) return '';
+        if (area.aiMetaEdited === true) return readAreaText(area);
+        return typeof area.aiMetaSourceText === 'string' ? area.aiMetaSourceText : readAreaText(area);
     };
 
     const renderSection = sectionModelItem => {
         const section = document.createElement('div');
         section.className = 'ai-meta-section';
         section.dataset.sectionId = sectionModelItem.id;
+        // 子ブロックが描画予算で省かれた場合でも、コピーは元テキストを返す。
+        const childAreas = [];
         const defaultOpen = getInitialSectionState(
             sectionModelItem.id,
             sectionModelItem.defaultOpen
@@ -1554,30 +2567,69 @@ async function createModal(metadata, imageUrl = null, options = {}) {
         copyBtn.setAttribute('data-tooltip', 'Copy to clipboard');
         copyBtn.addEventListener('click', event => {
             event.stopPropagation();
-            const areas = Array.from(section.querySelectorAll('.ai-meta-text-area'));
-            copyToClipboard(areas.map(readAreaText).join('\n'), copyBtn);
+            copyToClipboard(readSectionCopyText(), copyBtn);
         });
         sectionHeader.appendChild(copyBtn);
+
+        // コピー本文は DOM ではなく保持している元テキストから組み立てる。
+        // 描画予算で DOM を持たない子ブロックも全文がコピーされる（文書2 3.3）。
+        const readSectionCopyText = () => {
+            if (sectionModelItem.children && sectionModelItem.children.length > 0) {
+                return sectionModelItem.children.map((child, index) => {
+                    const area = childAreas[index];
+                    return area ? readCopyText(area) : toDisplayText(child.text);
+                }).join('\n');
+            }
+            const area = section.querySelector('.ai-meta-text-area');
+            return area ? readCopyText(area) : toDisplayText(sectionModelItem.text);
+        };
+        section.aiMetaCopyText = readSectionCopyText;
 
         const body = document.createElement('div');
         body.className = 'ai-meta-section-body';
         if (sectionModelItem.children && sectionModelItem.children.length > 0) {
+            // 子ブロックは 1 セクションぶんの予算を共有する。子ごとに上限を
+            // 当てると、子が多いセクションで合計が上限を超えてしまう。
+            let budgetLeft = SECTION_TEXT_RENDER_LIMIT;
+            let hiddenBlocks = 0;
             sectionModelItem.children.forEach(child => {
+                if (budgetLeft <= 0) {
+                    hiddenBlocks += 1;
+                    return;
+                }
                 const block = document.createElement('div');
                 block.className = 'ai-meta-char-block';
                 const childLabel = document.createElement('div');
                 childLabel.className = 'ai-meta-char-label';
                 childLabel.textContent = child.label;
                 block.appendChild(childLabel);
-                block.appendChild(createTextArea(child.text, child.dataFields, false, sectionModelItem.editable !== false));
+                const childArea = createTextArea(
+                    child.text,
+                    child.dataFields,
+                    false,
+                    sectionModelItem.editable !== false,
+                    sectionModelItem.kind === 'raw' || sectionModelItem.rawText === true,
+                    budgetLeft
+                );
+                budgetLeft -= childArea.textContent.length;
+                childAreas.push(childArea);
+                block.appendChild(childArea);
                 body.appendChild(block);
             });
+            if (hiddenBlocks > 0) {
+                const note = document.createElement('div');
+                note.className = 'ai-meta-text-area empty';
+                note.textContent = `[display limited: ${hiddenBlocks} block(s) not rendered — `
+                    + 'use Copy or Save to get the full text]';
+                body.appendChild(note);
+            }
         } else {
             body.appendChild(createTextArea(
                 sectionModelItem.text,
                 sectionModelItem.dataFields,
                 sectionModelItem.highlight,
-                sectionModelItem.editable !== false
+                sectionModelItem.editable !== false,
+                sectionModelItem.kind === 'raw' || sectionModelItem.rawText === true
             ));
         }
         section.appendChild(sectionHeader);
@@ -1661,6 +2713,13 @@ async function createModal(metadata, imageUrl = null, options = {}) {
         if (grid) content.appendChild(grid);
     }
 
+    let stealthBlock = null;
+    if (mediaType !== 'video' && typeof imageUrl === 'string' && imageUrl.length > 0) {
+        stealthBlock = createStealthSection(imageUrl, metadata);
+        // 押すまでは従来どおり本文の最下部。押した時点でセクション自身が先頭へ移る。
+        if (stealthBlock) content.appendChild(stealthBlock.section);
+    }
+
     const footer = document.createElement('div');
     footer.className = 'ai-meta-modal-footer';
     if (mediaType !== 'video' && modalSettings.advancedModeEnabled && modalSettings.enableExperimentalWriting && imageUrl) {
@@ -1686,9 +2745,12 @@ async function createModal(metadata, imageUrl = null, options = {}) {
                 );
                 const isOther = sectionId === 'genSettings' || sectionId === 'other' ||
                     dataFields.some(field => ['parameters_settings', 'other'].includes(field));
-                if (isPositive) payload.positive = readAreaText(area);
-                else if (isNegative) payload.negative = readAreaText(area);
-                else if (isOther) payload.other = readAreaText(area);
+                // 書き戻しもコピーと同じ規則で読む: 編集したセクションは編集後の
+                // 本文、上限で切り詰めた（読み取り専用の）セクションは元データ全文。
+                // DOM をそのまま読むと、切り詰め表示がそのまま書き戻されて欠ける。
+                if (isPositive) payload.positive = readCopyText(area);
+                else if (isNegative) payload.negative = readCopyText(area);
+                else if (isOther) payload.other = readCopyText(area);
             });
             const hasStealthData = metadata && Object.keys(metadata).some(key => key.startsWith('Stealth PNG Info'));
             const warning = hasStealthData ? '\n\n⚠ この画像にはアルファチャンネルに隠されたステルスメタデータが含まれています。\n保存後もステルスデータは残ります。' : '';
@@ -1709,6 +2771,29 @@ async function createModal(metadata, imageUrl = null, options = {}) {
         footer.appendChild(writeBtn);
     }
 
+    // ComfyUI のグラフをそのまま JSON ファイルとして保存する。
+    // 保存名は元の画像/動画ファイル名に合わせる（video でも同じ扱い）。
+    buildComfyJsonExports(metadata, imageUrl, undefined, options?.postId).forEach(descriptor => {
+        const jsonBtn = document.createElement('button');
+        jsonBtn.className = 'ai-meta-copy-all-btn ai-meta-json-download-btn';
+        jsonBtn.textContent = descriptor.label;
+        jsonBtn.dataset.filename = descriptor.filename;
+        jsonBtn.setAttribute('data-tooltip', `Save as ${descriptor.filename}`);
+        jsonBtn.onclick = async event => {
+            event.stopPropagation();
+            jsonBtn.disabled = true;
+            try {
+                saveTextFileWithDownloadAttribute(descriptor.text, descriptor.filename);
+                showNotification(`${descriptor.filename} saved`);
+            } catch (error) {
+                showNotification('Error: ' + error.message, 'error');
+            } finally {
+                jsonBtn.disabled = false;
+            }
+        };
+        footer.appendChild(jsonBtn);
+    });
+
     const copyAllBtn = document.createElement('button');
     copyAllBtn.className = 'ai-meta-copy-all-btn';
     copyAllBtn.textContent = 'Copy All Data';
@@ -1718,11 +2803,15 @@ async function createModal(metadata, imageUrl = null, options = {}) {
         const text = Array.from(content.querySelectorAll('.ai-meta-section:not(.ai-meta-grid)')).map(section => {
             const label = section.querySelector('.ai-meta-section-label');
             const areas = Array.from(section.querySelectorAll('.ai-meta-text-area'));
-            return `${label ? label.textContent : ''}:\n${areas.map(readAreaText).join('\n')}`;
+            const payload = typeof section.aiMetaCopyText === 'function'
+                ? section.aiMetaCopyText()
+                : areas.map(readCopyText).join('\n');
+            return `${label ? label.textContent : ''}:\n${payload}`;
         }).join('\n\n');
         copyToClipboard(text.trim(), copyAllBtn);
     };
     footer.appendChild(copyAllBtn);
+    if (stealthBlock) stealthBlock.mount(footer);
 
     modal.appendChild(header);
     modal.appendChild(content);
@@ -2390,6 +3479,9 @@ async function checkMetadataForElement(el) {
                 if (response?.metadataPartial === true || response?.metadata?.metadataPartial === true) {
                     return 'unresolved';
                 }
+                // 追補5 A': 画素 LSB の署名だけを確認できた PNG は、通常メタデータが
+                // 無くてもバッジを出す（全文抽出はモーダルでオンデマンド）。
+                if (response?.stealthCandidate === true) return 'resolved';
                 return hasMetadata ? 'resolved' : 'failure';
             }
             if (explicitState === 'confirmed-empty') {
@@ -2403,6 +3495,7 @@ async function checkMetadataForElement(el) {
         }
         if (response?.success === true && response.metadata && typeof response.metadata === 'object') {
             if (response.metadataPartial === true || response.metadata.metadataPartial === true) return 'unresolved';
+            if (response.stealthCandidate === true) return 'resolved';
             return Object.keys(response.metadata).length > 0 ? 'resolved' : 'confirmed-empty';
         }
         return 'failure';
@@ -2523,22 +3616,27 @@ function refreshVideoElement(element, reobserve = false) {
 function enqueueVideoAnalysis(element) {
     refreshVideoElement(element);
     const url = videoSelectedSources.get(element);
-    if (!url || videoAnalyzedSources.get(element) === url || !element.isConnected) return;
+    // 署名は再発行で変わるので、解析済み判定は投稿の同一性（md5）で行う。
+    if (!url || videoAnalyzedSources.get(element) === videoSourceKey(url) || !element.isConnected) return;
     pendingVideoAnalyses.set(element, { url });
     drainVideoAnalyses();
 }
 
 function drainVideoAnalyses() {
     for (const [element, entry] of pendingVideoAnalyses) {
-        if (!element.isConnected || videoSelectedSources.get(element) !== entry.url ||
-            videoAnalyzedSources.get(element) === entry.url) {
+        // 署名は再発行で変わる。開始前の再署名でキューを捨てないよう、
+        // 有効性も URL の同一性キーで判定する。
+        if (!element.isConnected ||
+            videoSourceKey(videoSelectedSources.get(element)) !== videoSourceKey(entry.url) ||
+            videoAnalyzedSources.get(element) === videoSourceKey(entry.url)) {
             pendingVideoAnalyses.delete(element);
         }
     }
     while (runningVideoAnalyses.size < VIDEO_ANALYSIS_MAX_CONCURRENT) {
         const candidates = Array.from(pendingVideoAnalyses.entries())
             .filter(([element, entry]) => !runningVideoAnalyses.has(element) && element.isConnected &&
-                videoSelectedSources.get(element) === entry.url && videoAnalyzedSources.get(element) !== entry.url)
+                videoSourceKey(videoSelectedSources.get(element)) === videoSourceKey(entry.url) &&
+                videoAnalyzedSources.get(element) !== videoSourceKey(entry.url))
             .sort(([a], [b]) => distanceFromViewportCenter(a) - distanceFromViewportCenter(b));
         if (candidates.length === 0) return;
         const [element, entry] = candidates[0];
@@ -2547,29 +3645,129 @@ function drainVideoAnalyses() {
     }
 }
 
+/**
+ * 動画の取得候補。アダプターが複数返す場合（サムネイルから拡張子が分からない等）は
+ * 失敗したときだけ次を試す。取得順は最大 3 件に制限する。
+ * @param {Element} element
+ * @param {string} url - 第一候補（videoSelectedSources の値）
+ * @returns {string[]}
+ */
+function videoAnalysisCandidates(element, url) {
+    const list = typeof getAdapterVideoCandidates === 'function'
+        ? getAdapterVideoCandidates(element)
+        : [];
+    const candidates = Array.isArray(list)
+        ? list.filter(value => typeof value === 'string' && value)
+        : [];
+    if (url && !candidates.includes(url)) candidates.unshift(url);
+    return candidates.slice(0, 3);
+}
+
+/**
+ * 動画解析の診断ログ（デバッグログ有効時のみ。既存の debugLog は既知フィールドしか
+ * 通さないため、コンソールへ直接出す）。
+ * @param {string} message
+ * @param {Object} detail
+ */
+function videoDebug(message, detail) {
+    try {
+        if (!window.settings || window.settings.debugMode !== true) return;
+        console.log(`[AI Meta Viewer] video ${message}`, detail || {});
+    } catch (error) {
+        // ログ失敗は解析に影響させない。
+    }
+}
+
+/**
+ * 動画 URL の同一性キー。署名クエリは再発行で変わるため、パスの md5 で比較する。
+ * md5 が取れない URL はクエリを落としたパスを使う。
+ * @param {string} value
+ * @returns {string}
+ */
+function videoSourceKey(value) {
+    const text = String(value || '');
+    if (!text) return '';
+    const md5 = text.match(/[0-9a-f]{32}/i);
+    if (md5) return md5[0].toLowerCase();
+    // クエリで動画が切り替わる URL（`/play.mp4?id=1`）があるため、クエリは
+    // 落とさない。再発行で変わる署名だけを取り除く。
+    let parsed;
+    try {
+        parsed = new URL(text);
+    } catch (error) {
+        return text;
+    }
+    // 署名と特定できる名前は値に関係なく落とす。
+    const signatureName = /^(?:expires?|policy|key-pair-id|signature|sig|hdnts|x-amz-.+|x-goog-.+|response-content-.+)$/i;
+    // 汎用名は動画を選ぶパラメータにも使われる。`key` / `token` / `hash` は
+    // 動画 ID として使われ得るので既定では残し、署名と確認できた名前だけを
+    // 落とす（有効期限の形・サイト固有の署名名）。
+    const ambiguousName = /^(?:e|exp|expiry|t|ts|time|timestamp|m|s|st|auth|auth_key|access_token)$/i;
+    const expiryValue = /^\d{10,13}$/;
+    const signatureValue = /^(?:[0-9a-f]{32,}|[A-Za-z0-9+/=_.~-]{24,})$/i;
+    for (const name of [...parsed.searchParams.keys()]) {
+        const value = parsed.searchParams.get(name) || '';
+        if (signatureName.test(name)) {
+            parsed.searchParams.delete(name);
+            continue;
+        }
+        if (!ambiguousName.test(name)) continue;
+        if (expiryValue.test(value) || signatureValue.test(value)) parsed.searchParams.delete(name);
+    }
+    parsed.hash = '';
+    return parsed.toString();
+}
+
 async function runVideoAnalysis(element, url) {
     if (!isExtensionContextValid()) return;
     const state = { url, cancelled: false };
     activeVideoAnalysisStates.set(element, state);
     runningVideoAnalyses.add(element);
+    const candidates = videoAnalysisCandidates(element, url);
+    videoDebug('analysis start', { tag: element.tagName, candidates: candidates.length });
     try {
-        const response = await sendMessageToBrave({ action: 'fetchVideoMetadata', videoUrl: url });
-        if (state.cancelled || activeVideoAnalysisStates.get(element) !== state ||
-            !element.isConnected || getVideoMetadataSource(element) !== url) return;
-
-        const hasMetadata = response?.success === true && response.metadata &&
-            typeof response.metadata === 'object' && Object.keys(response.metadata).length > 0;
-        if (response?.analysisState === 'resolved' && hasMetadata) {
-            if (addBadgeToElement(element, response.metadata, url, { mediaType: 'video' })) {
-                videoAnalyzedSources.set(element, url);
+        for (const [candidateIndex, candidate] of candidates.entries()) {
+            const response = await sendMessageToBrave({ action: 'fetchVideoMetadata', videoUrl: candidate });
+            const currentSource = getVideoMetadataSource(element);
+            const sourceSame = videoSourceKey(currentSource) === videoSourceKey(url);
+            if (state.cancelled || activeVideoAnalysisStates.get(element) !== state ||
+                !element.isConnected || !sourceSame) {
+                videoDebug('analysis skipped', {
+                    cancelled: state.cancelled,
+                    sameState: activeVideoAnalysisStates.get(element) === state,
+                    connected: element.isConnected,
+                    sourceSame,
+                });
+                return;
             }
-        } else if (response?.analysisState === 'confirmed-empty' && response.success === true) {
-            videoAnalyzedSources.set(element, url);
-            if (processedImages.get(element)?.badge?._mediaType === 'video') removeBadge(element);
-        } else {
-            logContentAnalysisFailure(response && typeof response === 'object'
-                ? { ...response, success: false, analysisState: response?.analysisState || 'unresolved' }
-                : { success: false, analysisState: 'unresolved', diagnostics: { category: 'response-contract', phase: 'content' } });
+
+            const hasMetadata = response?.success === true && response.metadata &&
+                typeof response.metadata === 'object' && Object.keys(response.metadata).length > 0;
+            if (response?.analysisState === 'resolved' && hasMetadata) {
+                videoDebug('analysis resolved', { keys: Object.keys(response.metadata).length });
+                if (addBadgeToElement(element, response.metadata, candidate, { mediaType: 'video' })) {
+                    videoAnalyzedSources.set(element, videoSourceKey(url));
+                }
+                return;
+            }
+            if (response?.analysisState === 'confirmed-empty' && response.success === true) {
+                // ファイルは存在する（メタデータが無いだけ）。別候補は試さない。
+                videoDebug('analysis empty', { attempt: candidateIndex + 1 });
+                videoAnalyzedSources.set(element, videoSourceKey(url));
+                if (processedImages.get(element)?.badge?._mediaType === 'video') removeBadge(element);
+                return;
+            }
+            // 取得失敗（404 等）のときだけ次の候補へ進む。
+            if (candidateIndex === candidates.length - 1) {
+                videoDebug('analysis failed', {
+                    analysisState: response?.analysisState || null,
+                    success: response?.success === true,
+                    reason: typeof response?.reason === 'string' ? response.reason : null,
+                });
+                logContentAnalysisFailure(response && typeof response === 'object'
+                    ? { ...response, success: false, analysisState: response?.analysisState || 'unresolved' }
+                    : { success: false, analysisState: 'unresolved', diagnostics: { category: 'response-contract', phase: 'content' } });
+            }
         }
     } catch (error) {
         if (!isTransientExtensionContextError(error)) {
@@ -2710,8 +3908,26 @@ window.createModal = createModal;
 window.createDownloaderModal = createDownloaderModal;
 window.detectGenerator = detectGenerator;
 window.buildSections = buildSections;
+window.attributionLabel = attributionLabel;
 window.buildGrid = buildGrid;
+// 文書2 の描画上限。値を1か所に定義し、テストから参照できる形にする。
+window.AI_META_RENDER_LIMITS = Object.freeze({
+    sectionText: SECTION_TEXT_RENDER_LIMIT,
+    longToken: LONG_TOKEN_RENDER_LIMIT,
+    longTokenHead: LONG_TOKEN_HEAD,
+    longTokenTail: LONG_TOKEN_TAIL,
+});
+window.buildSectionDisplayText = buildSectionDisplayText;
+window.limitSectionText = limitSectionText;
+window.elideLongTokens = elideLongTokens;
+window.buildComfyJsonExports = buildComfyJsonExports;
+window.exportFileStem = exportFileStem;
+window.describeExportSite = describeExportSite;
+window.saveTextFileWithDownloadAttribute = saveTextFileWithDownloadAttribute;
+window.createStealthSection = createStealthSection;
 window.observeVideoMetadata = observeVideoMetadata;
+window.observeVideoCandidate = observeVideoCandidate;
+window.enqueueVideoAnalysis = enqueueVideoAnalysis;
 window.observeGenericSafetensorsLinks = observeGenericSafetensorsLinks;
 window.handleDirectImageView = handleDirectImageView;
 window.checkMetadataForElement = checkMetadataForElement;

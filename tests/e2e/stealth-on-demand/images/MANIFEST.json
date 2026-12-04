@@ -1,0 +1,307 @@
+{
+  "purpose": "Manual E2E image set for the on-demand Stealth LSB check (docs/stealth-on-demand-e2e.md §2).",
+  "generatedBy": "node tests/e2e/stealth-on-demand/build.cjs",
+  "size": "640x640",
+  "images": [
+    {
+      "file": "01-stealth-alpha-with-metadata.png",
+      "role": "stealth + 通常メタデータ（Alpha 担体）",
+      "bytes": 19483,
+      "sha256": "fc022ed94a5ff9f1fde7bdc6cca31c1b93b9bbcc25c39e0196e087e79b059cfd",
+      "ihdr": {
+        "width": 640,
+        "height": 640,
+        "bitDepth": 8,
+        "colorType": 6,
+        "stealthEligible": true
+      },
+      "normalMetadataKeys": [
+        "parameters",
+        "Software"
+      ],
+      "stealthInNormalScan": null,
+      "forcedStealth": {
+        "key": "Stealth PNG Info (Alpha)",
+        "mode": "Alpha",
+        "compressed": false,
+        "value": "{\"prompt\":\"e2e alpha payload\",\"steps\":28}"
+      },
+      "ui": {
+        "stealthSection": "shown",
+        "press": "payload: Stealth PNG Info (Alpha) · {\"prompt\":\"e2e alpha payload\",\"steps\":28}"
+      },
+      "expect": {
+        "normalMetadataKeys": [
+          "parameters",
+          "Software"
+        ],
+        "stealthInNormalScan": false,
+        "eligible": true,
+        "stealthSection": "shown",
+        "press": "payload: Stealth PNG Info (Alpha) · {\"prompt\":\"e2e alpha payload\",\"steps\":28}",
+        "forced": "payload"
+      },
+      "comfy": null,
+      "problems": []
+    },
+    {
+      "file": "02-normal-metadata-no-stealth.png",
+      "role": "通常メタデータのみ（ペイロード無し, RGB8 担体）",
+      "bytes": 15293,
+      "sha256": "8aa6c56cc7d87069ea478b2049586207b5bbcced01f70574c587a491ecbfe474",
+      "ihdr": {
+        "width": 640,
+        "height": 640,
+        "bitDepth": 8,
+        "colorType": 2,
+        "stealthEligible": true
+      },
+      "normalMetadataKeys": [
+        "parameters"
+      ],
+      "stealthInNormalScan": null,
+      "forcedStealth": null,
+      "ui": {
+        "stealthSection": "shown",
+        "press": "No stealth payload found in the pixel LSBs."
+      },
+      "expect": {
+        "normalMetadataKeys": [
+          "parameters"
+        ],
+        "stealthInNormalScan": false,
+        "eligible": true,
+        "stealthSection": "shown",
+        "press": "No stealth payload found in the pixel LSBs.",
+        "forced": null
+      },
+      "comfy": null,
+      "problems": []
+    },
+    {
+      "file": "03-no-metadata-alpha.png",
+      "role": "メタデータ無し（α, ペイロード無し）",
+      "bytes": 18635,
+      "sha256": "3e143a3e9fbbf7385ffb7abc3410d4f2ef72574c585124e580408d69b5d452cf",
+      "ihdr": {
+        "width": 640,
+        "height": 640,
+        "bitDepth": 8,
+        "colorType": 6,
+        "stealthEligible": true
+      },
+      "normalMetadataKeys": [],
+      "stealthInNormalScan": null,
+      "forcedStealth": null,
+      "ui": {
+        "stealthSection": "hidden: no display signal",
+        "press": "n/a"
+      },
+      "expect": {
+        "normalMetadataKeys": [],
+        "stealthInNormalScan": false,
+        "eligible": true,
+        "stealthSection": "hidden: no display signal",
+        "press": "n/a",
+        "forced": null
+      },
+      "comfy": null,
+      "problems": []
+    },
+    {
+      "file": "04-comfyui-api-prompt.png",
+      "role": "ComfyUI 発端（API prompt: JPS 連結 + Efficient Loader + LoRA Stacker）",
+      "bytes": 16932,
+      "sha256": "2a65987415e050d6e5e5e58f107d9ef5cafeae45315432d3b70a469fec452d67",
+      "ihdr": {
+        "width": 640,
+        "height": 640,
+        "bitDepth": 8,
+        "colorType": 2,
+        "stealthEligible": true
+      },
+      "normalMetadataKeys": [
+        "prompt"
+      ],
+      "stealthInNormalScan": null,
+      "forcedStealth": null,
+      "ui": {
+        "stealthSection": "shown",
+        "press": "No stealth payload found in the pixel LSBs."
+      },
+      "expect": {
+        "normalMetadataKeys": [
+          "prompt"
+        ],
+        "stealthInNormalScan": false,
+        "eligible": true,
+        "stealthSection": "shown",
+        "press": "No stealth payload found in the pixel LSBs.",
+        "forced": null,
+        "comfy": {
+          "positive": [
+            "masterpiece, best quality, 1girl, solo, soft lighting"
+          ],
+          "negative": [
+            "bad quality, worst quality"
+          ],
+          "loras": [
+            "style.safetensors (0.7)"
+          ]
+        }
+      },
+      "comfy": {
+        "positive": [
+          "masterpiece, best quality, 1girl, solo, soft lighting"
+        ],
+        "negative": [
+          "bad quality, worst quality"
+        ],
+        "loras": [
+          "style.safetensors (0.7)"
+        ],
+        "unconnected": []
+      },
+      "problems": []
+    },
+    {
+      "file": "05-stealth-only-alpha.png",
+      "role": "Stealth のみ（通常メタデータ無し → 通常スキャンで検出済み）",
+      "bytes": 19287,
+      "sha256": "2064c4a5f6f48acfe9996dd9e0c2c0deaf112ef2939c6d6e7950e913156052f9",
+      "ihdr": {
+        "width": 640,
+        "height": 640,
+        "bitDepth": 8,
+        "colorType": 6,
+        "stealthEligible": true
+      },
+      "normalMetadataKeys": [
+        "Stealth PNG Info (Alpha)"
+      ],
+      "stealthInNormalScan": "Stealth PNG Info (Alpha)",
+      "forcedStealth": {
+        "key": "Stealth PNG Info (Alpha)",
+        "mode": "Alpha",
+        "compressed": false,
+        "value": "{\"prompt\":\"e2e alpha payload\",\"steps\":28}"
+      },
+      "ui": {
+        "stealthSection": "hidden: already detected",
+        "press": "n/a"
+      },
+      "expect": {
+        "normalMetadataKeys": [
+          "Stealth PNG Info (Alpha)"
+        ],
+        "stealthInNormalScan": true,
+        "eligible": true,
+        "stealthSection": "hidden: already detected",
+        "press": "n/a",
+        "forced": "payload",
+        "forcedValue": "{\"prompt\":\"e2e alpha payload\",\"steps\":28}"
+      },
+      "comfy": null,
+      "problems": []
+    },
+    {
+      "file": "06-gray8-not-eligible.png",
+      "role": "非対象レイアウト（Grayscale 8bit）",
+      "bytes": 9845,
+      "sha256": "6a306fa8a5e4d5bc1b37be562ae89624ce08a41e24adce80599f746191dc67eb",
+      "ihdr": {
+        "width": 640,
+        "height": 640,
+        "bitDepth": 8,
+        "colorType": 0,
+        "stealthEligible": false
+      },
+      "normalMetadataKeys": [],
+      "stealthInNormalScan": null,
+      "forcedStealth": null,
+      "ui": {
+        "stealthSection": "hidden: not eligible",
+        "press": "n/a"
+      },
+      "expect": {
+        "normalMetadataKeys": [],
+        "stealthInNormalScan": false,
+        "eligible": false,
+        "stealthSection": "hidden: not eligible",
+        "press": "n/a",
+        "forced": null
+      },
+      "comfy": null,
+      "problems": []
+    },
+    {
+      "file": "07-rgb16-not-eligible.png",
+      "role": "非対象レイアウト（RGB 16bit, RGB モードの対象外）",
+      "bytes": 22667,
+      "sha256": "8ddb685e3ae2f71128d027ecbd47d24effa2e9ac182c50b522ca98e0421adb46",
+      "ihdr": {
+        "width": 640,
+        "height": 640,
+        "bitDepth": 16,
+        "colorType": 2,
+        "stealthEligible": false
+      },
+      "normalMetadataKeys": [],
+      "stealthInNormalScan": null,
+      "forcedStealth": null,
+      "ui": {
+        "stealthSection": "hidden: not eligible",
+        "press": "n/a"
+      },
+      "expect": {
+        "normalMetadataKeys": [],
+        "stealthInNormalScan": false,
+        "eligible": false,
+        "stealthSection": "hidden: not eligible",
+        "press": "n/a",
+        "forced": null
+      },
+      "comfy": null,
+      "problems": []
+    },
+    {
+      "file": "08-stealth-rgb-with-metadata.png",
+      "role": "stealth + 通常メタデータ（RGB 担体）",
+      "bytes": 15520,
+      "sha256": "fd8a85d57af214c5bf377f5739bd6437eec67461af5a38ca15d8eb1dad546a16",
+      "ihdr": {
+        "width": 640,
+        "height": 640,
+        "bitDepth": 8,
+        "colorType": 2,
+        "stealthEligible": true
+      },
+      "normalMetadataKeys": [
+        "parameters"
+      ],
+      "stealthInNormalScan": null,
+      "forcedStealth": {
+        "key": "Stealth PNG Info (RGB)",
+        "mode": "RGB",
+        "compressed": false,
+        "value": "{\"prompt\":\"e2e rgb payload\"}"
+      },
+      "ui": {
+        "stealthSection": "shown",
+        "press": "payload: Stealth PNG Info (RGB) · {\"prompt\":\"e2e rgb payload\"}"
+      },
+      "expect": {
+        "normalMetadataKeys": [
+          "parameters"
+        ],
+        "stealthInNormalScan": false,
+        "eligible": true,
+        "stealthSection": "shown",
+        "press": "payload: Stealth PNG Info (RGB) · {\"prompt\":\"e2e rgb payload\"}",
+        "forced": "payload"
+      },
+      "comfy": null,
+      "problems": []
+    }
+  ]
+}

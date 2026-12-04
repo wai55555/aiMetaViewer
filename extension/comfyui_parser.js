@@ -2,26 +2,258 @@
 (function (root) {
     'use strict';
 
-    if (root.__aiMetaViewerAbortUiModule === true) {
-        throw new Error('AI Meta Viewer UI module aborted by navigation guard');
-    }
+    // Abort silently: this file is injected by the service worker, and a throw
+    // from an injected file cannot be caught by the extension — it always lands
+    // in the page console as an uncaught error. Not defining ComfyUIParser is
+    // the whole point of the guard, so returning is enough.
+    if (root.__aiMetaViewerAbortUiModule === true) return;
 
     const MAX_NODES = 10000;
     const OUTPUT_TYPE = /^(?:SaveImage|PreviewImage|SaveAnimated|VideoCombine|VHS_VideoCombine|SaveVideo|SaveGif)/i;
     const TEXT_TYPE = /(?:CLIPTextEncode|TextEncode)/i;
     const SAMPLER_TYPE = /(?:KSampler|SamplerCustom)/i;
     const MODEL_TYPE = /(?:CheckpointLoader|UNETLoader|DiffusionModelLoader)/i;
+    // ガイダー鎖を持つグラフか（D1 のゲート）。BasicGuider 等のコアノードを含む。
+    const GUIDER_CHAIN_TYPE = /(?:Guider|MiniMaxH3Director)/i;
     const LORA_TYPE = /LoraLoader/i;
     const MAX_GRAPH_WORK = 100000;
     const MAX_GRAPH_LINKS = 20000;
     const MAX_SUMMARY_ITEMS = 200;
     const MAX_SUMMARY_OUTPUTS = 100;
 
+    //
+    // Text resolver table (skeleton).
+    //
+    // Only node semantics that have been verified are listed here. A node type
+    // that is missing from the table produces no prompt text at all: the
+    // resolver never guesses by position, so a half-understood custom node
+    // cannot invent a prompt (or swap positive and negative).
+    //
+    // Entry shape:
+    //   fields          ordered input names that carry prompt text (literal or link)
+    //   join            separator used when more than one field resolves (default '\n')
+    //   prefer          take the first non-empty field only (wildcards)
+    //   role            'carrier' (default) or 'concat'
+    //   parts           explicit concat inputs, or partsPattern + sort ('numeric'|'alpha')
+    //   delimiterField  concat separator input name (default 'delimiter')
+    //   delimiterMode   'named' maps none/space/comma/newline, otherwise literal
+    //   defaultDelimiter used when the delimiter input is absent/empty
+    //   widgets         optional widgets_values order for UI-format (workflow) graphs
+    //   outputs / negativeFields  reserved for later stages
+    //
+    const TEXT_RESOLVERS = new Map();
+
+    function normalizeResolverType(type) {
+        return String(type == null ? '' : type).trim().toLowerCase();
+    }
+
+    function registerTextResolver(type, spec) {
+        const key = normalizeResolverType(type);
+        if (!key || !spec || typeof spec !== 'object') return false;
+        const fields = Array.isArray(spec.fields)
+            ? spec.fields.filter(field => typeof field === 'string' && field.trim())
+            : [];
+        const partsPattern = typeof spec.partsPattern === 'string' ? spec.partsPattern : '';
+        const role = spec.role === 'concat' ? 'concat' : 'carrier';
+        if (role === 'concat') {
+            if (!Array.isArray(spec.parts) && !partsPattern) return false;
+        } else if (fields.length === 0) {
+            return false;
+        }
+        const entry = {
+            role,
+            fields: fields.slice(),
+            join: typeof spec.join === 'string' ? spec.join : '\n',
+        };
+        if (Array.isArray(spec.parts) && spec.parts.length > 0) {
+            entry.parts = spec.parts.filter(part => typeof part === 'string' && part.trim());
+        }
+        if (partsPattern) entry.partsPattern = partsPattern;
+        if (spec.sort === 'numeric' || spec.sort === 'alpha') entry.sort = spec.sort;
+        if (spec.prefer === true) entry.prefer = true;
+        if (typeof spec.delimiterField === 'string' && spec.delimiterField.trim()) {
+            entry.delimiterField = spec.delimiterField;
+        }
+        if (spec.delimiterMode === 'named') entry.delimiterMode = 'named';
+        if (typeof spec.defaultDelimiter === 'string') entry.defaultDelimiter = spec.defaultDelimiter;
+        if (Array.isArray(spec.widgets) && spec.widgets.length > 0) {
+            entry.widgets = spec.widgets.filter(field => typeof field === 'string' && field.trim());
+        }
+        if (Array.isArray(spec.negativeFields) && spec.negativeFields.length > 0) {
+            entry.negativeFields = spec.negativeFields.slice();
+        }
+        if (Array.isArray(spec.outputs) && spec.outputs.length > 0) {
+            entry.outputs = spec.outputs.slice();
+        }
+        TEXT_RESOLVERS.set(key, entry);
+        return true;
+    }
+
+    function textResolverFor(type) {
+        return TEXT_RESOLVERS.get(normalizeResolverType(type)) || null;
+    }
+
+    function resetTextResolvers() {
+        TEXT_RESOLVERS.clear();
+        BUILTIN_TEXT_RESOLVERS.forEach(spec => registerTextResolver(spec.type, spec));
+    }
+
+    // Verified core text encoders. Custom-node packs are intentionally absent
+    // until their semantics are confirmed against their source.
+    const BUILTIN_TEXT_RESOLVERS = [
+        // --- encoders (role comes from the consumer) -----------------------
+        { type: 'CLIPTextEncode', fields: ['text'], widgets: ['text'] },
+        { type: 'CLIPTextEncodeSDXL', fields: ['text_g', 'text_l'], widgets: ['width', 'height', 'crop_w', 'crop_h', 'target_width', 'target_height', 'text_g', 'text_l'] },
+        { type: 'CLIPTextEncodeSDXLRefiner', fields: ['text'], widgets: ['ascore', 'width', 'height', 'text'] },
+        { type: 'CLIPTextEncodeFlux', fields: ['clip_l', 't5xxl'], widgets: ['clip_l', 't5xxl', 'guidance'] },
+        { type: 'CLIPTextEncodeSD3', fields: ['clip_l', 'clip_g', 't5xxl'], widgets: ['clip_l', 'clip_g', 't5xxl', 'empty_padding'] },
+        { type: 'CLIPTextEncodePixArtAlpha', fields: ['text'] },
+        { type: 'CLIPTextEncodeHunyuanDiT', fields: ['bert', 'mt5xl'], widgets: ['bert', 'mt5xl'] },
+        // class_type strings, not Python class names: Inspire appends
+        // " //Inspire" and essentials registers the SDXL encoder as
+        // "CLIPTextEncodeSDXL+".
+        { type: 'CLIPTextEncodeWithWeight //Inspire', fields: ['text'] },
+        { type: 'CLIPTextEncodeSDXL+', fields: ['text'] },
+        { type: 'smZ CLIPTextEncode', fields: ['text', 'text_g', 'text_l'] },
+        { type: 'Text to Conditioning', fields: ['text'] },
+        { type: 'CLIPTextEncode (NSP)', fields: ['text'] },
+
+        // --- plain STRING holders -----------------------------------------
+        { type: 'PrimitiveString', fields: ['value'] },
+        { type: 'PrimitiveStringMultiline', fields: ['value'] },
+        { type: 'Text Prompt (JPS)', fields: ['text'] },
+        { type: 'Text Multiline', fields: ['text'] },
+        { type: 'StringConstant', fields: ['string'] },
+        { type: 'StringConstantMultiline', fields: ['string'] },
+        { type: 'DF_Text', fields: ['Text'] },
+        { type: 'DF_Text_Box', fields: ['Text'] },
+        { type: 'Power Prompt (rgthree)', fields: ['prompt'] },
+        { type: 'Power Prompt - Simple (rgthree)', fields: ['prompt'] },
+        { type: 'SDXL Power Prompt - Positive (rgthree)', fields: ['prompt_g', 'prompt_l'] },
+        { type: 'SDXL Power Prompt - Simple / Negative (rgthree)', fields: ['prompt_g', 'prompt_l'] },
+        { type: 'PromptBuilder //Inspire', fields: ['text'] },
+        { type: 'TextEncodeForSamplerParams', fields: ['text'] },
+
+        // --- wildcard: the expanded text is what actually got encoded ----
+        { type: 'ImpactWildcardProcessor', fields: ['populated_text', 'wildcard_text'], prefer: true },
+        { type: 'ImpactWildcardEncode', fields: ['populated_text', 'wildcard_text'], prefer: true },
+        { type: 'WildcardEncode //Inspire', fields: ['populated_text', 'wildcard_text'], prefer: true },
+
+        // --- concatenation (deterministic, declaration order) ------------
+        { type: 'Text Concatenate (JPS)', role: 'concat', parts: ['text1', 'text2', 'text3', 'text4', 'text5'], delimiterField: 'delimiter', delimiterMode: 'named' },
+        { type: 'StringConcatenate', role: 'concat', parts: ['string_a', 'string_b'], delimiterField: 'delimiter', defaultDelimiter: '' },
+        { type: 'JoinStrings', role: 'concat', parts: ['string1', 'string2'], delimiterField: 'delimiter', defaultDelimiter: ' ' },
+        { type: 'JoinStringMulti', role: 'concat', partsPattern: '^string_\\d+$', sort: 'numeric', delimiterField: 'delimiter', defaultDelimiter: ' ' },
+        { type: 'Text Concatenate', role: 'concat', partsPattern: '^text_[a-z]$', sort: 'alpha', delimiterField: 'delimiter', defaultDelimiter: ', ' },
+        { type: 'SDPromptMerger', fields: ['text_g', 'text_l'], join: '\n' },
+
+        // --- director (MiniMaxH3) ----------------------------------------
+        // プロンプトは Director ノードが持ち、Guide → BasicGuider →
+        // SamplerCustomAdvanced の条件付け鎖でサンプラーへ届く（D1）。
+        { type: 'MiniMaxH3Director', fields: ['prompt'], widgets: ['prompt'] },
+        { type: 'MiniMaxH3DirectorGuide', fields: ['prompt'], widgets: ['prompt'] },
+    ];
+    BUILTIN_TEXT_RESOLVERS.forEach(spec => registerTextResolver(spec.type, spec));
+
+    // Python's json.dumps writes bare NaN/Infinity, which JSON.parse rejects.
+    // ComfyUI API prompts contain them whenever a widget evaluates to NaN
+    // (MathExpression, Random Number, ...), so the whole graph would otherwise
+    // be dropped. Replace those tokens with null, but only outside strings.
+    const NON_FINITE_TOKEN = /^(?:-?Infinity|NaN)/;
+    const IDENT_CHAR = /[\w$.]/;
+
+    function relaxNonFiniteJson(text) {
+        if (!text.includes('NaN') && !text.includes('Infinity')) return text;
+        let out = '';
+        let inString = false;
+        let escaped = false;
+        let index = 0;
+        while (index < text.length) {
+            const char = text[index];
+            if (inString) {
+                out += char;
+                if (escaped) escaped = false;
+                else if (char === '\\') escaped = true;
+                else if (char === '"') inString = false;
+                index += 1;
+                continue;
+            }
+            if (char === '"') {
+                inString = true;
+                out += char;
+                index += 1;
+                continue;
+            }
+            const token = NON_FINITE_TOKEN.exec(text.slice(index, index + 10));
+            const previous = index > 0 ? text[index - 1] : '';
+            const next = text[index + (token ? token[0].length : 0)] || '';
+            if (token && !IDENT_CHAR.test(previous) && !IDENT_CHAR.test(next)) {
+                out += 'null';
+                index += token[0].length;
+                continue;
+            }
+            out += char;
+            index += 1;
+        }
+        return out;
+    }
+
     function parseJson(value) {
         if (typeof value !== 'string') return value;
         const text = value.trim();
         if (!text || (text[0] !== '{' && text[0] !== '[')) return null;
+        try { return JSON.parse(quoteUnsafeIntegers(relaxNonFiniteJson(text))); } catch (_) { /* fall through */ }
         try { return JSON.parse(text); } catch (_) { return null; }
+    }
+
+    // Seed などの 64bit 整数は JSON.parse の Number 変換で精度を落とす
+    // （9007199254740993 -> 9007199254740992）。文字列内を避けて安全整数を
+    // 超える整数リテラルだけを引用符で包み、値の桁をそのまま残す。
+    const NUMBER_TOKEN = /^-?\d+(?:\.\d+)?(?:[eE][-+]?\d+)?/;
+
+    function quoteUnsafeIntegers(text) {
+        if (!/\d{16}/.test(text)) return text;
+        let out = '';
+        let inString = false;
+        let escaped = false;
+        let index = 0;
+        while (index < text.length) {
+            const char = text[index];
+            if (inString) {
+                out += char;
+                if (escaped) escaped = false;
+                else if (char === '\\') escaped = true;
+                else if (char === '"') inString = false;
+                index += 1;
+                continue;
+            }
+            if (char === '"') {
+                inString = true;
+                out += char;
+                index += 1;
+                continue;
+            }
+            if (char === '-' || (char >= '0' && char <= '9')) {
+                // 小数部・指数部まで含めて 1 つの数値として読む。整数部だけを
+                // 見て引用符を挿すと、長い小数部を持つ値を壊して JSON 全体が
+                // 解析できなくなる。
+                const token = NUMBER_TOKEN.exec(text.slice(index));
+                if (token) {
+                    const literal = token[0];
+                    const isInteger = !/[.eE]/.test(literal);
+                    if (isInteger && !Number.isSafeInteger(Number(literal))) {
+                        out += `"${literal}"`;
+                    } else {
+                        out += literal;
+                    }
+                    index += literal.length;
+                    continue;
+                }
+            }
+            out += char;
+            index += 1;
+        }
+        return out;
     }
 
     function display(value) {
@@ -29,6 +261,19 @@
         if (typeof value === 'string') return value.trim();
         if (typeof value === 'number' || typeof value === 'boolean') return String(value);
         return '';
+    }
+
+    /**
+     * 値が JSON 等の構造物として始まっているか（パースはしない）。
+     * 巨大な workflow を抱えたまま形だけを見るための軽い判定。
+     * @param {*} value
+     * @returns {boolean}
+     */
+    function looksStructured(value) {
+        if (value && typeof value === 'object') return true;
+        if (typeof value !== 'string') return false;
+        const head = value.trimStart()[0];
+        return head === '{' || head === '[';
     }
 
     function nodeType(node) {
@@ -39,7 +284,24 @@
         const values = Array.isArray(node?.widgets_values) ? node.widgets_values : [];
         const type = nodeType(node);
         let names = [];
-        if (/^CheckpointLoaderSimple$/i.test(type)) names = ['ckpt_name'];
+        const resolver = textResolverFor(type);
+        if (resolver && Array.isArray(resolver.widgets)) names = resolver.widgets;
+        else if (/^CheckpointLoaderSimple$/i.test(type)) names = ['ckpt_name'];
+        // Widget order as declared by the node packs (INPUT_TYPES order):
+        // efficiency-nodes `TSC_EfficientLoader` and Easy-Use `fullLoader`.
+        // UI workflows keep the literal positive/negative here, not in `inputs`.
+        else if (/^Efficient Loader$/i.test(type)) names = [
+            'ckpt_name', 'vae_name', 'clip_skip', 'lora_name', 'lora_model_strength',
+            'lora_clip_strength', 'positive', 'negative', 'token_normalization',
+            'weight_interpretation', 'empty_latent_width', 'empty_latent_height', 'batch_size',
+        ];
+        else if (/^easy fullLoader$/i.test(type)) names = [
+            'ckpt_name', 'config_name', 'vae_name', 'clip_skip', 'lora_name',
+            'lora_model_strength', 'lora_clip_strength', 'resolution', 'empty_latent_width',
+            'empty_latent_height', 'positive', 'positive_token_normalization',
+            'positive_weight_interpretation', 'negative', 'negative_token_normalization',
+            'negative_weight_interpretation', 'batch_size', 'a1111_prompt_style',
+        ];
         else if (/^(?:UNETLoader|DiffusionModelLoader)$/i.test(type)) names = ['unet_name'];
         else if (/LoraLoaderModelOnly/i.test(type)) names = ['lora_name', 'strength_model'];
         else if (/LoraLoader/i.test(type)) names = ['lora_name', 'strength_model', 'strength_clip'];
@@ -83,6 +345,10 @@
         let graphLinkCount = 0;
         for (const raw of sourceNodes) {
             if (!raw || typeof raw !== 'object') continue;
+            // UI-format graphs mark muted (2) and bypassed (4) nodes. They did
+            // not run, so their widgets must not supply prompts or LoRAs.
+            const mode = Number(raw.mode);
+            if (mode === 2 || mode === 4) continue;
             const id = String(raw.id ?? raw.node_id ?? '');
             if (!id || nodes.has(id)) continue;
             const rawInputs = Object.create(null);
@@ -96,7 +362,18 @@
                 }
             }
             Object.assign(rawInputs, widgetValuesFor(raw));
-            const node = { id, raw, type: nodeType(raw), title: String(raw.title || raw.properties?.['Node name'] || nodeType(raw)), inputs: rawInputs };
+            const type = nodeType(raw);
+            const node = {
+                id,
+                raw,
+                type,
+                title: String(raw.title || raw.properties?.['Node name'] || type),
+                inputs: rawInputs,
+                // Resolved once per node: the table is static for the duration
+                // of a summarize() call, and this keeps the hot path off
+                // repeated trim/lowercase work.
+                resolver: TEXT_RESOLVERS.get(normalizeResolverType(type)) || null,
+            };
             nodes.set(id, node);
             inbound.set(id, []);
         }
@@ -169,6 +446,118 @@
         return '';
     }
 
+    // Primitive value nodes (PrimitiveInt/Float/String, ...) keep their payload
+    // in widgets_values or in a plain scalar input. Reading it is what makes a
+    // linked seed/steps value visible instead of vanishing with the link.
+    const SCALAR_INPUT_KEYS = ['value', 'seed', 'int', 'number', 'noise_seed'];
+    const MAX_SCALAR_LINK_DEPTH = 8;
+
+    function scalarFromInputs(inputs) {
+        if (!inputs || typeof inputs !== 'object') return '';
+        for (const key of SCALAR_INPUT_KEYS) {
+            if (!Object.prototype.hasOwnProperty.call(inputs, key)) continue;
+            const raw = inputs[key];
+            if (Array.isArray(raw)) continue;
+            const text = display(raw);
+            if (text) return text;
+        }
+        return '';
+    }
+
+    // 値ノードの探索は、合流の多いグラフで経路ごとに繰り返され得る。
+    // 共有の作業予算とメモ（出力スロット・残り深さ単位）で頭打ちにする。
+    const MAX_SCALAR_WORK = 2000;
+
+    function createScalarState() {
+        return { memo: new Map(), work: { remaining: MAX_SCALAR_WORK } };
+    }
+
+    function scalarStateFor(graph) {
+        if (!graph.__aiMetaScalarState) {
+            Object.defineProperty(graph, '__aiMetaScalarState', {
+                value: createScalarState(),
+                enumerable: false,
+                configurable: true,
+            });
+        }
+        return graph.__aiMetaScalarState;
+    }
+
+    function scalarFromNode(graph, originId, outputSlot, depth, state) {
+        if (!graph || depth >= MAX_SCALAR_LINK_DEPTH) return '';
+        if (state.work.remaining <= 0) return '';
+        const node = graph.nodes.get(String(originId));
+        if (!node) return '';
+        // 出力スロットと残り深さが違えば探索範囲も違う。同じ条件の結果だけ再利用する。
+        const memoKey = `${node.id}\0${outputSlot == null ? '*' : String(outputSlot)}\0${MAX_SCALAR_LINK_DEPTH - depth}`;
+        if (state.memo.has(memoKey)) return state.memo.get(memoKey);
+        state.work.remaining -= 1;
+        let text = '';
+        const direct = scalarFromInputs(node.inputs);
+        if (direct) {
+            text = direct;
+        } else if (Array.isArray(node.raw?.widgets_values)) {
+            for (const value of node.raw.widgets_values.slice(0, 8)) {
+                const candidate = display(value);
+                if (candidate) { text = candidate; break; }
+            }
+        }
+        if (!text) {
+            // UI 形式ではリンクが graph.inbound にあり、inputs には無い。
+            for (const link of graph.inbound.get(String(node.id)) || []) {
+                text = scalarFromNode(graph, link.originId, link.originSlot, depth + 1, state);
+                if (text) break;
+            }
+        }
+        if (!text) {
+            for (const value of Object.values(node.inputs || {})) {
+                if (!Array.isArray(value) || value.length < 1) continue;
+                text = scalarFromNode(graph, value[0], value[1], depth + 1, state);
+                if (text) break;
+            }
+        }
+        state.memo.set(memoKey, text);
+        return text;
+    }
+
+    function inboundLinkFor(graph, node, name) {
+        const links = graph?.inbound?.get(String(node.id)) || [];
+        const target = String(name || '').toLowerCase();
+        return links.find(link => String(link.name || '').toLowerCase() === target) || null;
+    }
+
+    /**
+     * `inputValue` のリンク解決版。API／UI 形式のリンクを上流の値ノードまで
+     * 辿る（REQ: リンク経由の数値も Grid に出す）。
+     *
+     * UI 形式のウィジェット値はリンク作成時の控えなので、リンクがある入力では
+     * リンク先の値を優先する。
+     * @param {{nodes: Map}} graph
+     * @param {object} node
+     * @param {...string} names
+     * @returns {string}
+     */
+    function inputValueFrom(graph, node, ...names) {
+        const state = graph ? scalarStateFor(graph) : createScalarState();
+        for (const name of names) {
+            const link = graph ? inboundLinkFor(graph, node, name) : null;
+            if (link) {
+                const text = scalarFromNode(graph, link.originId, link.originSlot, 0, state);
+                if (text) return text;
+                // リンク先が解決できない（ノードが無い・bypass 済み・深さ超過・
+                // 予算切れ）ときは、控えのウィジェット値を使って値の欠落を防ぐ。
+            }
+            const raw = node.inputs?.[name];
+            if (Array.isArray(raw) && raw.length >= 1) {
+                const text = scalarFromNode(graph, raw[0], raw[1], 0, state);
+                if (text) return text;
+            }
+            const direct = inputValue(node, name);
+            if (direct) return direct;
+        }
+        return '';
+    }
+
     function consumeGraphWork(budget) {
         if (budget.remaining <= 0) {
             budget.exhausted = true;
@@ -179,7 +568,9 @@
     }
 
     function addUniqueBounded(items, seen, item, budget) {
-        const token = `${item.label}\0${item.text}`;
+        // ゼロ化された条件付けと有効なプロンプトは別物として扱う。同じ本文でも
+        // 片方が他方を打ち消してはいけない。
+        const token = `${item.label}\0${item.text}\0${item.zeroed === true ? 1 : 0}`;
         if (seen.has(token)) return true;
         if (items.length >= MAX_SUMMARY_ITEMS) {
             budget.exhausted = true;
@@ -206,68 +597,499 @@
         return seen;
     }
 
-    function textValue(node) {
-        const direct = inputValue(node, 'text', 'prompt');
-        if (direct) return direct;
-        const parts = [
-            inputValue(node, 'text_g', 'clip_g'),
-            inputValue(node, 'text_l', 'clip_l'),
-            inputValue(node, 't5xxl'),
-        ].filter(Boolean);
-        return Array.from(new Set(parts)).join('\n');
+    // Compatibility shim for encoder variants that follow the ComfyUI naming
+    // convention but are not table entries yet ("smZ CLIPTextEncode",
+    // "CLIPTextEncode (NSP)", ...). It reproduces the previous behaviour for
+    // those names only; anything else stays unresolved.
+    const LEGACY_ENCODER_FIELDS = ['text', 'prompt', 'text_g', 'clip_g', 'text_l', 'clip_l', 't5xxl'];
+
+    function legacyEncoderFields(node) {
+        return TEXT_TYPE.test(node.type) ? LEGACY_ENCODER_FIELDS : null;
     }
 
-    function inboundForOutput(graph, nodeId, outputSlot) {
+    function isTextCarrier(node) {
+        return Boolean(node.resolver || legacyEncoderFields(node));
+    }
+
+    //
+    // Composed text resolution.
+    //
+    // A carrier may hold its text as a link instead of a literal (CLIPTextEncode
+    // wired to a concat chain, Efficient Loader wired to JPS prompts, ...).
+    // Resolving such a link keeps the declaration order and the node's own
+    // delimiter, which is what makes a concatenation chain come out as one
+    // prompt instead of several fragments.
+    //
+    const MAX_TEXT_DEPTH = 16;
+    // 連結を繰り返すグラフでは同じ部分木が何度も評価される。結果を経路を
+    // またいで再利用し、合成文字列の長さと評価回数にも上限を置く。
+    const MAX_TEXT_WORK = 20000;
+    const MAX_RESOLVED_TEXT_LENGTH = 65536;
+
+    //
+    // LoRA tables (catalogue §3.10). Same rule as text: only verified
+    // class_type strings are listed, and nothing is guessed.
+    //
+    const LORA_RESOLVERS = new Map();
+
+    function loraResolverFor(type) {
+        return LORA_RESOLVERS.get(normalizeResolverType(type)) || null;
+    }
+
+    function registerLoraResolver(type, spec) {
+        const key = normalizeResolverType(type);
+        if (!key || !spec || typeof spec.kind !== 'string') return false;
+        LORA_RESOLVERS.set(key, { kind: spec.kind });
+        return true;
+    }
+
+    const BUILTIN_LORA_RESOLVERS = [
+        // {on, lora, strength, strengthTwo} under lora_1..N (unbounded)
+        { type: 'Power Lora Loader (rgthree)', kind: 'power' },
+        // lora_01/strength_01 .. lora_04/strength_04
+        { type: 'Lora Loader Stack (rgthree)', kind: 'pairs' },
+        // lora_count + lora_name_i/lora_wt_i/model_str_i/clip_str_i (1..50)
+        { type: 'LoRA Stacker', kind: 'efficiency' },
+    ];
+    BUILTIN_LORA_RESOLVERS.forEach(spec => registerLoraResolver(spec.type, spec));
+
+    function resetLoraResolvers() {
+        LORA_RESOLVERS.clear();
+        BUILTIN_LORA_RESOLVERS.forEach(spec => registerLoraResolver(spec.type, spec));
+    }
+
+    function numericSuffix(key) {
+        const match = String(key).match(/(\d+)$/);
+        return match ? Number(match[1]) : 0;
+    }
+
+    function formatLora(name, modelStrength, clipStrength) {
+        const clip = clipStrength == null ? '' : String(clipStrength);
+        const model = modelStrength == null ? '' : String(modelStrength);
+        if (!model) return name;
+        if (clip && clip !== model) return `${name} (model ${model}, clip ${clip})`;
+        return `${name} (${model})`;
+    }
+
+    function definitionEntries(node) {
+        // UI workflows keep the Power Lora Loader rows as a list of dicts in
+        // widgets_values; API prompts keep them as lora_N inputs.
+        const entries = [];
+        const inputs = node.inputs || {};
+        for (const key of Object.keys(inputs)) {
+            if (/^lora_\d+$/.test(key) && inputs[key] && typeof inputs[key] === 'object') {
+                entries.push([numericSuffix(key), inputs[key]]);
+            }
+        }
+        if (entries.length === 0 && Array.isArray(node.raw?.widgets_values)) {
+            for (const [index, value] of node.raw.widgets_values.entries()) {
+                if (value && typeof value === 'object' && ('lora' in value || 'on' in value)) {
+                    entries.push([index, value]);
+                }
+            }
+        }
+        return entries.sort((a, b) => a[0] - b[0]).map(entry => entry[1]);
+    }
+
+    function lorasFor(node) {
+        const spec = loraResolverFor(node.type);
+        const items = [];
+        if (!spec) {
+            const name = inputValue(node, 'lora_name', 'adapter_name', 'filename');
+            if (!name) return items;
+            const strength = inputValue(node, 'strength_model', 'strength');
+            items.push({ name, text: formatLora(name, strength) });
+            return items;
+        }
+        if (spec.kind === 'power') {
+            for (const entry of definitionEntries(node)) {
+                const name = display(entry.lora);
+                if (!name || /^None$/i.test(name)) continue;
+                if (entry.on === false) continue;
+                const model = entry.strength;
+                const clip = entry.strengthTwo == null ? entry.strength : entry.strengthTwo;
+                if (Number(model) === 0 && Number(clip) === 0) continue;
+                items.push({ name, text: formatLora(name, model, clip) });
+            }
+            return items;
+        }
+        if (spec.kind === 'pairs') {
+            for (let index = 1; index <= 4; index += 1) {
+                const suffix = String(index).padStart(2, '0');
+                const name = display(node.inputs[`lora_${suffix}`]);
+                if (!name || /^None$/i.test(name)) continue;
+                const strength = display(node.inputs[`strength_${suffix}`]);
+                if (Number(strength) === 0) continue;
+                items.push({ name, text: formatLora(name, strength) });
+            }
+            return items;
+        }
+        // kind === 'efficiency': only the rows up to lora_count are real.
+        const count = Math.min(Math.max(Number(inputValue(node, 'lora_count')) || 0, 0), 50);
+        const mode = String(inputValue(node, 'input_mode') || 'simple').toLowerCase();
+        for (let index = 1; index <= count; index += 1) {
+            const name = display(node.inputs[`lora_name_${index}`]);
+            if (!name || /^None$/i.test(name)) continue;
+            const model = display(node.inputs[`model_str_${index}`]);
+            const clip = display(node.inputs[`clip_str_${index}`]);
+            const weight = display(node.inputs[`lora_wt_${index}`]);
+            if (mode === 'simple') {
+                const strength = weight || model;
+                if (Number(strength) === 0) continue;
+                items.push({ name, text: formatLora(name, strength) });
+            } else {
+                if (Number(model) === 0 && Number(clip) === 0) continue;
+                items.push({ name, text: formatLora(name, model, clip) });
+            }
+        }
+        return items;
+    }
+    const NAMED_DELIMITERS = Object.freeze({ none: '', space: ' ', comma: ', ', newline: '\n', 'new line': '\n' });
+
+    // Keys an unknown node may use to hold prompt text (catalogue §4.1).
+    // A bare `value` is deliberately absent: widget-value nodes (PrimitiveString,
+    // PrimitiveInt, math helpers, ...) all carry their payload there, and reading
+    // it as a prompt is what displayed a dimension formula as a prompt
+    // (REQ-S1). Verified value nodes are resolved by TEXT_RESOLVERS instead.
+    const GENERIC_TEXT_KEYS = new Set(['text', 'prompt', 'string']);
+
+    // 数値リテラル（指数表記・先頭ドット・符号付きを含む）はプロンプトではない。
+    const NON_TEXT_VALUE = /^(?:[-+]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][-+]?\d+)?|true|false)$/i;
+
+    function genericTextField(node) {
+        const inputs = node.inputs || {};
+        for (const key in inputs) {
+            if (!GENERIC_TEXT_KEYS.has(key.toLowerCase())) continue;
+            const raw = inputs[key];
+            if (raw == null || Array.isArray(raw)) continue;
+            const value = display(raw);
+            if (value && !NON_TEXT_VALUE.test(value)) return value;
+        }
+        return '';
+    }
+
+    function resolveLinkedField(graph, node, field, ctx) {
+        const raw = node.inputs[field];
+        if (raw == null) return '';
+        if (Array.isArray(raw)) {
+            if (raw.length < 1) return '';
+            const originId = String(raw[0]);
+            if (!graph.nodes.has(originId)) return '';
+            return resolveNodeText(graph.nodes.get(originId), ctx);
+        }
+        return display(raw);
+    }
+
+    function delimiterFor(node, resolver, ctx) {
+        const field = resolver.delimiterField || 'delimiter';
+        const raw = node.inputs[field];
+        const text = Array.isArray(raw)
+            ? resolveLinkedField(ctx.graph, node, field, ctx)
+            : (raw == null ? '' : String(raw));
+        if (resolver.delimiterMode === 'named') {
+            return Object.prototype.hasOwnProperty.call(NAMED_DELIMITERS, text.toLowerCase())
+                ? NAMED_DELIMITERS[text.toLowerCase()]
+                : text;
+        }
+        if (text) return text;
+        return resolver.defaultDelimiter == null ? '' : resolver.defaultDelimiter;
+    }
+
+    function resolverParts(node, resolver) {
+        if (Array.isArray(resolver.parts)) return resolver.parts;
+        if (!resolver.partsPattern) return [];
+        const pattern = new RegExp(resolver.partsPattern);
+        const keys = Object.keys(node.inputs || {}).filter(key => pattern.test(key));
+        if (resolver.sort === 'numeric') {
+            const number = key => {
+                const match = key.match(/\d+/);
+                return match ? Number(match[0]) : 0;
+            };
+            keys.sort((a, b) => number(a) - number(b));
+        } else {
+            keys.sort();
+        }
+        return keys;
+    }
+
+    function resolveNodeText(node, ctx) {
+        if (ctx.memo && ctx.memo.has(node.id)) {
+            const cached = ctx.memo.get(node.id);
+            for (const id of cached.consumed) ctx.consumed.add(id);
+            return cached.text;
+        }
+        const consumedBefore = new Set(ctx.consumed);
+        const truncationsBefore = ctx.truncations || 0;
+        const text = computeNodeText(node, ctx);
+        // 深さ上限・work 予算・経路内循環で打ち切られた結果は、別の経路では
+        // 解決できることがある。メモ化すると取得できる文字列まで落ちる。
+        const truncated = (ctx.truncations || 0) !== truncationsBefore;
+        if (ctx.memo && !truncated) {
+            const consumed = [...ctx.consumed].filter(id => !consumedBefore.has(id));
+            ctx.memo.set(node.id, { text, consumed });
+        }
+        return text;
+    }
+
+    function noteTextTruncation(ctx) {
+        ctx.truncations = (ctx.truncations || 0) + 1;
+        if (ctx.shared) ctx.shared.truncations = (ctx.shared.truncations || 0) + 1;
+    }
+
+    function computeNodeText(node, ctx) {
+        const graph = ctx.graph;
+        const resolver = node.resolver || null;
+        const fields = resolver ? null : legacyEncoderFields(node);
+        if (!resolver && !fields) return '';
+        if (ctx.seen.has(node.id) || ctx.depth >= MAX_TEXT_DEPTH) {
+            noteTextTruncation(ctx);
+            return '';
+        }
+        if (ctx.work && ctx.work.remaining <= 0) {
+            noteTextTruncation(ctx);
+            return '';
+        }
+        if (ctx.work) ctx.work.remaining -= 1;
+        ctx.seen.add(node.id);
+        ctx.depth += 1;
+        try {
+            if (resolver && resolver.role === 'concat') {
+                const values = [];
+                const delimiter = delimiterFor(node, resolver, ctx);
+                let length = 0;
+                for (const part of resolverParts(node, resolver)) {
+                    const value = resolveLinkedField(graph, node, part, ctx);
+                    if (!value) continue;
+                    if (values.length > 0) length += delimiter.length;
+                    if (values.length > 0 && length + value.length > MAX_RESOLVED_TEXT_LENGTH) break;
+                    length += value.length;
+                    values.push(value);
+                }
+                if (values.length === 0) return '';
+                ctx.consumed.add(node.id);
+                const joined = values.join(delimiter);
+                // 連結経路も非連結経路と同じ上限で切り詰める（表示の上限に
+                // 経路ごとの差を作らない）。
+                return joined.length > MAX_RESOLVED_TEXT_LENGTH
+                    ? joined.slice(0, MAX_RESOLVED_TEXT_LENGTH)
+                    : joined;
+            }
+            const values = [];
+            let hasLinkedValue = false;
+            for (const field of (resolver ? resolver.fields : fields)) {
+                const raw = node.inputs?.[field];
+                const value = resolveLinkedField(graph, node, field, ctx);
+                if (!value || values.includes(value)) continue;
+                values.push(value);
+                if (Array.isArray(raw) && raw.length >= 1) hasLinkedValue = true;
+            }
+            if (values.length === 0) return '';
+            ctx.consumed.add(node.id);
+            const joined = resolver && resolver.prefer
+                ? values[0]
+                : values.join(resolver ? resolver.join : '\n');
+            // 直接書かれた本文は切り詰めない（表示側が上限を当て、コピーは全文を
+            // 返す）。リンクを辿った合成結果だけを、作業量の上限として切り詰める。
+            if (!hasLinkedValue) return joined;
+            return joined.length > MAX_RESOLVED_TEXT_LENGTH
+                ? joined.slice(0, MAX_RESOLVED_TEXT_LENGTH)
+                : joined;
+        } finally {
+            ctx.depth -= 1;
+            ctx.seen.delete(node.id);
+        }
+    }
+
+    function createTextContext(graph, state) {
+        const shared = state || { memo: new Map(), work: { remaining: MAX_TEXT_WORK } };
+        return {
+            graph,
+            depth: 0,
+            seen: new Set(),
+            consumed: new Set(),
+            memo: shared.memo,
+            work: shared.work,
+            shared,
+            truncations: 0,
+        };
+    }
+
+    const PORT_SEMANTICS = [
+        ['positive', /^(?:positive|pos|conditioning\+|conditioning_positive|cond_?positive)$/],
+        ['negative', /^(?:negative|neg|conditioning-|conditioning_negative|cond_?negative)$/],
+    ];
+
+    function portSemantic(name) {
+        const normalized = String(name || '').trim().toLowerCase();
+        if (!normalized) return '';
+        for (const [semantic, pattern] of PORT_SEMANTICS) {
+            if (pattern.test(normalized)) return semantic;
+        }
+        return '';
+    }
+
+    // A declared output that is clearly not conditioning (MODEL/VAE/CLIP/...)
+    // means the port does not carry prompt text at all.
+    const NON_PROMPT_OUTPUT = /^(?:model|clip|vae|latent|image|mask|sigmas|guider|sampler|lora_?stack|control_net|noise|audio|video)$/i;
+
+    // API prompts carry no output metadata, so slot meaning comes from this
+    // table ("class_type" is the key, slots are CONDITIONING+/- order). Only
+    // verified schemas are listed: a missing entry falls back to the safe
+    // rules below, and nothing is guessed from link order.
+    const OUTPUT_SLOTS = new Map();
+
+    function registerOutputSlots(type, slots) {
+        const key = normalizeResolverType(type);
+        if (!key || !Array.isArray(slots) || slots.length === 0) return false;
+        OUTPUT_SLOTS.set(key, slots.map(slot => String(slot || 'other').toLowerCase()));
+        return true;
+    }
+
+    const BUILTIN_OUTPUT_SLOTS = [
+        // MODEL, CONDITIONING+, CONDITIONING-, LATENT, VAE, CLIP, DEPENDENCIES
+        ['Efficient Loader', ['other', 'positive', 'negative', 'other', 'other', 'other', 'other']],
+        // PIPE_LINE, MODEL, VAE, CLIP, positive, negative, LATENT
+        ['easy fullLoader', ['other', 'other', 'other', 'other', 'positive', 'negative', 'other']],
+        // CONDITIONING (positive), CONDITIONING (negative)
+        ['ControlNetApplyAdvanced', ['positive', 'negative']],
+    ];
+    BUILTIN_OUTPUT_SLOTS.forEach(([type, slots]) => registerOutputSlots(type, slots));
+
+    function inboundForOutput(graph, nodeId, outputSlot, portName = '') {
         const links = graph.inbound.get(String(nodeId)) || [];
-        if (outputSlot == null || outputSlot === '') return links;
-        const slot = Number(outputSlot);
-        if (!Number.isSafeInteger(slot) || slot < 0) return links;
+        const slot = outputSlot == null || outputSlot === '' ? null : Number(outputSlot);
+        const hasSlot = Number.isSafeInteger(slot) && slot >= 0;
 
         const node = graph.nodes.get(String(nodeId));
         const outputs = Array.isArray(node?.raw?.outputs) ? node.raw.outputs : [];
-        const output = outputs.find((item, index) => {
-            const indexValue = Number(item?.slot_index ?? index);
-            return Number.isSafeInteger(indexValue) && indexValue === slot;
-        });
-        const outputName = String(output?.name || output?.label || '').trim().toLowerCase();
-        if (outputName) {
-            const matching = links.filter(link => link.name.trim().toLowerCase() === outputName);
-            if (matching.length > 0) return matching;
+        const conditioningLinks = links.filter(link => portSemantic(link.name));
+
+        if (hasSlot && outputs.length > 0) {
+            const output = outputs.find((item, index) => {
+                const indexValue = Number(item?.slot_index ?? index);
+                return Number.isSafeInteger(indexValue) && indexValue === slot;
+            });
+            const declared = String(output?.name || output?.label || '').trim();
+            const semantic = portSemantic(declared);
+            if (semantic) {
+                return links.filter(link => portSemantic(link.name) === semantic);
+            }
+            if (declared && NON_PROMPT_OUTPUT.test(declared)) return [];
+            // A generic "CONDITIONING" output can still be resolved when the
+            // node's own schema is verified (ControlNetApplyAdvanced, the
+            // efficiency loaders, ...). The slot table is what makes that
+            // safe; a bare link position never is (catalogue §0.3).
+            const declaredSlots = OUTPUT_SLOTS.get(normalizeResolverType(node?.type));
+            if (declaredSlots && hasSlot &&
+                (declaredSlots[slot] === 'positive' || declaredSlots[slot] === 'negative')) {
+                return links.filter(link => portSemantic(link.name) === declaredSlots[slot]);
+            }
+            return links;
         }
 
-        // Some conditioning nodes expose two outputs that correspond to their
-        // positive/negative inputs. Preserve that semantic pairing without
-        // depending on a particular node class name.
-        const conditioningLinks = links.filter(link => /^(?:positive|negative)$/i.test(link.name.trim()));
-        if (conditioningLinks.length > 1 && slot < conditioningLinks.length) {
-            return [conditioningLinks[slot]];
+        // Verified API-format schema: the slot index decides the role.
+        const slots = OUTPUT_SLOTS.get(normalizeResolverType(node?.type));
+        if (slots && hasSlot) {
+            const semantic = slots[slot] || 'other';
+            if (semantic === 'positive' || semantic === 'negative') {
+                return links.filter(link => portSemantic(link.name) === semantic);
+            }
+            return [];
         }
-        return links;
+
+        // Unknown schema: a single named conditioning port is still
+        // unambiguous; anything else is left unresolved instead of being
+        // guessed by link order (that guess is what swapped positive and
+        // negative through loaders such as Efficiency Nodes' Efficient Loader).
+        if (conditioningLinks.length === 1) {
+            return portName && portSemantic(conditioningLinks[0].name) === portName
+                ? [conditioningLinks[0]]
+                : [];
+        }
+        if (conditioningLinks.length > 1) return [];
+        if (links.length === 1) return links;
+        if (!hasSlot || slot === 0) return links;
+        return [];
     }
 
-    function textNodesFrom(graph, startId, outputSlot, budget) {
+    // Loaders such as Efficiency Nodes' `Efficient Loader` / `easy fullLoader`
+    // carry the conditioning text as a widget literal (`positive` /
+    // `negative`) when no encoder is wired in. The literal is only read for
+    // the port the consumer asked for, so the two sides never swap.
+    function portLiteralText(node, portName) {
+        if (portName !== 'positive' && portName !== 'negative') return '';
+        const raw = node.inputs?.[portName];
+        if (raw == null || Array.isArray(raw)) return '';
+        return display(raw);
+    }
+
+    /**
+     * 出力スロットの意味（検証済みの表がある場合だけ）。
+     * @param {object} node
+     * @param {number|string|null} outputSlot
+     * @returns {'positive'|'negative'|''}
+     */
+    function outputSlotSemantic(node, outputSlot) {
+        const slot = outputSlot == null || outputSlot === '' ? null : Number(outputSlot);
+        if (!Number.isSafeInteger(slot) || slot < 0) return '';
+        const slots = OUTPUT_SLOTS.get(normalizeResolverType(node?.type));
+        if (!slots) return '';
+        const semantic = slots[slot];
+        return semantic === 'positive' || semantic === 'negative' ? semantic : '';
+    }
+
+    function textNodesFrom(graph, startId, outputSlot, budget, portName = '', textState = null) {
         const found = [];
         const seen = new Set();
         const foundSeen = new Set();
         const promptNodeIds = new Set();
-        const stack = [{ id: String(startId), outputSlot }];
+        const state = textState || { memo: new Map(), work: { remaining: MAX_TEXT_WORK } };
+        const stack = [{ id: String(startId), outputSlot, portName, zeroed: false }];
         while (stack.length && seen.size < MAX_NODES && consumeGraphWork(budget)) {
             const current = stack.pop();
             const id = current.id;
-            const visitKey = `${id}\0${current.outputSlot == null ? '*' : String(current.outputSlot)}`;
+            const visitKey = `${id}\0${current.outputSlot == null ? '*' : String(current.outputSlot)}\0${current.zeroed ? 1 : 0}`;
             if (seen.has(visitKey) || !graph.nodes.has(id)) continue;
             seen.add(visitKey);
             const node = graph.nodes.get(id);
-            if (TEXT_TYPE.test(node.type)) {
-                const text = textValue(node);
-                if (text) {
+            let text = '';
+            if (isTextCarrier(node)) {
+                const ctx = createTextContext(graph, state);
+                text = resolveNodeText(node, ctx);
+                for (const consumedId of ctx.consumed) promptNodeIds.add(consumedId);
+            } else {
+                // Catalogue §4.1: an unknown node holding prompt text in a
+                // known key is adopted only when it was reached through a
+                // known consumer (that is how we got here).
+                text = genericTextField(node);
+            }
+            if (text) {
+                promptNodeIds.add(id);
+                const entry = { label: node.title, text };
+                // ConditioningZeroOut discards the conditioning it receives:
+                // the text stays visible, but not as an effective prompt.
+                if (current.zeroed) entry.zeroed = true;
+                if (!addUniqueBounded(found, foundSeen, entry, budget)) break;
+                continue;
+            }
+            const zeroed = current.zeroed || /^ConditioningZeroOut$/i.test(node.type);
+            const links = inboundForOutput(graph, id, current.outputSlot, current.portName);
+            if (links.length === 0) {
+                // リンクが無い場合も、検証済みの出力スロットの意味を優先する
+                // （負側の出力を正側へ繋いだ場合に別のプロンプトを出さない）。
+                const literalPort = outputSlotSemantic(node, current.outputSlot) || current.portName;
+                const literal = portLiteralText(node, literalPort);
+                if (literal) {
                     promptNodeIds.add(id);
-                    if (!addUniqueBounded(found, foundSeen, { label: node.title, text }, budget)) break;
+                    const entry = { label: node.title, text: literal };
+                    if (zeroed) entry.zeroed = true;
+                    if (!addUniqueBounded(found, foundSeen, entry, budget)) break;
+                    continue;
                 }
             }
-            for (const link of inboundForOutput(graph, id, current.outputSlot)) {
+            for (const link of links) {
                 if (!consumeGraphWork(budget)) break;
-                stack.push({ id: link.originId, outputSlot: link.originSlot });
+                stack.push({ id: link.originId, outputSlot: link.originSlot, portName: '', zeroed });
             }
         }
         if (stack.length && seen.size >= MAX_NODES) budget.exhausted = true;
@@ -278,12 +1100,26 @@
         const graph = normalizeGraph(graphValue);
         if (!graph) return null;
         const allNodes = Array.from(graph.nodes.values());
+        // 生成アンカー: サンプラーかテキストエンコーダ。これが無いグラフは
+        // 後処理グラフ（VHS_VideoCombine 等）であり、Unconnected を出さない。
+        const hasGenerationAnchor = allNodes.some(node =>
+            SAMPLER_TYPE.test(node.type) || TEXT_TYPE.test(node.type));
+        // ガイダー鎖（Director／Guide／Guider）があるグラフだけ、サンプラーの
+        // `guider` 入力から条件付けを辿る。無いグラフではコストを増やさない（D1）。
+        const hasGuiderChain = allNodes.some(node => GUIDER_CHAIN_TYPE.test(node.type));
         let outputs = allNodes.filter(node => OUTPUT_TYPE.test(node.type));
         if (outputs.length === 0) outputs = allNodes.filter(node => SAMPLER_TYPE.test(node.type));
         if (outputs.length === 0) outputs = [{ id: '__all__', title: 'Workflow', type: 'Workflow' }];
 
         const budget = { remaining: MAX_GRAPH_WORK, exhausted: false };
-        const result = { positive: [], negative: [], unconnected: [], models: [], loras: [], grid: [], limited: graph.limited || outputs.length > MAX_SUMMARY_OUTPUTS };
+        const result = {
+            positive: [], negative: [], unconnected: [], models: [], loras: [], grid: [],
+            limited: graph.limited || outputs.length > MAX_SUMMARY_OUTPUTS,
+            hasGenerationAnchor,
+        };
+        // Resolution results are shared across every output/sampler of this
+        // graph so a repeated subtree is evaluated once.
+        const textState = { memo: new Map(), work: { remaining: MAX_TEXT_WORK }, truncations: 0 };
         const gridSeen = new Set();
         const addGrid = (key, value) => {
             const text = display(value);
@@ -298,6 +1134,9 @@
         };
 
         const resultSeen = Object.fromEntries(['positive', 'negative', 'unconnected', 'models', 'loras'].map(key => [key, new Set()]));
+        // LoRAs are a set, not per-output data: the same loader can sit behind
+        // several SaveImage/PreviewImage nodes.
+        const loraTexts = new Set();
         const connectedPromptIds = new Set();
         for (const [outputIndex, output] of outputs.slice(0, MAX_SUMMARY_OUTPUTS).entries()) {
             if (!consumeGraphWork(budget)) break;
@@ -316,16 +1155,52 @@
             for (const sampler of samplers) {
                 if (!consumeGraphWork(budget)) break;
                 const links = graph.inbound.get(sampler.id) || [];
-                for (const port of ['positive', 'negative']) {
+                // サンプラーが直接持つ positive／negative に加え、`guider` 入力の
+                // 先（BasicGuider 等）が持つ positive／negative／conditioning を
+                // 同じ組として扱う（Flux／SD3 の標準形を含む）。
+                const promptPorts = [];
+                for (const link of links) {
+                    const name = link.name.toLowerCase();
+                    if (name === 'positive' || name === 'negative') promptPorts.push({ port: name, link });
+                }
+                if (hasGuiderChain) {
                     for (const link of links) {
                         if (!consumeGraphWork(budget)) break;
-                        if (link.name.toLowerCase() !== port) continue;
-                        const traversal = textNodesFrom(graph, link.originId, link.originSlot, budget);
+                        if (link.name.toLowerCase() !== 'guider') continue;
+                        const guider = graph.nodes.get(String(link.originId));
+                        if (!guider) continue;
+                        for (const guiderLink of graph.inbound.get(guider.id) || []) {
+                            if (!consumeGraphWork(budget)) break;
+                            const name = guiderLink.name.toLowerCase();
+                            if (name === 'positive' || name === 'negative') {
+                                promptPorts.push({ port: name, link: guiderLink });
+                            } else if (name === 'conditioning') {
+                                // 単一の conditioning ポートは正として扱う。
+                                promptPorts.push({ port: 'positive', link: guiderLink });
+                            }
+                        }
+                    }
+                }
+                for (const port of ['positive', 'negative']) {
+                    for (const entry of promptPorts) {
+                        if (!consumeGraphWork(budget)) break;
+                        if (entry.port !== port) continue;
+                        const link = entry.link;
+                        const traversal = textNodesFrom(graph, link.originId, link.originSlot, budget, port, textState);
                         for (const id of traversal.promptNodeIds) connectedPromptIds.add(id);
                         const entries = traversal.entries;
                         const destination = port === 'positive' ? positive : negative;
                         const destinationSeen = port === 'positive' ? positiveSeen : negativeSeen;
                         for (const entry of entries) {
+                            if (entry.zeroed) {
+                                // ゼロ化された条件付けは有効なプロンプトではない。
+                                // 消さずに、ゼロ化されたことが分かる形で残す。
+                                if (!addUniqueBounded(result.unconnected, resultSeen.unconnected, {
+                                    label: `${entry.label} (ConditioningZeroOut)`,
+                                    text: entry.text,
+                                }, budget)) break;
+                                continue;
+                            }
                             if (!addUniqueBounded(destination, destinationSeen, entry, budget)) break;
                         }
                         if (budget.exhausted) break;
@@ -335,7 +1210,7 @@
                 const addSamplerValue = (keys, label) => {
                     for (const key of keys) {
                         if (!consumeGraphWork(budget)) return;
-                        const value = inputValue(sampler, key);
+                        const value = inputValueFrom(graph, sampler, key);
                         if (value) addGrid(label || key, value);
                     }
                 };
@@ -362,19 +1237,20 @@
                 const node = graph.nodes.get(id);
                 if (!node) continue;
                 if (MODEL_TYPE.test(node.type)) {
-                    const model = inputValue(node, 'ckpt_name', 'model_name', 'unet_name', 'model', 'filename');
+                    const model = inputValueFrom(graph, node, 'ckpt_name', 'model_name', 'unet_name', 'model', 'filename');
                     if (model) {
                         addUniqueBounded(result.models, resultSeen.models, { label, text: model }, budget);
                         addGrid('Model', model);
                     }
                 }
-                if (LORA_TYPE.test(node.type)) {
-                    const name = inputValue(node, 'lora_name', 'adapter_name', 'filename');
-                    const strength = inputValue(node, 'strength_model', 'strength');
-                    if (name) {
-                        const text = strength ? `${name} (${strength})` : name;
-                        addUniqueBounded(result.loras, resultSeen.loras, { label, text }, budget);
-                        addGrid('LoRA', text);
+                if (LORA_TYPE.test(node.type) || loraResolverFor(node.type)) {
+                    for (const lora of lorasFor(node)) {
+                        if (!loraTexts.has(lora.text)) {
+                            loraTexts.add(lora.text);
+                            addUniqueBounded(result.loras, resultSeen.loras, { label, text: lora.text }, budget);
+                        }
+                        addGrid('LoRA', lora.text);
+                        if (budget.exhausted) break;
                     }
                 }
                 if (budget.exhausted) break;
@@ -382,74 +1258,483 @@
             if (budget.exhausted) break;
         }
 
+        // 出力の上流（出力から到達可能な有効ノード）。グラフに残った別ワークフローの
+        // 残骸を「汎用テキスト推測」で拾わないための範囲（REQ-S1 / R7）。
+        // 出力が無い（__all__ のフォールバック）ときは範囲を定めない。
+        const reachableFromOutputs = (() => {
+            const reachable = new Set();
+            if (outputs.length === 1 && outputs[0].id === '__all__') return reachable;
+            for (const output of outputs) {
+                for (const id of ancestors(graph, output.id, budget)) {
+                    if (!consumeGraphWork(budget)) break;
+                    reachable.add(id);
+                }
+                if (budget.exhausted) break;
+            }
+            return reachable;
+        })();
+
         // Keep prompt nodes that do not feed a sampler's positive/negative input
         // visible, with an explicit unconnected classification in the UI.
+        // 検証済みのテキスト担体（CLIPTextEncode 等）は到達性に関係なく見る
+        // （死枝にリンクされた本物のプロンプトを落とさない / R6）。
+        // 汎用テキスト推測（未知ノード）だけを「出力から到達可能」に限定する。
         for (const node of allNodes) {
+            if (!hasGenerationAnchor) break;
             if (!consumeGraphWork(budget)) break;
-            if (!TEXT_TYPE.test(node.type) || connectedPromptIds.has(node.id)) continue;
-            const text = textValue(node);
+            if (connectedPromptIds.has(node.id)) continue;
+            const carrier = isTextCarrier(node);
+            if (!carrier && !reachableFromOutputs.has(node.id)) continue;
+            let text = '';
+            if (carrier) {
+                const ctx = createTextContext(graph, textState);
+                text = resolveNodeText(node, ctx);
+            } else {
+                text = genericTextField(node);
+            }
             if (text) addUniqueBounded(result.unconnected, resultSeen.unconnected, { label: node.title, text }, budget);
         }
         if (budget.exhausted) result.limited = true;
+        // 深さ上限などで本文の一部が欠けた場合も「上限に当たった」と伝える。
+        if (textState.truncations > 0) result.limited = true;
+        // 値の探索が共有予算を使い切った場合も、Grid の一部が欠けている。
+        if (scalarStateFor(graph).work.remaining <= 0) result.limited = true;
         return result;
+    }
+
+    const NEGATIVE_MARKER = 'Negative prompt:';
+    const SETTINGS_MARKER = /(?:^|\n)\s*Steps:\s*\d/;
+
+    /**
+     * Interpret an A1111-style `parameters` carrier.
+     *
+     * ComfyUI saver nodes (SD Prompt Saver, Inspire's SaveImage, ...) often
+     * write this carrier even though the graph itself has no literal prompt
+     * text. Returns null when the value is not a plain-text A1111 record.
+     *
+     * @param {*} value - raw `parameters` chunk value
+     * @returns {{positive:string, negative:string, settings:string}|null}
+     */
+    function parseA1111Parameters(value) {
+        if (typeof value !== 'string') return null;
+        const text = value.trim();
+        if (!text) return null;
+        // JSON carriers (SwarmUI, ComfyUI-Efficiency generation data) are
+        // handled elsewhere; do not split them as prose.
+        if (text[0] === '{' || text[0] === '[') return null;
+        const negativeIndex = text.indexOf(NEGATIVE_MARKER);
+        const settingsMatch = text.match(SETTINGS_MARKER);
+        const settingsIndex = settingsMatch ? settingsMatch.index + (settingsMatch[0].startsWith('\n') ? 1 : 0) : -1;
+        if (negativeIndex < 0 && settingsIndex < 0) return null;
+        const bodyEnd = settingsIndex >= 0 ? settingsIndex : text.length;
+        const positive = negativeIndex >= 0
+            ? text.slice(0, Math.min(negativeIndex, bodyEnd)).trim()
+            : text.slice(0, bodyEnd).trim();
+        const negative = negativeIndex >= 0 && negativeIndex < bodyEnd
+            ? text.slice(negativeIndex + NEGATIVE_MARKER.length, bodyEnd).trim()
+            : '';
+        const settings = settingsIndex >= 0 ? text.slice(settingsIndex).trim() : '';
+        if (!positive && !negative) return null;
+        return { positive, negative, settings };
+    }
+
+    // -----------------------------------------------------------------------
+    // Platform records (REQ-C3)
+    //
+    // `extraMetadata` (Tensor.art and friends) and `generation_data` (SwarmUI,
+    // ComfyUI-Efficiency, ...) are the same record with different field names.
+    // One interpreter keyed by shape handles both; generator labels are never
+    // used to pick an interpreter.
+    // -----------------------------------------------------------------------
+    const PLATFORM_FIELD_ALIASES = Object.freeze({
+        positive: ['prompt', 'positive', 'positiveprompt', 'positivetext', 'prompttext', 'text'],
+        negative: ['negativeprompt', 'negative', 'negativetext', 'uc', 'undesiredcontent'],
+        sampler: ['sampler', 'samplername', 'samplers', 'samplertype'],
+        scheduler: ['scheduler', 'schedulername', 'schedule'],
+        cfg: ['cfg', 'cfgscale', 'guidance', 'guidancescale'],
+        seed: ['seed', 'noiseseed', 'seedvalue', 'randomseed'],
+        steps: ['steps', 'step', 'stepcount'],
+        model: ['model', 'modelname', 'checkpoint', 'ckptname', 'basemodel', 'checkpointname'],
+        vae: ['vae', 'vaename', 'vaemodel'],
+        lora: ['lora', 'loras', 'loraname', 'lorasname'],
+        denoise: ['denoise', 'denoisingstrength', 'strength'],
+        width: ['width', 'imagewidth'],
+        height: ['height', 'imageheight'],
+        size: ['size', 'resolution', 'dimensions'],
+        clipSkip: ['clipskip', 'clipskips'],
+    });
+
+    function normalizePlatformKey(key) {
+        return String(key == null ? '' : key).toLowerCase().replace(/[^a-z0-9]+/g, '');
+    }
+
+    function readPlatformField(record, field) {
+        const aliases = PLATFORM_FIELD_ALIASES[field];
+        if (!aliases || !record || typeof record !== 'object') return '';
+        for (const key of Object.keys(record)) {
+            if (!aliases.includes(normalizePlatformKey(key))) continue;
+            const text = display(record[key]);
+            if (text) return text;
+        }
+        return '';
+    }
+
+    // プラットフォーム記録の既知ラッパー。1段だけ剥がして中身を読む。
+    const PLATFORM_RECORD_WRAPPERS = new Set([
+        'suiimageparams', 'invokeaimetadata', 'sdmetadata', 'generationdata',
+        'extrametadata', 'parameters', 'meta', 'imagemetadata',
+    ]);
+
+    /** トップレベルに記録らしいフィールドがあるか。 */
+    function hasRecordFields(record) {
+        if (!record || typeof record !== 'object' || Array.isArray(record)) return false;
+        const candidates = ['positive', 'negative', 'seed', 'steps', 'sampler', 'cfg'];
+        for (const key of Object.keys(record)) {
+            const normalized = normalizePlatformKey(key);
+            for (const field of candidates) {
+                if ((PLATFORM_FIELD_ALIASES[field] || []).includes(normalized)) return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * ラッパーを 1 段剥がす。トップレベルに記録らしいフィールドがあれば、
+     * そちらを優先して剥がさない（トップレベルの prompt 等を捨てない）。
+     * ラッパーの値が JSON 文字列（二重エンコード）の場合も中身を読む。
+     * @param {*} record
+     * @returns {*}
+     */
+    function unwrapPlatformRecord(record) {
+        if (!record || typeof record !== 'object' || Array.isArray(record)) return record;
+        if (hasRecordFields(record)) return record;
+        for (const key of Object.keys(record)) {
+            if (!PLATFORM_RECORD_WRAPPERS.has(normalizePlatformKey(key))) continue;
+            const inner = record[key];
+            if (typeof inner === 'string') {
+                const parsed = parseJson(inner);
+                if (parsed && typeof parsed === 'object' && !Array.isArray(parsed) && !looksLikeGraphRecord(parsed)) {
+                    return parsed;
+                }
+                continue;
+            }
+            if (inner && typeof inner === 'object' && !Array.isArray(inner) && !looksLikeGraphRecord(inner)) {
+                return inner;
+            }
+        }
+        return record;
+    }
+
+    function looksLikeGraphRecord(record) {
+        if (!record || typeof record !== 'object' || Array.isArray(record)) return false;
+        if (Array.isArray(record.nodes) || Array.isArray(record.links)) return true;
+        // API プロンプトは「直下の値がすべてノード」の形をしている。
+        // 記録の中にグラフ形の値が 1 つ混ざっているだけなら、記録として読む
+        // （以前は 1 つ見つけた時点で記録全体を捨てていた）。
+        let nodeLike = 0;
+        let objectEntries = 0;
+        for (const key of Object.keys(record)) {
+            const value = record[key];
+            if (!value || typeof value !== 'object' || Array.isArray(value)) continue;
+            objectEntries += 1;
+            if (value.class_type || value.inputs) nodeLike += 1;
+        }
+        return nodeLike >= 2 && nodeLike === objectEntries;
+    }
+
+    // 番兵値（REQ-L2 / D4）。seed の -1 は「未設定」であり、表示もしないし、
+    // 他の記録の実値を上書きしない。適用範囲は未設定を表す seed 系に限る
+    // （LoRA 強度などの正当な -1 を落とさない）。
+    const SENTINEL_KEYS = new Set(['seed', 'noiseseed', 'seedvalue', 'randomseed', 'initialseed', 'seednumber']);
+
+    /**
+     * 番兵値か（REQ-L2 / D4）。
+     * @param {string} key - Grid の項目名
+     * @param {*} value
+     * @returns {boolean}
+     */
+    function isSentinelValue(key, value) {
+        if (!key) return false;
+        if (!SENTINEL_KEYS.has(normalizePlatformKey(key))) return false;
+        const text = display(value);
+        if (!text) return false;
+        const number = Number(text);
+        return Number.isFinite(number) && number === -1;
+    }
+
+    /**
+     * プラットフォーム記録（extraMetadata／generation_data）を形で解釈する。
+     * グラフ形の値は null を返し、グラフ解釈段へ委ねる。
+     * @param {*} value
+     * @returns {{positive:string,negative:string,grid:Array<{key:string,value:string}>,
+     *   models:Array<{label:string,text:string}>, loras:Array<{label:string,text:string}>}|null}
+     */
+    function parsePlatformRecord(value) {
+        const parsed = parseJson(value) || value;
+        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
+        if (looksLikeGraphRecord(parsed)) return null;
+        const record = unwrapPlatformRecord(parsed);
+        if (!record || typeof record !== 'object' || Array.isArray(record)) return null;
+        if (looksLikeGraphRecord(record)) return null;
+        const positive = readPlatformField(record, 'positive');
+        const negative = readPlatformField(record, 'negative');
+        const grid = [];
+        const pushRow = (key, rawValue) => {
+            const text = display(rawValue);
+            if (!text || isSentinelValue(key, text)) return;
+            if (grid.some(row => row.key === key)) return;
+            grid.push({ key, value: key === 'Size' ? text.replace(/\s*[x×]\s*/i, ' × ') : text });
+        };
+        pushRow('Seed', readPlatformField(record, 'seed'));
+        pushRow('Steps', readPlatformField(record, 'steps'));
+        pushRow('CFG', readPlatformField(record, 'cfg'));
+        pushRow('Sampler', readPlatformField(record, 'sampler'));
+        pushRow('Scheduler', readPlatformField(record, 'scheduler'));
+        pushRow('Denoise', readPlatformField(record, 'denoise'));
+        pushRow('Clip skip', readPlatformField(record, 'clipSkip'));
+        pushRow('Model', readPlatformField(record, 'model'));
+        pushRow('VAE', readPlatformField(record, 'vae'));
+        pushRow('LoRA', readPlatformField(record, 'lora'));
+        const width = readPlatformField(record, 'width');
+        const height = readPlatformField(record, 'height');
+        pushRow('Size', readPlatformField(record, 'size') || (width && height ? `${width}x${height}` : ''));
+        if (!positive && !negative && grid.length === 0) return null;
+        const models = [];
+        const loras = [];
+        const model = readPlatformField(record, 'model');
+        if (model) models.push({ label: 'Generation record', text: model });
+        const vae = readPlatformField(record, 'vae');
+        if (vae) models.push({ label: 'Generation record · VAE', text: vae });
+        const lora = readPlatformField(record, 'lora');
+        if (lora) loras.push({ label: 'Generation record', text: lora });
+        return { positive, negative, grid, models, loras };
+    }
+
+    // A1111 settings are comma separated, but quoted values carry commas of
+    // their own (`Lora hashes: "a: h1, b: h2"`). Split only on commas that
+    // sit outside quotes and are followed by another `Key:` field.
+    function splitA1111Settings(text) {
+        const parts = [];
+        let start = 0;
+        let quote = '';
+        for (let index = 0; index < text.length; index += 1) {
+            const char = text[index];
+            if (quote) {
+                // エスケープされた引用符（`\"`）は引用領域を閉じない。
+                if (char === '\\' && index + 1 < text.length) {
+                    index += 1;
+                    continue;
+                }
+                if (char === quote) quote = '';
+                continue;
+            }
+            if (char === '"' || char === "'") {
+                // 値の開始位置にある引用符だけを引用領域として扱う。`it's` の
+                // ような語中のアポストロフィで以降の分割が止まらないようにする。
+                let previous = '';
+                for (let back = index - 1; back >= 0 && back > index - 8; back -= 1) {
+                    const candidate = text[back];
+                    if (candidate === ' ' || candidate === '\t') continue;
+                    previous = candidate;
+                    break;
+                }
+                const startsValue = char === '"' || previous === '' ||
+                    previous === ':' || previous === ',' || previous === '(' || previous === '[';
+                if (startsValue) quote = char;
+                continue;
+            }
+            if (char !== ',') continue;
+            const rest = text.slice(index + 1).trimStart();
+            if (!/^[A-Za-z][^:]*:/.test(rest)) continue;
+            parts.push(text.slice(start, index));
+            start = index + 1;
+        }
+        parts.push(text.slice(start));
+        return parts;
+    }
+
+    function a1111GridRows(parameters) {
+        if (typeof parameters !== 'string') return [];
+        const index = parameters.indexOf('Steps:');
+        if (index < 0) return [];
+        const text = parameters.substring(index).replace(/,\s*$/, '');
+        return splitA1111Settings(text)
+            .map(part => {
+                const separator = part.indexOf(':');
+                if (separator < 0) return null;
+                const key = part.substring(0, separator).trim();
+                let value = part.substring(separator + 1).trim();
+                if (!key || !value) return null;
+                if (key.toLowerCase() === 'size') value = value.replace(/\s*x\s*/i, ' × ');
+                return { key, value };
+            })
+            .filter(Boolean);
     }
 
     function summarize(sourceValue) {
         const source = sourceValue && typeof sourceValue === 'object' ? sourceValue : {};
-        const graphs = [
+        const summary = {
+            positive: [], negative: [], unconnected: [], models: [], loras: [], grid: [], limited: false,
+            // Set only when the graph yields no prompt at all and the
+            // `parameters` carrier can be read instead. Consumers must show its
+            // origin explicitly instead of passing it off as graph prompts.
+            fallback: null,
+            // Set when a platform record (B) is the authoritative record.
+            platform: null,
+            // Which record supplied the prompts: 'graph' | 'container' | 'record' | 'parameters' | 'none'
+            primary: 'none',
+        };
+        const entrySeen = Object.fromEntries(['positive', 'negative', 'unconnected', 'models', 'loras'].map(key => [key, new Set()]));
+        const appendEntries = (target, seen, items) => {
+            for (const item of items || []) {
+                const token = `${item.label}\0${item.text}`;
+                if (seen.has(token)) continue;
+                if (target.length >= MAX_SUMMARY_ITEMS) {
+                    summary.limited = true;
+                    break;
+                }
+                seen.add(token);
+                target.push(item);
+            }
+        };
+
+        // (A) グラフ。`parameters` に埋め込まれたグラフも同じ解釈段へ合流させる
+        //（REQ-C1）。外側の Software 等の値は判定に影響させない。
+        // `parameters` は最後に回す（担体の形が graph でも、生成記録としての
+        // 優先は A: グラフ → B: 記録 → C: parameters の順）。
+        const graphSources = [
             ['API Prompt', source.prompt],
             ['Workflow', source.workflow],
             ['Generation Data', source.generation_data],
+            ['Extra Metadata', source.extraMetadata],
+            ['Parameters', looksStructured(source.parameters) ? source.parameters : null],
         ];
-        const summary = { positive: [], negative: [], unconnected: [], models: [], loras: [], grid: [], limited: false };
-        const seen = new Set();
-        const entrySeen = Object.fromEntries(['positive', 'negative', 'unconnected', 'models', 'loras'].map(key => [key, new Set()]));
-        for (const [label, value] of graphs) {
+        const graphs = [];
+        for (const [label, value] of graphSources) {
             if (value == null || value === '') continue;
-            const parsed = parseJson(value) || value;
-            const graphSummary = analyzeGraph(parsed, label);
+            const graphSummary = analyzeGraph(parseJson(value) || value, label);
             if (!graphSummary) continue;
             if (graphSummary.limited) summary.limited = true;
-            for (const key of ['positive', 'negative', 'unconnected', 'models', 'loras']) {
-                for (const item of graphSummary[key]) {
-                    const token = `${item.label}\0${item.text}`;
-                    if (entrySeen[key].has(token)) continue;
-                    if (summary[key].length >= MAX_SUMMARY_ITEMS) {
-                        summary.limited = true;
-                        break;
-                    }
-                    entrySeen[key].add(token);
-                    summary[key].push(item);
-                }
-            }
-            for (const row of graphSummary.grid) {
-                const token = `${row.key}\0${row.value}`;
-                if (!seen.has(token)) {
-                    if (summary.grid.length >= MAX_SUMMARY_ITEMS) {
-                        summary.limited = true;
-                        break;
-                    }
-                    seen.add(token);
-                    summary.grid.push(row);
-                }
-            }
+            graphs.push({ label, summary: graphSummary });
         }
-        if (typeof source.prompt === 'string') {
-            const parsed = parseJson(source.prompt);
-            const text = source.prompt.trim();
-            const looksLikeStructuredPayload = /^[{[]/.test(text);
-            if (!parsed && !looksLikeStructuredPayload && text && !summary.positive.some(entry => entry.text === text)) {
-                if (summary.positive.length < MAX_SUMMARY_ITEMS) summary.positive.push({ label: 'Prompt', text });
-                else summary.limited = true;
-            }
+
+        // (B) プラットフォーム記録（形で判定する。REQ-C3）。
+        // REQ-C3 / 追補2: `extraMetadata` / `generation_data` に加えて、Comment や
+        // Description に入った記録形 JSON も同じ解釈器へ回す（動画の WebM
+        // COMMENT タグ等）。形が記録でなければ null が返る。
+        const records = [];
+        for (const [label, value] of [
+            ['extraMetadata', source.extraMetadata],
+            ['generation_data', source.generation_data],
+            ['invokeai_metadata', source.invokeai_metadata],
+            ['sui_image_params', source.sui_image_params],
+            ['sd-metadata', source['sd-metadata']],
+            ['Description', source.Description],
+            ['Comment', source.Comment],
+        ]) {
+            if (value == null || value === '') continue;
+            const record = parsePlatformRecord(value);
+            if (record) records.push({ label, record });
         }
-        if (source.negative_prompt != null) {
-            const negative = display(source.negative_prompt);
-            if (negative && !summary.negative.some(entry => entry.text === negative)) {
-                if (summary.negative.length < MAX_SUMMARY_ITEMS) summary.negative.push({ label: 'Negative Prompt', text: negative });
-                else summary.limited = true;
+
+        // (C) A1111 parameters。
+        const a1111 = parseA1111Parameters(source.parameters);
+
+        // コンテナ自身が持つ素のプロンプト（動画の PROMPT タグ等）。
+        const containerText = typeof source.prompt === 'string' && !looksStructured(source.prompt)
+            ? source.prompt.trim()
+            : '';
+        const containerNegative = display(source.negative_prompt);
+
+        // 完全なペア（正・負の両方）を持つ記録を優先する（D2）。
+        const hasPair = item => item.summary.positive.length > 0 && item.summary.negative.length > 0;
+        const graphPrimary = graphs.find(hasPair) ||
+            graphs.find(item => item.summary.positive.length > 0 || item.summary.negative.length > 0) || null;
+        const recordHasPair = item => Boolean(item.record.positive && item.record.negative);
+        const recordPrimary = records.find(recordHasPair) ||
+            records.find(item => item.record.positive || item.record.negative) || null;
+
+        if (graphPrimary) {
+            // (A) サンプラーに接続されたグラフが正。正／負は同一の記録から取る。
+            summary.primary = 'graph';
+            appendEntries(summary.positive, entrySeen.positive, graphPrimary.summary.positive);
+            appendEntries(summary.negative, entrySeen.negative, graphPrimary.summary.negative);
+        } else if (recordPrimary) {
+            // (B) プラットフォーム記録が正。container の素の値より記録のペアを採る（D2）。
+            summary.primary = 'record';
+            if (recordPrimary.record.positive) {
+                appendEntries(summary.positive, entrySeen.positive, [
+                    { label: recordPrimary.label, text: recordPrimary.record.positive },
+                ]);
             }
+            if (recordPrimary.record.negative) {
+                appendEntries(summary.negative, entrySeen.negative, [
+                    { label: recordPrimary.label, text: recordPrimary.record.negative },
+                ]);
+            }
+            summary.platform = {
+                source: recordPrimary.label,
+                label: recordPrimary.label,
+                reason: 'graph-prompts-unresolved',
+            };
+        } else if (containerText || containerNegative) {
+            summary.primary = 'container';
+            if (containerText) appendEntries(summary.positive, entrySeen.positive, [{ label: 'Prompt', text: containerText }]);
+            if (containerNegative) appendEntries(summary.negative, entrySeen.negative, [{ label: 'Negative Prompt', text: containerNegative }]);
+        } else if (a1111) {
+            // (C) A1111 parameters。由来を明示する。
+            summary.primary = 'parameters';
+            summary.fallback = {
+                source: 'parameters',
+                format: 'a1111',
+                reason: 'graph-prompts-unresolved',
+                positive: a1111.positive,
+                negative: a1111.negative,
+                settings: a1111.settings,
+            };
         }
+
+        // Grid: 正の記録を優先し、欠けた項目だけ他記録で補完する（REQ-C2）。
+        const gridSeen = new Set();
+        const addGridRow = row => {
+            if (!row || row.key == null || row.key === '') return;
+            if (row.value == null || row.value === '') return;
+            if (isSentinelValue(row.key, row.value)) return;
+            const key = String(row.key).toLowerCase();
+            if (gridSeen.has(key)) return;
+            if (summary.grid.length >= MAX_SUMMARY_ITEMS) {
+                summary.limited = true;
+                return;
+            }
+            gridSeen.add(key);
+            summary.grid.push({ key: row.key, value: String(row.value) });
+        };
+        if (summary.primary === 'graph') graphPrimary.summary.grid.forEach(addGridRow);
+        else if (summary.primary === 'record') recordPrimary.record.grid.forEach(addGridRow);
+        else if (summary.primary === 'parameters') a1111GridRows(source.parameters).forEach(addGridRow);
+        for (const item of graphs) item.summary.grid.forEach(addGridRow);
+        for (const item of records) item.record.grid.forEach(addGridRow);
+        if (a1111) a1111GridRows(source.parameters).forEach(addGridRow);
+
+        // Models / LoRAs: 正の記録を先に、記録側にしか無いものは記録から（REQ-C3）。
+        if (summary.primary === 'graph') {
+            appendEntries(summary.models, entrySeen.models, graphPrimary.summary.models);
+            appendEntries(summary.loras, entrySeen.loras, graphPrimary.summary.loras);
+        } else if (summary.primary === 'record') {
+            appendEntries(summary.models, entrySeen.models, recordPrimary.record.models);
+            appendEntries(summary.loras, entrySeen.loras, recordPrimary.record.loras);
+        }
+        // グラフは表示対象そのものなので、正でなくても models／LoRAs を拾う。
+        // 記録側は「正の記録」だけを見る（D2）。他の記録のモデル名は混ぜない。
+        for (const item of graphs) {
+            appendEntries(summary.models, entrySeen.models, item.summary.models);
+            appendEntries(summary.loras, entrySeen.loras, item.summary.loras);
+        }
+        // Unconnected はグラフの表示補助。アンカーの無いグラフは自分で空を返す。
+        for (const item of graphs) {
+            appendEntries(summary.unconnected, entrySeen.unconnected, item.summary.unconnected);
+        }
+
         if (source.model != null) {
             const model = display(source.model);
             if (model && !summary.models.some(entry => entry.text === model)) {
@@ -464,7 +1749,12 @@
         return summary;
     }
 
-    const api = { normalizeGraph, summarize };
+    const api = {
+        normalizeGraph, summarize, parseA1111Parameters,
+        parsePlatformRecord, isSentinelValue, a1111GridRows,
+        registerTextResolver, resetTextResolvers,
+        registerOutputSlots, registerLoraResolver, resetLoraResolvers,
+    };
     root.ComfyUIParser = api;
     if (typeof module !== 'undefined' && module.exports) module.exports = api;
 })(typeof window !== 'undefined' ? window : globalThis);

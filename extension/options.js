@@ -11,8 +11,12 @@ const DEFAULT_SETTINGS = {
     showAnalyzingBadge: true,
     analyzeEverywhere: false,
     excludedSites: [],
-    ignoredMetadataKeys: ['XML:com.adobe.xmp'],
-    ignoredSoftware: ['Adobe Photoshop', 'Adobe ImageReady', 'Celsys Studio Tool', 'GIMP', 'Paint.NET'],
+    // ベンダー抑制の既定は持たない（REQ-2.1）。ユーザーが明示的に追加した
+    // ときだけ効かせる。
+    // settings_loader.js の DEFAULT_SETTINGS と同じ値にする（両方の既定が
+    // 食い違うと、初回起動とページ側で挙動が変わる）。
+    ignoredMetadataKeys: [],
+    ignoredSoftware: [],
     downloaderFolderMode: 'id_pageTitle',
     downloaderBaseFolder: 'AI_Meta_Viewer',
     downloaderUseRoot: false,
@@ -34,6 +38,57 @@ const DEFAULT_SETTINGS = {
     sectionDefaultOpenOther: false,
     version: chrome.runtime.getManifest().version
 };
+
+// 旧既定の抑制リスト。保存済み設定がこれと完全に一致する場合だけ、
+// 抑制なしの新しい既定へ移行する（ユーザーが編集したリストは触らない）。
+// 同じ処理が settings_loader.js にもある（content script 側はこのページを
+// 読み込まないため）。どちらかを変えるときは必ず両方を揃えること。
+const LEGACY_DEFAULT_SUPPRESSION = Object.freeze({
+    ignoredMetadataKeys: Object.freeze(['XML:com.adobe.xmp']),
+    ignoredSoftware: Object.freeze([
+        'Adobe Photoshop', 'Adobe ImageReady', 'Celsys Studio Tool', 'GIMP', 'Paint.NET',
+    ]),
+});
+
+function sameStringSet(value, expected) {
+    if (!Array.isArray(value) || value.length !== expected.length) return false;
+    const remaining = value.slice();
+    for (const item of expected) {
+        const index = remaining.indexOf(item);
+        if (index < 0) return false;
+        remaining.splice(index, 1);
+    }
+    return remaining.length === 0;
+}
+
+// 抑制リストの移行は一度だけ適用する（settings_loader.js と同じ規則・同じ印）。
+const SUPPRESSION_MIGRATION_VERSION = 2;
+
+/**
+ * 旧既定値のままの保存済み抑制リストを新しい既定（抑制なし）へ移行する。
+ * 移行済みの設定はそのまま返す（明示保存した値は触らない）。
+ * @param {Object} settings - chrome.storage から読んだ設定
+ * @returns {Object} 移行後の設定
+ */
+function migrateLegacyDefaultSettings(settings) {
+    if (!settings || typeof settings !== 'object' || Array.isArray(settings)) return settings;
+    if (Number(settings.suppressionDefaultsMigrated) >= SUPPRESSION_MIGRATION_VERSION) return settings;
+    const migrated = { ...settings, suppressionDefaultsMigrated: SUPPRESSION_MIGRATION_VERSION };
+    for (const key of Object.keys(LEGACY_DEFAULT_SUPPRESSION)) {
+        if (sameStringSet(migrated[key], LEGACY_DEFAULT_SUPPRESSION[key])) migrated[key] = [];
+    }
+    return migrated;
+}
+
+// Level 1（全検知デバッグ）と Level 2（強制フル取得）は排他。
+// Level 2 は Level 1 を含むため、両方を同時に有効にはしない。
+function normalizeDebugLevels(settings) {
+    const forceFullFetch = settings && settings.debugForceFullFetch === true;
+    return {
+        debugForceFullFetch: forceFullFetch,
+        debugAllDetections: forceFullFetch ? false : Boolean(settings && settings.debugAllDetections === true),
+    };
+}
 
 // DOM Elements
 const debugModeCheckbox = document.getElementById('debugMode');
@@ -219,15 +274,63 @@ function applyI18n() {
     });
 }
 
+// 片方を有効にしたらもう片方は解除し、Level 2 が有効な間は Level 1 を無効化して
+// 「Level 2 が Level 1 を含む」ことを UI でも表す。
+function syncDebugLevelInputs(changed) {
+    if (!debugAllDetectionsCheckbox || !debugForceFullFetchCheckbox) return;
+    if (changed === 'level1' && debugAllDetectionsCheckbox.checked) {
+        debugForceFullFetchCheckbox.checked = false;
+    }
+    if (changed === 'level2' && debugForceFullFetchCheckbox.checked) {
+        debugAllDetectionsCheckbox.checked = false;
+    }
+    debugAllDetectionsCheckbox.disabled = debugForceFullFetchCheckbox.checked === true;
+    const item = typeof debugAllDetectionsCheckbox.closest === 'function'
+        ? debugAllDetectionsCheckbox.closest('.setting-item')
+        : null;
+    if (item && item.classList) item.classList.toggle('setting-item-muted', debugAllDetectionsCheckbox.disabled);
+}
+
+// 排他の配線はページ初期化の他の処理から独立させる。options.js は body 末尾で
+// 読み込まれるため要素は揃っており、ここで配線すれば初期化の途中で例外が出ても
+// 「Level 1 と Level 2 が同時に ON」という状態にはできない。
+function attachDebugLevelExclusivity() {
+    if (!debugAllDetectionsCheckbox || !debugForceFullFetchCheckbox) return;
+    if (!debugAllDetectionsCheckbox.__aiMetaViewerLevelWired) {
+        debugAllDetectionsCheckbox.__aiMetaViewerLevelWired = true;
+        debugAllDetectionsCheckbox.addEventListener('change', () => syncDebugLevelInputs('level1'));
+        debugForceFullFetchCheckbox.addEventListener('change', () => syncDebugLevelInputs('level2'));
+    }
+    syncDebugLevelInputs();
+}
+
+if (typeof document !== 'undefined' && document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', attachDebugLevelExclusivity);
+} else {
+    attachDebugLevelExclusivity();
+}
+
 // Load settings
 async function loadSettings() {
     applyI18n(); // Apply translations first
 
-    const settings = await chrome.storage.sync.get(DEFAULT_SETTINGS);
+    const stored = await chrome.storage.sync.get(DEFAULT_SETTINGS);
+    const settings = migrateLegacyDefaultSettings(stored);
+    // 移行を一度だけにするため、印を保存しておく。
+    if (settings !== stored && settings.suppressionDefaultsMigrated &&
+        Number(stored.suppressionDefaultsMigrated) !== settings.suppressionDefaultsMigrated) {
+        try {
+            await chrome.storage.sync.set({ suppressionDefaultsMigrated: settings.suppressionDefaultsMigrated });
+        } catch (error) {
+            // 保存できなくてもこの読み込みは移行後の値を使う。
+        }
+    }
 
     if (debugModeCheckbox) debugModeCheckbox.checked = settings.debugMode;
-    if (debugAllDetectionsCheckbox) debugAllDetectionsCheckbox.checked = settings.debugAllDetections;
-    if (debugForceFullFetchCheckbox) debugForceFullFetchCheckbox.checked = settings.debugForceFullFetch;
+    const debugLevels = normalizeDebugLevels(settings);
+    if (debugAllDetectionsCheckbox) debugAllDetectionsCheckbox.checked = debugLevels.debugAllDetections;
+    if (debugForceFullFetchCheckbox) debugForceFullFetchCheckbox.checked = debugLevels.debugForceFullFetch;
+    syncDebugLevelInputs();
     if (errorNotificationCheckbox) errorNotificationCheckbox.checked = settings.errorNotification;
     if (minPixelCountInput) minPixelCountInput.value = settings.minPixelCount;
     if (minImageSizeInput) minImageSizeInput.value = settings.minImageSize;
@@ -303,8 +406,10 @@ async function saveSettings() {
 
     const settings = {
         debugMode: debugModeCheckbox ? debugModeCheckbox.checked : false,
-        debugAllDetections: debugAllDetectionsCheckbox ? debugAllDetectionsCheckbox.checked : false,
-        debugForceFullFetch: debugForceFullFetchCheckbox ? debugForceFullFetchCheckbox.checked : false,
+        ...normalizeDebugLevels({
+            debugAllDetections: debugAllDetectionsCheckbox ? debugAllDetectionsCheckbox.checked : false,
+            debugForceFullFetch: debugForceFullFetchCheckbox ? debugForceFullFetchCheckbox.checked : false,
+        }),
         errorNotification: errorNotificationCheckbox ? errorNotificationCheckbox.checked : false,
         minPixelCount: parseInt(minPixelCountInput ? minPixelCountInput.value : '250000', 10) || 250000,
         minImageSize: parseInt(minImageSizeInput ? minImageSizeInput.value : '200', 10) || 200,
@@ -430,6 +535,7 @@ function updateBaseFolderVisibility() {
 
 // Event Listeners
 document.addEventListener('DOMContentLoaded', () => {
+    attachDebugLevelExclusivity();
     loadSettings();
 
     if (saveBtn) saveBtn.addEventListener('click', saveSettings);
@@ -483,3 +589,10 @@ document.addEventListener('DOMContentLoaded', () => {
         });
     }
 });
+
+// テスト用エクスポート（既存の ui.js / comfyui_parser.js と同じ方針）
+if (typeof window !== 'undefined') {
+    window.normalizeDebugLevels = normalizeDebugLevels;
+    window.syncDebugLevelInputs = syncDebugLevelInputs;
+    window.attachDebugLevelExclusivity = attachDebugLevelExclusivity;
+}

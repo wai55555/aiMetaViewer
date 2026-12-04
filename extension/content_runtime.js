@@ -7,6 +7,15 @@
         debounceMs: 100,
         safetyIntervalMs: 800,
     });
+    // 恒久的に失敗するページ（about:blank フレームやソフトナビゲーション直後など）で
+    // バッジ操作のたびに注入を試み続けないための上限。
+    // 同じ URL では maxConsecutiveFailures 回まで、その後は failureCooldownMs 経過で再開する。
+    const LAZY_MODULE_RETRY_DEFAULTS = Object.freeze({
+        maxConsecutiveFailures: 3,
+        failureCooldownMs: 30000,
+        // Service Worker が応答しない場合に永久待ちしないための上限。
+        requestTimeoutMs: 8000,
+    });
 
     function getHashlessUrl(value) {
         if (typeof value !== 'string') return '';
@@ -96,39 +105,116 @@
         const moduleName = typeof options.moduleName === 'string' ? options.moduleName : 'ui';
         const sendMessage = typeof options.sendMessage === 'function' ? options.sendMessage : async () => ({ success: false });
         const isReady = typeof options.isReady === 'function' ? options.isReady : () => false;
+        const now = typeof options.now === 'function' ? options.now : () => Date.now();
+        const getUrl = typeof options.getUrl === 'function'
+            ? options.getUrl
+            : () => (typeof globalObject.location?.href === 'string' ? globalObject.location.href : '');
+        const maxConsecutiveFailures = Number.isFinite(options.maxConsecutiveFailures)
+            ? Math.max(1, options.maxConsecutiveFailures)
+            : LAZY_MODULE_RETRY_DEFAULTS.maxConsecutiveFailures;
+        const failureCooldownMs = Number.isFinite(options.failureCooldownMs)
+            ? Math.max(0, options.failureCooldownMs)
+            : LAZY_MODULE_RETRY_DEFAULTS.failureCooldownMs;
+        const requestTimeoutMs = Number.isFinite(options.requestTimeoutMs)
+            ? Math.max(0, options.requestTimeoutMs)
+            : LAZY_MODULE_RETRY_DEFAULTS.requestTimeoutMs;
         let loaded = false;
         let inFlight = null;
+        let inFlightUrl = '';
+        let failures = 0;
+        let lastFailureAt = 0;
+        let failureUrl = getUrl();
+
+        function injectionFailedError() {
+            const error = new Error('Lazy module injection failed');
+            error.code = 'lazy-module-injection-failed';
+            return error;
+        }
+
+        // URL が変われば失敗回数を数え直す。同じ URL で上限に達したら
+        // クールダウンが明けるまで注入要求を送らない。
+        function retryAllowed() {
+            const url = getUrl();
+            if (url !== failureUrl) {
+                failureUrl = url;
+                failures = 0;
+                lastFailureAt = 0;
+            }
+            if (failures < maxConsecutiveFailures) return true;
+            return (now() - lastFailureAt) >= failureCooldownMs;
+        }
 
         function ensure() {
             if (loaded || isReady()) {
                 loaded = true;
                 return Promise.resolve({ success: true, cached: true });
             }
-            if (inFlight) return inFlight;
-            inFlight = Promise.resolve()
-                .then(() => sendMessage({ action: 'ensureModule', module: moduleName }))
+            // 進行中の要求は、同じ URL のためのものだけを共有する。SPA 遷移後は
+            // 旧 URL の要求が navigation-mismatch で失敗するため、新しい URL の
+            // 呼び出しにその失敗を引き継がない。
+            const currentUrl = getUrl();
+            if (inFlight && inFlightUrl === currentUrl) return inFlight;
+            if (!retryAllowed()) {
+                const suppressed = injectionFailedError();
+                suppressed.suppressed = true;
+                return Promise.reject(suppressed);
+            }
+            // 失敗回数は「要求を始めたときの URL」に紐づける。ナビゲーション後に
+            // 旧 URL の要求が失敗しても、新 URL の失敗回数へは引き継がれない。
+            const requestUrl = currentUrl;
+            let timeoutId = null;
+            let request = null;
+            request = Promise.resolve()
+                .then(() => Promise.race([
+                    sendMessage({ action: 'ensureModule', module: moduleName }),
+                    new Promise((resolve, reject) => {
+                        timeoutId = setTimeout(
+                            () => reject(injectionFailedError()),
+                            requestTimeoutMs
+                        );
+                    }),
+                ]))
                 .then((response) => {
                     if (!response || response.success !== true) {
-                        const error = new Error('Lazy module injection failed');
-                        error.code = 'lazy-module-injection-failed';
-                        throw error;
+                        throw injectionFailedError();
                     }
                     loaded = true;
+                    failures = 0;
+                    lastFailureAt = 0;
                     return response;
                 })
+                .catch((error) => {
+                    // タイムアウトと sendMessage 自体の reject も失敗として数える。
+                    // 数えないとクールダウンに到達せず、応答しない Service Worker
+                    // に対して毎回タイムアウト分待ち続けることになる。
+                    failures += 1;
+                    lastFailureAt = now();
+                    failureUrl = requestUrl;
+                    throw error instanceof Error ? error : injectionFailedError();
+                })
                 .finally(() => {
-                    inFlight = null;
+                    if (timeoutId != null) clearTimeout(timeoutId);
+                    timeoutId = null;
+                    // 追い越された要求が、後から始まった要求の記録を消さない。
+                    if (inFlight === request) {
+                        inFlight = null;
+                        inFlightUrl = '';
+                    }
                 });
-            return inFlight;
+            inFlight = request;
+            inFlightUrl = requestUrl;
+            return request;
         }
 
         return {
             ensure,
             isLoaded: () => loaded || isReady(),
+            failureCount: () => failures,
         };
     }
 
     globalObject.SPA_URL_TRACKER_DEFAULTS = SPA_URL_TRACKER_DEFAULTS;
+    globalObject.LAZY_MODULE_RETRY_DEFAULTS = LAZY_MODULE_RETRY_DEFAULTS;
     globalObject.getHashlessUrl = getHashlessUrl;
     globalObject.matchesExcludedSitePattern = matchesExcludedSitePattern;
     globalObject.createSpaUrlTracker = createSpaUrlTracker;

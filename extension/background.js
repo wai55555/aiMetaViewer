@@ -278,10 +278,16 @@ function createInitializationUnavailableResult() {
 }
 
 try {
-    importScripts('shared_diagnostics.js', 'pako.js', 'jszip.min.js', 'parser.js', 'video_parser.js', 'video_range_reader.js', 'png_metadata_scanner.js');
+    importScripts('shared_diagnostics.js', 'metadata_classifier.js', 'pako.js', 'jszip.min.js', 'parser.js', 'video_parser.js', 'video_range_reader.js', 'png_metadata_scanner.js');
     initializationState = INITIALIZATION_STATES.READY;
 } catch (error) {
     emitFatalInitializationFailure();
+}
+
+// 分類器が読めなかった場合、表示ゲートは旧述語（キーの有無）へ退避する。
+// 静かに劣化させず、診断ログに 1 回だけ残す（R16）。
+if (typeof MetadataClassifier === 'undefined') {
+    debugLog('[AI Meta Viewer] classifier-missing: metadata_classifier.js was not loaded; the display gate falls back to key presence.');
 }
 
 // ブラウザAPI統一（Chrome/Firefox両対応）
@@ -352,7 +358,10 @@ const browserAPI = (() => {
 // 環境検出
 const isFirefox = typeof browser !== 'undefined';
 const isChrome = typeof chrome !== 'undefined' && !isFirefox;
-const PNG_SCANNER_CACHE_VERSION = 'png-scanner-v5';
+const PNG_SCANNER_CACHE_VERSION = 'png-scanner-v6';
+// 画素 LSB の署名だけを確認できた状態（通常メタデータは無い）。
+// 負キャッシュ（empty-confirmed）とは区別し、返却時も候補として扱う。
+const STEALTH_CANDIDATE_STATE = 'stealth-candidate';
 const CACHE_ENTRY_MARKER = 'aiMetaViewerCacheEntry';
 
 // 永続化LRUキャッシュクラス (browserAPI.storage.local使用)
@@ -434,6 +443,9 @@ class PersistentLRUCache {
             if (cachedValue && typeof cachedValue === 'object' && cachedValue[CACHE_ENTRY_MARKER] === true) {
                 if (cachedValue.scannerVersion && cachedValue.scannerVersion !== PNG_SCANNER_CACHE_VERSION) return undefined;
                 if (cachedValue.parserVersion && cachedValue.parserVersion !== PARSER_CACHE_VERSION) return undefined;
+                // 動画エントリは版数が一致しない限り使わない（判定を変えたときに
+                // 古い resolved を返してバッジが残るのを防ぐ）。
+                if (cachedValue.videoParserVersion && cachedValue.videoParserVersion !== VIDEO_PARSER_CACHE_VERSION) return undefined;
                 const metadata = cachedValue.metadata;
                 if (metadata && typeof metadata === 'object' && cachedValue.parserState) {
                     Object.defineProperty(metadata, 'cacheEntryState', {
@@ -441,6 +453,22 @@ class PersistentLRUCache {
                         enumerable: false,
                         configurable: true,
                     });
+                }
+                if (metadata && typeof metadata === 'object') {
+                    if (typeof cachedValue.animatedWebp === 'boolean') {
+                        Object.defineProperty(metadata, 'cacheEntryAnimatedWebp', {
+                            value: cachedValue.animatedWebp,
+                            enumerable: false,
+                            configurable: true,
+                        });
+                    }
+                    if (cachedValue.parserReason) {
+                        Object.defineProperty(metadata, 'cacheEntryReason', {
+                            value: cachedValue.parserReason,
+                            enumerable: false,
+                            configurable: true,
+                        });
+                    }
                 }
                 return metadata;
             }
@@ -488,12 +516,16 @@ class PersistentLRUCache {
 
             this.index.set(url, { t: Date.now(), s: size });
             this.totalBytes += size;
-            const cacheValue = options.scannerVersion || options.parserVersion || options.parserState
+            const cacheValue = options.scannerVersion || options.parserVersion || options.videoParserVersion ||
+                options.parserState || typeof options.animatedWebp === 'boolean' || options.parserReason
                 ? {
                     [CACHE_ENTRY_MARKER]: true,
                     ...(options.scannerVersion ? { scannerVersion: options.scannerVersion } : {}),
                     ...(options.parserVersion ? { parserVersion: options.parserVersion } : {}),
+                    ...(options.videoParserVersion ? { videoParserVersion: options.videoParserVersion } : {}),
                     ...(options.parserState ? { parserState: options.parserState } : {}),
+                    ...(typeof options.animatedWebp === 'boolean' ? { animatedWebp: options.animatedWebp } : {}),
+                    ...(options.parserReason ? { parserReason: options.parserReason } : {}),
                     metadata,
                 }
                 : metadata;
@@ -591,6 +623,10 @@ class PersistentLRUCache {
         }
     }
 }
+
+// 動画メタデータのキャッシュ版数。動画パーサの判定を変えたらこの値を上げる。
+// 旧版で保存されたエントリは読み出し時に捨てられ、次回表示で再解析される。
+const VIDEO_PARSER_CACHE_VERSION = 'video-parser-v3';
 
 // 永続キャッシュインスタンス
 const metadataCache = new PersistentLRUCache(2000);
@@ -782,10 +818,22 @@ class CivitaiDomainManager {
     static isCivitaiDomain(url) {
         try {
             const hostname = new URL(url).hostname.toLowerCase();
-            return hostname === 'civitai.com' || hostname.endsWith('.civitai.com');
+            return CivitaiDomainManager.isCivitaiHostname(hostname);
         } catch (e) {
             return false;
         }
+    }
+
+    /**
+     * ホスト名が Civitai（本家とミラー civitai.red）かどうか
+     * @param {string} hostname
+     * @returns {boolean}
+     */
+    static isCivitaiHostname(hostname) {
+        const lower = String(hostname || '').toLowerCase();
+        if (!lower) return false;
+        return lower === 'civitai.com' || lower.endsWith('.civitai.com') ||
+            lower === 'civitai.red' || lower.endsWith('.civitai.red');
     }
 
     /**
@@ -795,8 +843,7 @@ class CivitaiDomainManager {
      */
     static shouldExemptFromBlocking(domain) {
         if (!domain) return false;
-        const lowerDomain = domain.toLowerCase();
-        return lowerDomain === 'civitai.com' || lowerDomain.endsWith('.civitai.com');
+        return CivitaiDomainManager.isCivitaiHostname(domain);
     }
 
     /**
@@ -812,7 +859,7 @@ class CivitaiDomainManager {
                 rangeRequestBlockList.delete(domain);
                 debugLog('[AI Meta Viewer] Civitai block-list exemption applied during startup cleanup:', {
                     domain,
-                    reason: 'civitai.com domains must never be blocked for Range Request failures'
+                    reason: 'civitai.com / civitai.red domains must never be blocked for Range Request failures'
                 });
             });
             debugLog('[AI Meta Viewer] Startup cleanup removed Civitai domains from rangeRequestBlockList:', civitaiDomains);
@@ -901,7 +948,9 @@ const HTTP_OK_STATUS = 200;
 const HTTP_PARTIAL_CONTENT_STATUS = 206;
 
 // --- 解析の集約予算 ---
-const PARSER_CACHE_VERSION = 'parser-v2';
+// アニメーション WebP のマーカーを持たない旧エントリを引き継がないよう、
+// キャッシュ形式を変えた時点で版を上げる。
+const PARSER_CACHE_VERSION = 'parser-v4';
 // PNGの単一ファイルサイズ上限は撤廃したままにする。制御対象は同時性である。
 // content script は複数frame・複数tabから要求を送るため、Service Worker が
 // 唯一の集約点となる。以下の上限は必ずここで適用する。
@@ -1308,6 +1357,60 @@ function createReplayStream(bufferedChunks, reader) {
     };
 }
 
+// stealth 署名プローブ用に控える先頭バイトの上限（stream 経路）。
+const PNG_STREAM_PROBE_TAP_BYTES = 1024 * 1024;
+
+/**
+ * stream の先頭 bytes を上限付きで控えるラッパー。
+ * 署名プローブ（追補5 A'）は、既に流れている先頭 bytes だけで判定する。
+ * 追加の取得は行わず、上限を超えた分は捨てる。
+ * @param {Object} stream
+ * @param {number} limit
+ * @returns {Object} - stream 互換オブジェクト（headBytes 付き）
+ */
+function createHeadTapStream(stream, limit) {
+    const collected = [];
+    let total = 0;
+    const tap = chunk => {
+        if (total >= limit || !chunk || typeof chunk.length !== 'number') return;
+        const take = Math.min(chunk.length, limit - total);
+        if (take > 0) collected.push(chunk.subarray(0, take));
+        total += take;
+    };
+    return {
+        cancel: reason => (typeof stream.cancel === 'function' ? stream.cancel(reason) : Promise.resolve()),
+        cleanup: reason => (typeof stream.cleanup === 'function' ? stream.cleanup(reason) : Promise.resolve()),
+        getReader() {
+            const reader = stream.getReader();
+            return {
+                async read() {
+                    const record = await reader.read();
+                    if (record && record.done !== true && record.value) {
+                        const chunk = record.value instanceof Uint8Array
+                            ? record.value
+                            : new Uint8Array(record.value.buffer || record.value);
+                        tap(chunk);
+                    }
+                    return record;
+                },
+                cancel: reason => (typeof reader.cancel === 'function' ? reader.cancel(reason) : Promise.resolve()),
+                releaseLock: () => reader.releaseLock?.(),
+            };
+        },
+        /** 控えた先頭バイト（コピーを返す）。 */
+        headBytes() {
+            if (total === 0) return null;
+            const out = new Uint8Array(total);
+            let offset = 0;
+            for (const part of collected) {
+                out.set(part, offset);
+                offset += part.length;
+            }
+            return out;
+        },
+    };
+}
+
 /**
  * 全body stream の PNG 解析を集約ゲート配下で実行する。
  * ゲート枠を取得してから stream を開くため、枠待ちの間に転送を始めない。
@@ -1344,10 +1447,19 @@ async function runGatedPngStreamScan({ charge, context, openStream }) {
         clearTimeout(openTimer);
         openTimer = null;
         if (!stream) return null;
+        // 流れている先頭 bytes を控え、署名プローブに使う（追加取得なし）。
+        const tap = createHeadTapStream(stream, PNG_STREAM_PROBE_TAP_BYTES);
         const result = await scanPngMetadataStream(
-            withStallTimeout(stream, onStall, controller.signal),
-            { signal: controller.signal, debugAllDetections: context?.debugAllDetections === true }
+            withStallTimeout(tap, onStall, controller.signal),
+            {
+                signal: controller.signal,
+                debugAllDetections: context?.debugAllDetections === true,
+                forceStealth: context?.forceStealth === true,
+            }
         );
+        if (result && typeof result === 'object') {
+            result.streamHead = tap.headBytes();
+        }
         if (stalled) {
             const stallError = new Error(
                 `PNG stream stalled for more than ${PNG_STREAM_STALL_TIMEOUT_MS}ms.`
@@ -1391,6 +1503,7 @@ async function runGatedPngBufferScan({ buffer, charge, context }) {
         const result = scanPngMetadataBuffer(buffer, {
             signal: context?.signal ?? null,
             debugAllDetections: context?.debugAllDetections === true,
+            forceStealth: context?.forceStealth === true,
         });
         if (context?.signal?.aborted) throw createAnalysisAbortError();
         return result;
@@ -1440,15 +1553,181 @@ function getAnalysisContext(imageUrl) {
  * @param {string} [options.order] - 取り出し順
  * @returns {Promise<Object>} - handleFetchImageMetadata の結果
  */
+
+// ---------------------------------------------------------------------------
+// PNG 色情報のオンデマンド probe（Stealth 判定ボタンの可否判定用）
+// ---------------------------------------------------------------------------
+const PNG_INFO_PROBE_BYTES = 64;
+const PNG_INFO_PROBE_TIMEOUT_MS = 8000;
+const PNG_INFO_PROBE_CACHE_LIMIT = 512;
+// 失敗（401/403・タイムアウト等）は短時間だけ覚える。同じ URL のモーダルを
+// 開き直すたびに取りに行かないようにしつつ、権限や配信の回復後には再試行する。
+const PNG_INFO_PROBE_FAILURE_TTL_MS = 30 * 1000;
+const pngInfoProbeCache = new Map();
+// file:// は拡張子が実体を表す。PNG でないと分かるファイルは probe しない
+// （stealth は PNG 専用で、取得しても意味が無い。それ以上に、ローカルファイルの
+// 取得はブラウザ側で拒否されることがあり、その失敗がコンソールへ
+// "Not allowed to load local resource" として出る）。
+// ここで落とすのは probe だけで、メタデータ取得（バッジ）の経路には触れない。
+const NON_PNG_LOCAL_FILE = /\.(?:jpe?g|jfif|pjpeg|jpe|webp|gif|avif|bmp|dib|tiff?|heic|heif|svg|ico|mp4|m4v|mov|webm|mkv|ogv|mp3|wav|flac|pdf|txt|html?|json)$/i;
+
+/**
+ * 先頭数十 bytes だけを読み、PNG の IHDR 情報を返す。
+ * Range 非対応サーバでは body の先頭だけ読んで cancel するため、
+ * フル取得にはならない。
+ * @param {string} imageUrl
+ * @returns {Promise<Object>} - { success, format, colorType, bitDepth, hasAlpha, stealthEligible, ... }
+ */
+async function probePngInfo(imageUrl) {
+    if (typeof imageUrl !== 'string' || imageUrl.length === 0) return { success: false };
+    const cached = pngInfoProbeCacheable(imageUrl) ? readPngInfoProbe(imageUrl) : undefined;
+    if (cached) return cached;
+
+    // file:// はローカル読み出しなので Range に意味がなく、ヘッダを付けると
+    // 取得そのものが失敗することがある。先頭 64 bytes だけ読んで cancel すれば
+    // 通信量は HTTP の Range と同じ。
+    const isLocalFileUrl = /^file:/i.test(imageUrl);
+    if (isLocalFileUrl) {
+        // 拡張子で PNG でないと分かるローカルファイルは、取得せずに「対象外」を返す。
+        let pathname = '';
+        try {
+            pathname = new URL(imageUrl).pathname;
+        } catch (error) {
+            pathname = '';
+        }
+        if (NON_PNG_LOCAL_FILE.test(pathname)) {
+            return rememberPngInfoProbe(imageUrl, { success: true, format: 'not-png' });
+        }
+    }
+
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), PNG_INFO_PROBE_TIMEOUT_MS);
+    try {
+        const response = await fetch(imageUrl, {
+            redirect: 'follow',
+            signal: controller.signal,
+            ...(isLocalFileUrl ? {} : { headers: { Range: `bytes=0-${PNG_INFO_PROBE_BYTES - 1}` } }),
+        });
+        if (!response.ok && response.status !== HTTP_PARTIAL_CONTENT_STATUS) {
+            return rememberPngInfoProbe(imageUrl, { success: false, status: response.status });
+        }
+        const head = await readHeadBytes(response, PNG_INFO_PROBE_BYTES);
+        const info = typeof parsePngIhdrInfo === 'function' ? parsePngIhdrInfo(head) : null;
+        const result = info
+            ? { success: true, ...info }
+            : { success: true, format: 'not-png' };
+        return rememberPngInfoProbe(imageUrl, result);
+    } catch (error) {
+        return rememberPngInfoProbe(imageUrl, {
+            success: false,
+            errorType: error?.name === 'AbortError' ? 'timeout' : 'unknown',
+        });
+    } finally {
+        clearTimeout(timer);
+    }
+}
+
+/**
+ * probe 結果をキャッシュしてよい URL か。
+ * @param {string} imageUrl
+ * @returns {boolean}
+ */
+function pngInfoProbeCacheable(imageUrl) {
+    return !/^file:/i.test(String(imageUrl || ''));
+}
+
+/**
+ * probe 結果を上限付きでキャッシュする。
+ * @param {string} imageUrl
+ * @param {Object} result
+ * @returns {Object} - 渡された result
+ */
+function rememberPngInfoProbe(imageUrl, result) {
+    // ローカルファイルは同じパスのまま差し替わり得る。キャッシュすると
+    // 差し替え後も古い判定（not-png 等）が残り、ボタンが出なくなる。
+    if (!pngInfoProbeCacheable(imageUrl)) return result;
+    if (pngInfoProbeCache.size >= PNG_INFO_PROBE_CACHE_LIMIT) {
+        const oldest = pngInfoProbeCache.keys().next().value;
+        if (oldest !== undefined) pngInfoProbeCache.delete(oldest);
+    }
+    // 失敗だけ有効期限を持たせる（成功した判定は変わらない）。
+    const expiresAt = result && result.success === false ? Date.now() + PNG_INFO_PROBE_FAILURE_TTL_MS : 0;
+    pngInfoProbeCache.set(imageUrl, { result, expiresAt });
+    return result;
+}
+
+/**
+ * probe キャッシュを読む（失敗エントリは期限切れなら捨てる）。
+ * @param {string} imageUrl
+ * @returns {Object|undefined}
+ */
+function readPngInfoProbe(imageUrl) {
+    const entry = pngInfoProbeCache.get(imageUrl);
+    if (!entry) return undefined;
+    if (entry.expiresAt && entry.expiresAt <= Date.now()) {
+        pngInfoProbeCache.delete(imageUrl);
+        return undefined;
+    }
+    return entry.result;
+}
+
+/**
+ * レスポンス先頭の必要 bytes だけを読み、残りは破棄する。
+ * @param {Response} response
+ * @param {number} limit
+ * @returns {Promise<Uint8Array>}
+ */
+async function readHeadBytes(response, limit) {
+    if (response.body && typeof response.body.getReader === 'function') {
+        const reader = response.body.getReader();
+        const chunks = [];
+        let total = 0;
+        try {
+            while (total < limit) {
+                const record = await reader.read();
+                if (record.done) break;
+                const chunk = record.value instanceof Uint8Array
+                    ? record.value
+                    : new Uint8Array(record.value);
+                chunks.push(chunk);
+                total += chunk.byteLength;
+            }
+        } finally {
+            try { await reader.cancel(); } catch (cancelError) { /* ignore */ }
+            try { reader.releaseLock(); } catch (releaseError) { /* ignore */ }
+        }
+        const head = new Uint8Array(Math.min(total, limit));
+        let offset = 0;
+        for (const chunk of chunks) {
+            const take = Math.min(chunk.byteLength, head.length - offset);
+            if (take <= 0) break;
+            head.set(chunk.subarray(0, take), offset);
+            offset += take;
+        }
+        return head;
+    }
+    const buffer = await response.arrayBuffer();
+    return new Uint8Array(buffer).subarray(0, limit);
+}
+
 function requestImageMetadata(imageUrl, { tabId = null, priority = ANALYSIS_PRIORITY_BATCH,
-    order = ANALYSIS_ORDER_FIFO } = {}) {
+    order = ANALYSIS_ORDER_FIFO, forceStealth = false, skipAnimatedWebp = false } = {}) {
     const existing = inFlightAnalyses.get(imageUrl);
     if (existing && !existing.settled && existing.signal && !existing.signal.aborted) {
-        existing.activeRefs += 1;
-        // 後から届いた高優先度要求へ引き上げる
-        if (priority > existing.priority) existing.priority = priority;
-        if (tabId !== null) existing.tabIds.add(tabId);
-        return existing.promise;
+        if (existing.forceStealth === forceStealth &&
+            existing.skipAnimatedWebp === skipAnimatedWebp) {
+            existing.activeRefs += 1;
+            // 後から届いた高優先度要求へ引き上げる
+            if (priority > existing.priority) existing.priority = priority;
+            if (tabId !== null) existing.tabIds.add(tabId);
+            return existing.promise;
+        }
+        // Stealth 強制判定と通常解析は同じ結果を共有できないため、
+        // 進行中の解析が終わってから要求し直す。再要求の結果をそのまま
+        // 呼び出し元へ返す（`finally` は戻り値を捨ててしまう）。
+        return existing.promise.then(() => requestImageMetadata(imageUrl, {
+            tabId, priority, order, forceStealth, skipAnimatedWebp,
+        }));
     }
 
     const controller = new AbortController();
@@ -1463,6 +1742,8 @@ function requestImageMetadata(imageUrl, { tabId = null, priority = ANALYSIS_PRIO
         tabIds: new Set(tabId === null ? [] : [tabId]),
         debugAllDetections: isDebugDetectionEnabled(),
         debugForceFullFetch: settings?.debugForceFullFetch === true,
+        forceStealth,
+        skipAnimatedWebp,
         promise: null,
     };
     inFlightAnalyses.set(imageUrl, entry);
@@ -1475,7 +1756,7 @@ function requestImageMetadata(imageUrl, { tabId = null, priority = ANALYSIS_PRIO
                 order: entry.order,
                 signal: entry.signal,
             });
-            return await handleFetchImageMetadata(imageUrl);
+            return applyMetadataDisplayGate(await handleFetchImageMetadata(imageUrl));
         } catch (error) {
             debugLog('[AI Meta Viewer] Analysis rejected before completion:', {
                 url: imageUrl,
@@ -1498,7 +1779,7 @@ function requestImageMetadata(imageUrl, { tabId = null, priority = ANALYSIS_PRIO
 }
 
 function requestVideoMetadata(videoUrl, { tabId = null } = {}) {
-    const cacheUrl = `video-metadata-v1:${videoUrl}`;
+    const cacheUrl = `video-metadata-v2:${videoUrl}`;
     const existing = inFlightVideoAnalyses.get(cacheUrl);
     if (existing && !existing.settled && !existing.signal?.aborted) {
         existing.activeRefs += 1;
@@ -1549,7 +1830,7 @@ function requestVideoMetadata(videoUrl, { tabId = null } = {}) {
 }
 
 function cancelVideoMetadata(videoUrl) {
-    const entry = inFlightVideoAnalyses.get(`video-metadata-v1:${videoUrl}`);
+    const entry = inFlightVideoAnalyses.get(`video-metadata-v2:${videoUrl}`);
     if (!entry || entry.settled || entry.activeRefs <= 0) return false;
     entry.activeRefs -= 1;
     if (entry.activeRefs > 0 || !entry.controller) return false;
@@ -1652,9 +1933,144 @@ function hasMetadataPayload(metadata) {
         Object.keys(metadata).some(key => key !== 'isIncomplete' && key !== 'requiresTailFetch'));
 }
 
+/**
+ * 抽出結果に表示の根拠（生成シグナル／workflow シグナル）があるか。
+ * 分類は metadata_classifier.js が唯一の正（原則2）。分類器が読めていない
+ * 場合だけ従来の「キーが1つでもあれば有る」へ退避する。
+ * @param {Object|null} metadata
+ * @returns {boolean}
+ */
+function hasDisplayableMetadata(metadata) {
+    if (!metadata || typeof metadata !== 'object') return false;
+    if (typeof MetadataClassifier !== 'undefined' && MetadataClassifier) {
+        return MetadataClassifier.hasDisplaySignal(metadata);
+    }
+    return hasMetadataPayload(metadata);
+}
+
+/**
+ * 表示ゲート（原則1 / REQ-G1〜G7）。
+ * 来歴・日時・署名・Software だけの結果は「メタデータなし」と同じ契約へ
+ * 落とす。抽出そのものは変えない: キャッシュには生のメタデータが残るので、
+ * 取得済みのデータを捨てずに表示だけを止める。
+ * @param {Object} result - handleFetchImageMetadata の戻り値
+ * @returns {Object} - 表示ゲート適用後の結果
+ */
+function applyMetadataDisplayGate(result) {
+    if (!result || typeof result !== 'object') return result;
+    if (result.success !== true) return result;
+    if (result.analysisState && result.analysisState !== 'resolved') return result;
+    const metadata = result.metadata;
+    if (!metadata || typeof metadata !== 'object') return result;
+    // 途中までしか読めていない結果は、表示可否ではなく取得継続の話。
+    if (metadata.metadataPartial === true || result.metadataPartial === true) return result;
+    if (hasDisplayableMetadata(metadata)) return result;
+    // 追補5 A': 画素 LSB の署名だけを確認できた PNG は、生成記録ではないが
+    // stealth 全文抽出への導線として表示を成立させる。来歴は Other に残す。
+    if (result.stealthCandidate === true) return result;
+
+    const downgraded = {
+        ...result,
+        metadata: {},
+        analysisState: 'confirmed-empty',
+    };
+    if (result.parserState === 'resolved') downgraded.parserState = 'empty-confirmed';
+    // オンデマンドの Stealth 走査は通常メタデータとは別の結果を持つ。
+    if (result.stealth) downgraded.stealth = result.stealth;
+    if (result.debug) downgraded.debug = result.debug;
+    return downgraded;
+}
+
+/**
+ * not-found になった PNG のネガティブキャッシュを書く。
+ *
+ * 通常の走査では常に書く。強制走査では、走査前が署名候補だった場合だけ書く
+ * （候補を残すと、再訪のたびにバッジだけが出て走査しても「なし」になる）。
+ * 走査で payload が見つかった場合はここへ来ない（候補はそのまま維持される）。
+ *
+ * @param {string} imageUrl
+ * @param {{forcedStealthScan:boolean, stealthCandidate:boolean,
+ *   cachedStateBeforeScan:(string|undefined), cache:(Object|null)}} options
+ * @returns {Promise<boolean>} 書いたら true
+ */
+async function cachePngNotFoundState(imageUrl, options = {}) {
+    const { forcedStealthScan, stealthCandidate, cachedStateBeforeScan } = options;
+    const cache = options.cache === undefined ? metadataCache : options.cache;
+    const wasCandidate = cachedStateBeforeScan === STEALTH_CANDIDATE_STATE;
+    if (forcedStealthScan && stealthCandidate !== true && !wasCandidate) return false;
+    if (!cache) return false;
+    await cache.set(imageUrl, {}, {
+        scannerVersion: PNG_SCANNER_CACHE_VERSION,
+        parserState: 'empty-confirmed',
+        animatedWebp: false,
+    });
+    return true;
+}
+
+/**
+ * キャッシュ済みの結果を、要求されたアニメーション WebP の指定で使い回せるか。
+ *
+ * キャッシュは URL だけをキーにしているため、`skipAnimatedWebp` の指定が
+ * 違う要求へ同じ結果を返さない。アニメーションかどうかの記録が無い旧エントリは
+ * 「不明」として取り直す（skip の指定を無視して表示してしまわない）。
+ *
+ * @param {Object} cachedMetadata - キャッシュから読んだメタデータ
+ * @param {boolean} skipAnimatedWebp - 今回の要求の指定
+ * @returns {{reuse:boolean, skip:boolean}} - reuse: 使い回す / skip: 空として打ち切る
+ */
+function resolveAnimatedWebpCacheUse(cachedMetadata, skipAnimatedWebp) {
+    if (!cachedMetadata || typeof cachedMetadata !== 'object') return { reuse: true, skip: false };
+    const state = cachedMetadata.cacheEntryAnimatedWebp;
+    const animatedState = typeof state === 'boolean' ? state : null;
+    if (skipAnimatedWebp !== true) {
+        // skip 用に作られた空の結果を、skip を要さない要求へ返さない。
+        return cachedMetadata.cacheEntryReason === 'animated-webp-skipped'
+            ? { reuse: false, skip: false }
+            : { reuse: true, skip: false };
+    }
+    if (animatedState === true) return { reuse: false, skip: true };
+    if (animatedState === null) return { reuse: false, skip: false };
+    return { reuse: true, skip: false };
+}
+
+/**
+ * 解析前のキャッシュ判定。アニメーション WebP の指定を反映したうえで、
+ * 「そのまま使う」「取り直す」「空として打ち切る」のどれかを返す。
+ *
+ * @param {Object|undefined} cachedMetadata - キャッシュから読んだ値
+ * @param {boolean} skipAnimatedWebp - 今回の要求の指定
+ * @returns {{cachedMetadata:(Object|undefined), skipResult:(Object|null)}}
+ */
+function resolveImageCacheRead(cachedMetadata, skipAnimatedWebp) {
+    if (cachedMetadata === undefined) return { cachedMetadata: undefined, skipResult: null };
+    const use = resolveAnimatedWebpCacheUse(cachedMetadata, skipAnimatedWebp);
+    if (use.skip) {
+        return {
+            cachedMetadata: undefined,
+            skipResult: {
+                success: true,
+                metadata: {},
+                analysisState: 'confirmed-empty',
+                parserState: 'unsupported-format',
+                cached: true,
+            },
+        };
+    }
+    return { cachedMetadata: use.reuse ? cachedMetadata : undefined, skipResult: null };
+}
+
 function mergeWebpStreamMetadata(metadata, result) {
     const merged = metadata && typeof metadata === 'object' ? metadata : {};
     if (!result || typeof result !== 'object') return merged;
+    // アニメーション WebP かどうかは表示に影響しないが、キャッシュの読み書きで
+    // skipAnimatedWebp の指定と突き合わせるため結果に残す。
+    if (result.webpAnimated === true) {
+        Object.defineProperty(merged, 'webpAnimated', {
+            value: true,
+            enumerable: false,
+            configurable: true,
+        });
+    }
     const alreadyPartial = merged.metadataPartial === true;
     const existingMetadataKeys = Object.keys(merged)
         .filter(key => key !== 'isIncomplete' && key !== 'requiresTailFetch');
@@ -1879,7 +2295,7 @@ chrome.runtime.onInstalled.addListener(async (details) => {
 // リクエスト内のファイル名・パスは一切使用しない。
 const LAZY_MODULE_FILES = Object.freeze({
     ui: Object.freeze({
-        scripts: Object.freeze(['ui_guard.js', 'comfyui_parser.js', 'ui.js']),
+        scripts: Object.freeze(['ui_guard.js', 'metadata_classifier.js', 'comfyui_parser.js', 'ui.js']),
         styles: Object.freeze(['ui.css']),
     }),
 });
@@ -1893,6 +2309,10 @@ const SCANNER_SCRIPT_FILES = Object.freeze([
     'scanner.js',
 ]);
 const LAZY_INJECTION_PROMISES = new Map();
+// about:/data: フレームはモーダル UI を載せる対象ではなく、Chrome は
+// そうしたフレームの sender.url に開始元の URL を返すことがある。
+// その場合ナビゲーション照合は永久に失敗し、再試行のたびに無駄な注入を試みていた。
+const UNSUPPORTED_LAZY_FRAME_URL = /^(?:about|data|chrome|chrome-extension|devtools|edge|moz-extension|safari-web-extension):/i;
 const SCANNER_INJECTION_PROMISES = new Map();
 const LAZY_MODULE_STYLE_READY = new Set();
 
@@ -1950,6 +2370,9 @@ async function injectLazyModule(moduleName, sender) {
     if (await isUrlExcludedBySettings(senderUrl)) {
         return { success: false, error: 'site-excluded' };
     }
+    if (UNSUPPORTED_LAZY_FRAME_URL.test(senderUrl)) {
+        return { success: false, error: 'unsupported-frame-url' };
+    }
 
     const target = { tabId, frameIds: [frameId] };
     const expectedUrl = toHashlessUrl(senderUrl);
@@ -1983,16 +2406,28 @@ async function injectLazyModule(moduleName, sender) {
             return { success: true, cached: true };
         }
         LAZY_MODULE_STYLE_READY.delete(styleKey);
-        await chrome.scripting.executeScript({
+        // 注入前に自フレームの URL を読み、送信元と一致するときだけファイルを注入する。
+        // 不一致のまま注入すると（ui_guard.js が abort するので）未捕捉エラーが
+        // ページのコンソールに溜まる。content 側は次のバッジ操作で再試行するため、
+        // ここで何も注入せずに返せば失うものは無い。
+        const urlProbe = await chrome.scripting.executeScript({
             target,
             world: 'ISOLATED',
             func: (expected) => {
+                const href = String(window.location.href || '');
+                const hashIndex = href.indexOf('#');
+                const actual = hashIndex === -1 ? href : href.slice(0, hashIndex);
                 window.__aiMetaViewerExpectedLazyUrl = expected;
-                window.__aiMetaViewerAbortUiModule = false;
+                window.__aiMetaViewerAbortUiModule = actual !== expected;
                 window.__aiMetaViewerUiModuleReady = false;
+                return actual;
             },
             args: [expectedUrl],
         });
+        const probedUrl = Array.isArray(urlProbe) && urlProbe.length > 0 ? urlProbe[0]?.result : null;
+        if (typeof probedUrl !== 'string' || probedUrl !== expectedUrl) {
+            return { success: false, error: 'navigation-mismatch' };
+        }
         await chrome.scripting.executeScript({
             target,
             world: 'ISOLATED',
@@ -2160,6 +2595,7 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
             tabId: sender?.tab?.id ?? null,
             priority: ANALYSIS_PRIORITY_BATCH,
             order: ANALYSIS_ORDER_FIFO,
+            skipAnimatedWebp: request.skipAnimatedWebp === true,
         })
             .then(sendResponse)
             .catch(error => {
@@ -2169,6 +2605,69 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
 
         // 非同期レスポンスを返すため true を返す
         return true;
+    }
+
+
+    // PNG の IHDR だけを読む軽量 probe（Stealth 判定ボタンの表示可否）
+    if (request.action === 'probePngInfo') {
+        probePngInfo(request.imageUrl)
+            .then(sendResponse)
+            .catch(() => sendResponse({ success: false }));
+        return true;
+    }
+
+    // オンデマンドの Stealth 判定。通常メタデータがあっても抑制せずに
+    // 画素 LSB を走査する（結果は永続キャッシュへ書き込まない）。
+    if (request.action === 'scanStealthMetadata') {
+        if (typeof request.imageUrl !== 'string' || request.imageUrl.length === 0) {
+            sendResponse({ success: false, error: 'invalid-url' });
+            return false;
+        }
+        requestImageMetadata(request.imageUrl, {
+            tabId: sender?.tab?.id ?? null,
+            priority: ANALYSIS_PRIORITY_HOVER,
+            forceStealth: true,
+            skipAnimatedWebp: request.skipAnimatedWebp === true,
+        })
+            .then(response => sendResponse({
+                success: response?.success !== false,
+                stealth: response?.stealth || null,
+                scannerStatus: response?.scannerStatus || null,
+                diagnostics: response?.diagnostics || [],
+            }))
+            .catch(error => sendResponse({
+                success: false,
+                error: error?.message || 'stealth scan failed',
+            }));
+        return true;
+    }
+
+    // 開発用: アダプターの状態を Service Worker 側のコンソールへ出す。
+    // content script の console.log はページ側のコンソールに出るため、
+    // ここで受け取って background.js の行として表示する。
+    if (request.action === 'adapterDiagnostics') {
+        if (settings?.debugMode !== true) {
+            sendResponse({ success: false, error: 'debug-disabled' });
+            return false;
+        }
+        try {
+            const payload = request.payload && typeof request.payload === 'object' ? request.payload : {};
+            const safe = {};
+            for (const [key, value] of Object.entries(payload)) {
+                if (typeof value === 'string') safe[key] = value.slice(0, 160);
+                else if (typeof value === 'number' || typeof value === 'boolean' || value === null) safe[key] = value;
+                else if (Array.isArray(value)) {
+                    safe[key] = value.slice(0, 8).map(item => (typeof item === 'string' ? item.slice(0, 120) : item));
+                }
+            }
+            let text = '';
+            try { text = JSON.stringify(safe).slice(0, 800); } catch (err) { text = ''; }
+            console.log(`[AI Meta Viewer] ${safe.label || 'adapter diagnostics'}`, text || safe);
+        } catch (error) {
+            // 診断失敗は無視する。
+        }
+        sendResponse({ success: true });
+        return false;
     }
 
     if (request.action === 'fetchVideoMetadata') {
@@ -2192,6 +2691,7 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
             tabId: sender?.tab?.id ?? null,
             priority: ANALYSIS_PRIORITY_VIEWPORT,
             order: ANALYSIS_ORDER_LIFO,
+            skipAnimatedWebp: request.skipAnimatedWebp === true,
         })
             .then(sendResponse)
             .catch(error => {
@@ -2755,8 +3255,8 @@ async function handleFetchVideoMetadata(videoUrl, signal, cacheUrl) {
             }
         }
         if (!isFile && fetchedRanges.length > 0 && !rangeValidator) {
+            // バリデータが無い CDN でも取得を続ける（total の不一致で改変は検出できる）。
             rangeIdentityUnavailable = true;
-            return null;
         }
         if (totalFetched + length > VIDEO_METADATA_MAX_BYTES) {
             fetchBudgetBlocked = true;
@@ -2803,17 +3303,29 @@ async function handleFetchVideoMetadata(videoUrl, signal, cacheUrl) {
                     return null;
                 }
                 if (rangeValidator) {
-                    const observedValidator = response.headers.get('etag');
-                    if (observedValidator && observedValidator !== rangeValidator.value) {
+                    // 検証子は種類ごとに比べる。ETag の欄に Last-Modified を入れて
+                    // 突き合わせると、同じ応答でも必ず不一致になってしまう。
+                    const observedValidator = response.headers.get(rangeValidator.kind);
+                    if (typeof observedValidator === 'string' && observedValidator.trim() &&
+                        observedValidator.trim() !== rangeValidator.value) {
                         rangeRepresentationChanged = true;
                         await cancelResponseBody(response);
                         return null;
                     }
                 } else if (fetchedRanges.length === 0) {
+                    // この CDN は ETag を返さず Last-Modified だけを返す。
+                    // どちらも無い場合は同一性なしとして扱い、Content-Range の
+                    // total 一致だけで判定する（取得は続行する）。
                     const etag = response.headers.get('etag');
-                    if (typeof etag === 'string' && etag.trim() && !/^W\//i.test(etag.trim())) {
-                        rangeValidator = { value: etag.trim() };
-                    }
+                    const lastModified = response.headers.get('last-modified');
+                    const strongEtag = typeof etag === 'string' && etag.trim() && !/^W\//i.test(etag.trim())
+                        ? etag.trim()
+                        : '';
+                    const dateValidator = typeof lastModified === 'string' && lastModified.trim()
+                        ? lastModified.trim()
+                        : '';
+                    if (strongEtag) rangeValidator = { kind: 'etag', value: strongEtag };
+                    else if (dateValidator) rangeValidator = { kind: 'last-modified', value: dateValidator };
                 }
                 if (range.total !== null) totalSize = range.total;
                 const body = await readVideoResponsePrefix(response, range.length, controller.signal);
@@ -2868,11 +3380,25 @@ async function handleFetchVideoMetadata(videoUrl, signal, cacheUrl) {
         if (state === 'resolved' && Object.keys(parserResult).length > 0) {
             const metadata = {};
             for (const [key, value] of Object.entries(parserResult)) metadata[key] = value;
-            await metadataCache.set(cacheUrl, metadata, { parserState: 'resolved' });
+            await metadataCache.set(cacheUrl, metadata, {
+                parserState: 'resolved',
+                videoParserVersion: VIDEO_PARSER_CACHE_VERSION,
+                // 動画はアニメーション WebP ではない。
+                animatedWebp: false,
+            });
             return { success: true, analysisState: 'resolved', metadata, format: parserResult.format || 'video' };
         }
         if (state === 'empty-confirmed' || state === 'unsupported-format') {
-            await metadataCache.set(cacheUrl, {}, { parserState: state });
+            // 表示は空でも、抽出済みの来歴はキャッシュに残す（表示ゲートは
+            // 抽出結果を壊さない）。読み出し時は parserState が空確定なので
+            // 表示には回らない。
+            const provenance = parserResult?.suppressedMetadata;
+            const cachedMetadata = provenance && typeof provenance === 'object' ? provenance : {};
+            await metadataCache.set(cacheUrl, cachedMetadata, {
+                parserState: state,
+                videoParserVersion: VIDEO_PARSER_CACHE_VERSION,
+                animatedWebp: false,
+            });
             return { success: true, analysisState: 'confirmed-empty', metadata: {}, parserState: state, format: parserResult.format || 'video' };
         }
         return {
@@ -3033,6 +3559,8 @@ async function handleFetchImageMetadata(imageUrl) {
     const debugAllDetections = debugForceFullFetch || (requestContext
         ? requestContext.debugAllDetections === true
         : isDebugDetectionEnabled());
+    // アニメーション WebP を検知したら即座に打ち切る（アダプターが宣言したサイトのみ）。
+    const skipAnimatedWebp = requestContext?.skipAnimatedWebp === true;
     const urlId = getSafeUrlId(imageUrl);
 
     debugLog('[AI Meta Viewer] Fetching metadata for:', imageUrl);
@@ -3045,7 +3573,13 @@ async function handleFetchImageMetadata(imageUrl) {
     }
 
     // 1. キャッシュチェック (Async)
-    const cachedMetadata = await metadataCache.get(imageUrl);
+    // 強制走査でも、走査前のキャッシュ状態だけは見ておく（署名候補だった
+    // 画像を、走査で中身が読めなかった時点で候補から外すため）。
+    const cachedBeforeScan = await metadataCache.get(imageUrl);
+    const cachedStateBeforeScan = cachedBeforeScan && typeof cachedBeforeScan === 'object'
+        ? cachedBeforeScan.cacheEntryState
+        : undefined;
+    let cachedMetadata = requestContext?.forceStealth === true ? undefined : cachedBeforeScan;
     const isSafetensorsUrl = imageUrl.toLowerCase().includes('.safetensors') || imageUrl.toLowerCase().includes('format=safetensor');
     const cachedParserState = cachedMetadata?.cacheEntryState;
     const cacheState = cachedMetadata === undefined
@@ -3058,6 +3592,12 @@ async function handleFetchImageMetadata(imageUrl) {
     debugLog({ category: 'cache', phase: 'background', event: 'cache-lookup', cacheState, urlId });
 
     if (cachedMetadata !== undefined) {
+        const cacheRead = resolveImageCacheRead(cachedMetadata, skipAnimatedWebp);
+        if (cacheRead.skipResult) return cacheRead.skipResult;
+        cachedMetadata = cacheRead.cachedMetadata;
+    }
+
+    if (cachedMetadata !== undefined) {
         debugLog('[AI Meta Viewer] Cache lookup result:', {
             isSafetensorsUrl: isSafetensorsUrl,
             cachedMetadataKeys: Object.keys(cachedMetadata),
@@ -3065,22 +3605,33 @@ async function handleFetchImageMetadata(imageUrl) {
             cachedMetadata: cachedMetadata
         });
 
-        if (cachedMetadata.cacheEntryState === 'empty-confirmed' ||
-            cachedMetadata.cacheEntryState === 'unsupported-format') {
+        if (cachedMetadata.cacheEntryState === STEALTH_CANDIDATE_STATE) {
+            // 署名プローブの候補。通常メタデータは無い（来歴が同居していれば
+            // そのまま返す）が、表示は成立させる。
             return isFileScheme
                 ? {
-                    analysisState: 'confirmed-empty',
+                    analysisState: 'resolved',
                     success: true,
-                    metadata: {},
+                    metadata: cachedMetadata,
+                    parserState: 'resolved',
+                    stealthCandidate: true,
                     cached: true,
-                    parserState: cachedMetadata.cacheEntryState,
                 }
-                : { success: true, metadata: {}, cached: true };
+                : {
+                    success: true,
+                    metadata: cachedMetadata,
+                    analysisState: 'resolved',
+                    stealthCandidate: true,
+                    cached: true,
+                };
         }
-
-        // 空のメタデータは旧scanner版の結果を含み得るため再解析する。
-        // Safetensorsの既存判定・ログ挙動は維持する。
-        if (Object.keys(cachedMetadata).length === 0) {
+        if (cachedMetadata.cacheEntryState === 'empty-confirmed' ||
+            cachedMetadata.cacheEntryState === 'unsupported-format') {
+            if (!isFileScheme) return { success: true, metadata: {}, cached: true };
+            // ローカルファイルは後からメタデータが書き込まれ得る。空の結果を
+            // そのまま返すと永久に「メタデータなし」になるので読み直す。
+            debugLog('[AI Meta Viewer] file:// empty cache re-parsed:', imageUrl);
+        } else if (Object.keys(cachedMetadata).length === 0) {
             if (isSafetensorsUrl) {
                 debugLog('[AI Meta Viewer] Cached metadata is empty for Safetensors. Bypassing cache to retry with new logic...', imageUrl);
             } else {
@@ -3195,6 +3746,7 @@ async function handleFetchImageMetadata(imageUrl) {
         error,
         debug = null,
         cached = false,
+        stealth = null,
     }) => {
         const analysisState = state === 'empty-confirmed' || state === 'unsupported-format'
             ? 'confirmed-empty'
@@ -3248,6 +3800,7 @@ async function handleFetchImageMetadata(imageUrl) {
             ...(scannerStatus ? { scannerStatus: normalizeSafeScannerStatus(scannerStatus) } : {}),
             ...(metadataPartial ? { metadataPartial: true } : {}),
             ...(debug ? { debug } : {}),
+            ...(stealth ? { stealth } : {}),
             reason: safeReason,
             ...(cached ? { cached: true } : {}),
             diagnostics: diagnostic,
@@ -3379,7 +3932,7 @@ async function handleFetchImageMetadata(imageUrl) {
                 }
                 const format = detectImageFormat(fullBuffer);
                 if (format === 'webp' && typeof createWebpMetadataStreamScanner === 'function') {
-                    const scanner = createWebpMetadataStreamScanner({
+                    const scanner = createWebpMetadataStreamScanner({ skipAnimated: skipAnimatedWebp,
                         maxMetadataBytes: METADATA_WEBP_HEAD_BUDGET_BYTES,
                         maxContainerBytes: MAX_WEBP_RIFF_SIZE_BYTES,
                     });
@@ -3402,7 +3955,7 @@ async function handleFetchImageMetadata(imageUrl) {
                 const budget = getMetadataHeadBudget(format);
                 if (isBoundedMetadataFormat(format) && fullBuffer.byteLength > budget) {
                     const limited = fullBuffer.slice(0, budget);
-                    const boundedMetadata = extractMetadata(limited, {
+                    const boundedMetadata = extractMetadata(limited, { skipAnimated: skipAnimatedWebp,
                         format,
                         inputComplete: false,
                     });
@@ -3549,7 +4102,7 @@ async function handleFetchImageMetadata(imageUrl) {
                     }
                     if (format === 'webp' && typeof createWebpMetadataStreamScanner === 'function') {
                         if (!webpScanner) {
-                            webpScanner = createWebpMetadataStreamScanner({
+                            webpScanner = createWebpMetadataStreamScanner({ skipAnimated: skipAnimatedWebp,
                                 maxMetadataBytes: METADATA_WEBP_HEAD_BUDGET_BYTES,
                                 maxContainerBytes: MAX_WEBP_RIFF_SIZE_BYTES,
                             });
@@ -3594,7 +4147,7 @@ async function handleFetchImageMetadata(imageUrl) {
                         const shouldParse = totalLength >= nextParseAt || totalLength >= budget;
                         if (shouldParse) {
                             const partialBuffer = materialize();
-                            const partialMetadata = extractMetadata(partialBuffer, {
+                            const partialMetadata = extractMetadata(partialBuffer, { skipAnimated: skipAnimatedWebp,
                                 format,
                                 inputComplete: false,
                             });
@@ -3687,7 +4240,7 @@ async function handleFetchImageMetadata(imageUrl) {
                 return { kind: 'png-buffer', buffer };
             }
             if (format) {
-                const finalMetadata = extractMetadata(buffer, {
+                const finalMetadata = extractMetadata(buffer, { skipAnimated: skipAnimatedWebp,
                     format,
                     inputComplete: true,
                 });
@@ -3806,7 +4359,7 @@ async function handleFetchImageMetadata(imageUrl) {
                     };
                 }
                 if (format === 'webp' && typeof createWebpMetadataStreamScanner === 'function') {
-                    const scanner = createWebpMetadataStreamScanner({
+                    const scanner = createWebpMetadataStreamScanner({ skipAnimated: skipAnimatedWebp,
                         maxMetadataBytes: METADATA_WEBP_HEAD_BUDGET_BYTES,
                         maxContainerBytes: MAX_WEBP_RIFF_SIZE_BYTES,
                     });
@@ -3826,7 +4379,7 @@ async function handleFetchImageMetadata(imageUrl) {
                 if (bytes.byteLength > budget) {
                     const limited = bytes.slice(0, budget);
                     const boundedMetadata = format
-                        ? extractMetadata(limited, { format, inputComplete: false })
+                        ? extractMetadata(limited, { skipAnimated: skipAnimatedWebp, format, inputComplete: false })
                         : null;
                     if (boundedMetadata && isMetadataScanComplete(boundedMetadata)) {
                         return {
@@ -3962,7 +4515,7 @@ async function handleFetchImageMetadata(imageUrl) {
             };
             const parseHead = (inputComplete) => {
                 if (!format || format === 'png' || headLength === 0) return null;
-                const parsed = extractMetadata(materialize(headChunks, headLength).buffer, {
+                const parsed = extractMetadata(materialize(headChunks, headLength).buffer, { skipAnimated: skipAnimatedWebp,
                     format,
                     inputComplete,
                 });
@@ -3979,7 +4532,7 @@ async function handleFetchImageMetadata(imageUrl) {
                     webpBytesScanned += accepted.byteLength;
                 };
                 if (!webpScanner) {
-                    webpScanner = createWebpMetadataStreamScanner({
+                    webpScanner = createWebpMetadataStreamScanner({ skipAnimated: skipAnimatedWebp,
                         maxMetadataBytes: METADATA_WEBP_HEAD_BUDGET_BYTES,
                         maxContainerBytes: MAX_WEBP_RIFF_SIZE_BYTES,
                     });
@@ -4164,7 +4717,7 @@ async function handleFetchImageMetadata(imageUrl) {
                     // JPEG/AVIFは既存parserのSOS/meta box完了条件を優先し、
                     // SafetensorsだけはEOFをtruncated判定へ渡す。
                     const parserInputComplete = format === 'safetensors';
-                    const parsed = extractMetadata(finalBuffer.buffer, {
+                    const parsed = extractMetadata(finalBuffer.buffer, { skipAnimated: skipAnimatedWebp,
                         format,
                         inputComplete: parserInputComplete,
                     });
@@ -4381,7 +4934,7 @@ async function handleFetchImageMetadata(imageUrl) {
                 let response;
                 try {
                     // URL タイプの判定
-                    const isCivitaiApiUrl = imageUrl.includes('civitai.com/api/download/models/');
+                    const isCivitaiApiUrl = /civitai\.(?:com|red)\/api\/download\/models\//i.test(imageUrl);
                     const isCloudflareCDN = imageUrl.includes('cloudflarestorage.com');
 
                     if (isCivitaiApiUrl || isCloudflareCDN) {
@@ -4516,7 +5069,7 @@ async function handleFetchImageMetadata(imageUrl) {
                         debugLog('[AI Meta Viewer] Range Request block exemption:', {
                             domain,
                             reason: isCivitaiDomain
-                                ? 'civitai.com domains are exempt from rangeRequestBlockList'
+                                ? 'civitai.com / civitai.red domains are exempt from rangeRequestBlockList'
                                 : 'huggingface.co domains are exempt from rangeRequestBlockList',
                             status: response?.status ?? null,
                             error: e.message
@@ -4600,6 +5153,12 @@ async function handleFetchImageMetadata(imageUrl) {
 
         const detectedFormat = pngStreamInput ? 'png' : detectImageFormat(buffer);
         if (isFileScheme) fileFormat = detectedFormat;
+        // 解析で型が分かったので、PNG でないなら stealth probe の答えも決まる。
+        // これを probe キャッシュへ先に置くと、モーダルを開いたときの
+        // 「先頭 64 bytes の再取得」が丸ごと無くなる（ローカル／リモート共通）。
+        if (detectedFormat && detectedFormat !== 'png') {
+            rememberPngInfoProbe(imageUrl, { success: true, format: 'not-png' });
+        }
         if (detectedFormat === 'png') {
             if (isFileScheme) filePhase = 'scanner';
             const analysisContext = getAnalysisContext(imageUrl);
@@ -4708,7 +5267,11 @@ async function handleFetchImageMetadata(imageUrl) {
                 });
             } else if (completeRepresentation) {
                 // 初期206は要求Range上限で有界化されているため、保持済みbytesをbufferで渡す。
-                scanResult = scanPngMetadataBuffer(buffer, { signal: analysisSignal, debugAllDetections });
+                scanResult = scanPngMetadataBuffer(buffer, {
+                    signal: analysisSignal,
+                    debugAllDetections,
+                    forceStealth: requestContext?.forceStealth === true,
+                });
             } else {
                 // partial headは後続断片へ接続せず、byte 0からのstreamだけを解析する。
                 buffer = null;
@@ -4719,14 +5282,39 @@ async function handleFetchImageMetadata(imageUrl) {
             if (debugForceFullFetch && scanResult.debug) {
                 scanResult.debug.forcedFullFetch = true;
             }
+            const forcedStealthScan = requestContext?.forceStealth === true;
+            // 追補5 A': 通常抽出で生成／workflow シグナルが得られなかった PNG に
+            // 限り、既に取得済みのヘッドバイトだけで stealth 署名を確認する。
+            // 追加の取得はせず、判定できなければ何もしない。
+            const probeBytes = buffer || scanResult.streamHead || null;
+            // 控えた先頭バイトは応答・キャッシュへ持ち込まない。
+            delete scanResult.streamHead;
+            const stealthProbe = (() => {
+                if (forcedStealthScan || !probeBytes) return null;
+                if (hasDisplayableMetadata(scanResult.metadata)) return null;
+                if (typeof probeStealthSignature !== 'function') return null;
+                try {
+                    return probeStealthSignature(probeBytes);
+                } catch (error) {
+                    return null;
+                }
+            })();
+            const stealthCandidate = stealthProbe?.matched === true;
             if (scanResult.status === 'normal' || scanResult.status === 'stealth') {
                 if (analysisSignal?.aborted) throw createAnalysisAbortError();
-                const cacheResult = scanResult.metadataPartial === true
+                const cacheResult = forcedStealthScan || scanResult.metadataPartial === true
                     ? null
                     : await metadataCache.set(
                         imageUrl,
                         scanResult.metadata,
-                        { scannerVersion: PNG_SCANNER_CACHE_VERSION },
+                        {
+                            scannerVersion: PNG_SCANNER_CACHE_VERSION,
+                            // 署名プローブで拾った候補は、キャッシュから返すときも
+                            // 候補として扱う（2回目以降もバッジを出す）。
+                            ...(stealthCandidate ? { parserState: STEALTH_CANDIDATE_STATE } : {}),
+                            // PNG なのでアニメーション WebP ではない。
+                            animatedWebp: false,
+                        },
                     );
                 if (!isFileScheme && cacheResult && cacheResult.reason === 'size-limit') {
                     scanResult.diagnostics = [
@@ -4740,30 +5328,69 @@ async function handleFetchImageMetadata(imageUrl) {
                     ];
                 }
                 if (isFileScheme) {
-                    return createFileResult({
+                    const fileResult = createFileResult({
                         state: 'resolved',
                         format: 'png',
                         metadata: scanResult.metadata,
                         scannerStatus: scanResult.status,
                         metadataPartial: scanResult.metadataPartial === true,
                         debug: scanResult.debug || null,
+                        ...(scanResult.stealth ? { stealth: scanResult.stealth } : {}),
                         reason: 'found',
                     });
+                    if (stealthCandidate) fileResult.stealthCandidate = true;
+                    return fileResult;
                 }
                 return {
                     success: true,
                     metadata: scanResult.metadata,
                     ...(scanResult.metadataPartial === true ? { metadataPartial: true } : {}),
                     ...(scanResult.debug ? { debug: scanResult.debug } : {}),
+                    ...(scanResult.stealth ? { stealth: scanResult.stealth } : {}),
+                    ...(stealthCandidate ? { stealthCandidate: true } : {}),
                     diagnostics: scanResult.diagnostics,
                 };
             }
             if (scanResult.status === 'not-found') {
-                // IENDまで到達したnot-foundだけを、版数付きnegative cacheへ保存する。
                 if (analysisSignal?.aborted) throw createAnalysisAbortError();
-                await metadataCache.set(imageUrl, {}, {
-                    scannerVersion: PNG_SCANNER_CACHE_VERSION,
-                    parserState: 'empty-confirmed',
+                // 署名プローブが一致した場合は、通常メタデータは無いが画素 LSB に
+                // stealth がある。バッジを出してモーダル経由の全文抽出へ繋ぐ
+                // （追補5 A'）。負キャッシュは書かない（バッジの再現性のため）。
+                if (stealthCandidate) {
+                    // 候補は「なし確定」ではない。キャッシュにも候補として残し、
+                    // 2 回目以降の表示でバッジが消えないようにする。
+                    await metadataCache.set(imageUrl, {}, {
+                        scannerVersion: PNG_SCANNER_CACHE_VERSION,
+                        parserState: STEALTH_CANDIDATE_STATE,
+                        animatedWebp: false,
+                    });
+                    const candidateResult = isFileScheme
+                        ? createFileResult({
+                            state: 'resolved',
+                            format: 'png',
+                            metadata: {},
+                            scannerStatus: scanResult.status,
+                            reason: 'found',
+                        })
+                        : {
+                            success: true,
+                            metadata: {},
+                            analysisState: 'resolved',
+                            parserState: 'resolved',
+                            diagnostics: scanResult.diagnostics,
+                        };
+                    candidateResult.stealthCandidate = true;
+                    return candidateResult;
+                }
+                // IENDまで到達したnot-foundだけを、版数付きnegative cacheへ保存する。
+                // 署名プローブが候補にした画像は、強制走査で中身が読めなかった
+                // 時点で候補を取り下げる（残すと再訪のたびにバッジだけが出る）。
+                // PNG と分かっているのでアニメーション WebP ではない。明示しないと
+                // skip 指定の要求で「不明」として毎回取り直しになる。
+                await cachePngNotFoundState(imageUrl, {
+                    forcedStealthScan,
+                    stealthCandidate,
+                    cachedStateBeforeScan,
                 });
                 if (isFileScheme) {
                     return createFileResult({
@@ -4838,7 +5465,7 @@ async function handleFetchImageMetadata(imageUrl) {
             totalFileSize = fullBuffer.byteLength;
             totalFileSizeKnown = true;
             rangeRepresentationComplete = true;
-            metadata = extractMetadata(fullBuffer, {
+            metadata = extractMetadata(fullBuffer, { skipAnimated: skipAnimatedWebp,
                 format: detectedFormat,
                 inputComplete: true,
                 debugAllDetections,
@@ -4846,7 +5473,7 @@ async function handleFetchImageMetadata(imageUrl) {
             return metadata;
         };
         try {
-            metadata = extractMetadata(buffer, {
+            metadata = extractMetadata(buffer, { skipAnimated: skipAnimatedWebp,
                 format: detectedFormat,
                 inputComplete: rangeRepresentationComplete,
                 debugAllDetections,
@@ -4877,7 +5504,7 @@ async function handleFetchImageMetadata(imageUrl) {
                     totalFileSize = fullInput.totalFileSize || buffer.byteLength;
                     totalFileSizeKnown = fullInput.totalFileSizeKnown !== false;
                     rangeRepresentationComplete = fullInput.inputComplete === true;
-                    metadata = extractMetadata(buffer, {
+                    metadata = extractMetadata(buffer, { skipAnimated: skipAnimatedWebp,
                         format: detectedFormat,
                         inputComplete: rangeRepresentationComplete,
                         debugAllDetections,
@@ -4972,7 +5599,7 @@ async function handleFetchImageMetadata(imageUrl) {
                                 const retryComplete = retryRange.total !== null &&
                                     retryRange.start === 0 && retryRange.end + 1 === retryRange.total &&
                                     retryRange.length === retryRange.total;
-                                const nextMetadata = extractMetadata(newBuffer, {
+                                const nextMetadata = extractMetadata(newBuffer, { skipAnimated: skipAnimatedWebp,
                                     format: detectedFormat,
                                     inputComplete: retryComplete,
                                     debugAllDetections,
@@ -5002,7 +5629,7 @@ async function handleFetchImageMetadata(imageUrl) {
                                 totalFileSize = retryInput.totalFileSize || buffer.byteLength;
                                 totalFileSizeKnown = retryInput.totalFileSizeKnown !== false;
                                 rangeRepresentationComplete = retryInput.inputComplete !== false;
-                                metadata = extractMetadata(buffer, {
+                                metadata = extractMetadata(buffer, { skipAnimated: skipAnimatedWebp,
                                     format: detectedFormat,
                                     inputComplete: rangeRepresentationComplete,
                                     debugAllDetections,
@@ -5117,19 +5744,33 @@ async function handleFetchImageMetadata(imageUrl) {
                 error.parserState = metadataState;
                 error.parserReason = parserReason || 'metadata-unresolved';
                 error.reason = 'metadata-unresolved';
-                return createFileFailureResult(error, {
+                const failure = createFileFailureResult(error, {
                     format: detectedFormat,
                     parserState: metadataState,
                     parserReason: parserReason || 'metadata-unresolved',
                     reason: 'metadata-unresolved',
                     analysisState: 'unresolved',
                 });
+                // ページ側のコンソールで読めるよう、原因を応答に載せる（デバッグ時のみ表示）。
+                failure.debugUnresolved = {
+                    format: detectedFormat,
+                    parserReason: parserReason || null,
+                    bufferBytes: buffer ? buffer.byteLength : 0,
+                    totalFileSize: totalFileSize ?? null,
+                    status: fileResponseStatus ?? null,
+                    bodyPresent: fileBodyPresent === true,
+                    webpStream: webpStreamResult
+                        ? {
+                            state: webpStreamResult.state,
+                            complete: webpStreamResult.complete === true,
+                            keys: Object.keys(webpStreamResult.metadata || {}),
+                        }
+                        : null,
+                };
+                return failure;
             }
             if (metadataState === 'empty-confirmed' || metadataState === 'unsupported-format') {
-                await metadataCache.set(imageUrl, {}, {
-                    parserVersion: PARSER_CACHE_VERSION,
-                    parserState: metadataState,
-                });
+                // ローカルファイルの「空」は後から変わり得るので保存しない。
                 return createFileResult({
                     state: metadataState,
                     format: detectedFormat,
@@ -5142,6 +5783,7 @@ async function handleFetchImageMetadata(imageUrl) {
                 if (metadata.metadataPartial !== true) {
                     await metadataCache.set(imageUrl, metadata, {
                         parserVersion: PARSER_CACHE_VERSION,
+                        animatedWebp: metadata.webpAnimated === true,
                     });
                 }
                 return createFileResult({
@@ -5174,15 +5816,25 @@ async function handleFetchImageMetadata(imageUrl) {
         if (metadataState === 'unresolved') {
             throw new Error('Metadata parsing did not produce a complete representation.');
         }
+        const animatedWebp = metadata.webpAnimated === true || metadata.parserReason === 'animated-webp-skipped';
         if (metadataState === 'empty-confirmed' || metadataState === 'unsupported-format') {
-            await metadataCache.set(imageUrl, {}, {
-                parserVersion: PARSER_CACHE_VERSION,
-                parserState: metadataState,
-            });
+            // ローカルファイルの「空」は後から変わり得るので残さない。
+            if (!isFileScheme) {
+                await metadataCache.set(imageUrl, {}, {
+                    parserVersion: PARSER_CACHE_VERSION,
+                    parserState: metadataState,
+                    parserReason: metadata.parserReason,
+                    animatedWebp,
+                });
+            }
         } else if (Object.keys(metadata).length > 0) {
-            if (metadata.metadataPartial !== true) {
+            // 表示ゲートで空に落ちる結果（Software だけ等）は正キャッシュに
+            // しない。URL だけをキーにしているため、後から中身が変わった
+            // 画像で古い結果が返り続けてしまう。
+            if (metadata.metadataPartial !== true && hasDisplayableMetadata(metadata)) {
                 await metadataCache.set(imageUrl, metadata, {
                     parserVersion: PARSER_CACHE_VERSION,
+                    animatedWebp,
                 });
             }
         }

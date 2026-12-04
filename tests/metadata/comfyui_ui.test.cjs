@@ -4,10 +4,11 @@ const fs = require('node:fs');
 const path = require('node:path');
 const vm = require('node:vm');
 const ComfyUIParser = require('../../extension/comfyui_parser.js');
+const MetadataClassifier = require('../../extension/metadata_classifier.js');
 
 const repoRoot = path.resolve(__dirname, '../..');
 const uiSource = fs.readFileSync(path.join(repoRoot, 'extension/ui.js'), 'utf8');
-const uiContext = { window: { ComfyUIParser }, console };
+const uiContext = { window: { ComfyUIParser, MetadataClassifier }, console };
 vm.runInNewContext(uiSource, uiContext);
 uiContext.__uiApi = {
     buildSections: uiContext.window.buildSections,
@@ -107,7 +108,18 @@ test('source contract disables video editing and metadata-writing while image fl
     assert.match(uiSource, /if \(mediaType !== 'video' && modalSettings\.advancedModeEnabled/);
     assert.match(uiSource, /async function createModal\(metadata, imageUrl = null, options = \{\}\)/);
     const badgeSource = fs.readFileSync(path.join(repoRoot, 'extension/badge_controller.js'), 'utf8');
-    assert.match(badgeSource, /createModal\(currentMetadata, badge\._originalUrl, \{ mediaType: badge\._mediaType \}\)/);
+    // モーダルに渡す4点は await の前にまとめて読む（待機中の更新で
+    // metadata と URL／種別の組が食い違わないようにする）。
+    const snapshotStart = badgeSource.indexOf('const currentMetadata = badge._metadata;');
+    const awaitIndex = badgeSource.indexOf('await ensureLazyUiModule();');
+    assert.ok(snapshotStart >= 0, 'the click handler reads the metadata');
+    assert.ok(awaitIndex > snapshotStart, 'the lazy module is awaited after the snapshot');
+    const snapshot = badgeSource.slice(snapshotStart, awaitIndex);
+    assert.equal(snapshot.includes('await'), false, 'the snapshot has no await inside it');
+    assert.match(snapshot, /const originalUrl = badge\._originalUrl;/);
+    assert.match(snapshot, /const mediaType = badge\._mediaType;/);
+    assert.match(snapshot, /const postId = badge\._postId;/);
+    assert.match(badgeSource, /createModal\(currentMetadata, originalUrl, \{[\s\S]{0,80}mediaType,[\s\S]{0,60}postId,/);
     assert.match(uiSource, /mediaType !== 'video' && modalSettings\.advancedModeEnabled/);
 });
 
@@ -127,4 +139,50 @@ test('debug detections render as a separate raw section without leaking into nor
     assert.equal(debugSection.name, 'Debug Detections');
     assert.match(debugSection.text, /"carrier": "tEXt"/);
     assert.equal(uiContext.__uiApi.buildGrid(metadata).some(row => row.key === '__debugDetection'), false);
+});
+
+test('the video identity key keeps the query that selects the video', () => {
+    const start = uiSource.indexOf('function videoSourceKey(value) {');
+    const end = uiSource.indexOf('async function runVideoAnalysis', start);
+    assert.ok(start > 0 && end > start, 'videoSourceKey is defined before runVideoAnalysis');
+    const keyContext = vm.createContext({ URL, String });
+    vm.runInContext(uiSource.slice(start, end), keyContext, { filename: 'video-source-key.js' });
+    const key = keyContext.videoSourceKey;
+    // クエリで切り替わる別動画は別キー。
+    assert.notEqual(key('https://example.test/play.mp4?id=1'), key('https://example.test/play.mp4?id=2'));
+    assert.notEqual(key('https://example.test/play.mp4?token=aaaa'), key('https://example.test/play.mp4?token=bbbb'));
+    assert.notEqual(key('https://example.test/play.mp4?e=5'), key('https://example.test/play.mp4?e=6'));
+    // 署名の再発行だけではキーが変わらない。
+    assert.equal(
+        key('https://s.example.test/data/d4/30/abc.mp4?e=1796087410&m=Zm9vYmFyYmF6cXV4LXNpZ25hdHVyZQ'),
+        key('https://s.example.test/data/d4/30/abc.mp4?e=1796088999&m=QWxhZGRpbkBhbm90aGVyLXNpZ25hdHVyZQ')
+    );
+    assert.equal(
+        key('https://example.test/clip.mp4?expires=1796087410&signature=AAAABBBBCCCCDDDD'),
+        key('https://example.test/clip.mp4?expires=1796088999&signature=EEEEFFFFGGGGHHHH')
+    );
+    // `key` / `token` / `hash` は動画 ID にも使われるので、長さでは署名と
+    // 決めない。値が違えば別の動画として扱う。
+    const longIdA = 'Zz9Yy8Xx7Ww6Vv5Uu4Tt3Ss2Rr1Qq0Pp';
+    const longIdB = 'Pp0Qq1Rr2Ss3Tt4Uu5Vv6Ww7Xx8Yy9Zz';
+    assert.notEqual(
+        key(`https://example.test/play.mp4?token=${longIdA}`),
+        key(`https://example.test/play.mp4?token=${longIdB}`)
+    );
+    assert.notEqual(
+        key(`https://example.test/play.mp4?key=${longIdA}`),
+        key(`https://example.test/play.mp4?key=${longIdB}`)
+    );
+    assert.notEqual(
+        key(`https://example.test/play.mp4?hash=${longIdA}`),
+        key(`https://example.test/play.mp4?hash=${longIdB}`)
+    );
+    assert.notEqual(key('https://example.test/play.mp4?token=a'), key('https://example.test/play.mp4?token=b'));
+
+    // md5 を含む URL は従来どおり md5 で比較する。
+    const md5 = 'd4308efcd331eb032d2b36b83e48fced';
+    assert.equal(
+        key(`https://v.example.test/data/preview/d4/30/sample-${md5}.webp?e=1`),
+        key(`https://v.example.test/data/d4/30/${md5}.mp4?e=2`)
+    );
 });

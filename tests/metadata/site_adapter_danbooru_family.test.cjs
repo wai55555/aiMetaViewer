@@ -1,0 +1,239 @@
+/*
+ * Danbooru 2.x 系アダプター（サムネイル→原本の解決）。
+ *
+ * 一覧ページのサムネイルは cdn.<host>/180x180/<xx>/<yy>/<md5>.jpg で、原本の拡張子が
+ * URL に現れない。投稿ページには画像コンテナの data-file-url があるので、そちらは
+ * 属性 1 読みで確定する。サムネイルしか無い場合は md5 から original の候補を作り、
+ * メタデータを保持し得る PNG を先頭に置く。
+ */
+'use strict';
+
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const vm = require('node:vm');
+
+const REPO = path.resolve(__dirname, '../..');
+const extensionDir = path.join(REPO, 'extension');
+const adaptersSource = fs.readFileSync(path.join(extensionDir, 'adapters.js'), 'utf8');
+const contentSource = fs.readFileSync(path.join(extensionDir, 'content.js'), 'utf8');
+const uiSource = fs.readFileSync(path.join(extensionDir, 'ui.js'), 'utf8');
+const manifest = JSON.parse(fs.readFileSync(path.join(extensionDir, 'manifest.json'), 'utf8'));
+
+/** 画像要素のスタブ（closest は data-file-url の祖先と article[data-tags] を返す）。 */
+function imageStub({ src = '', fileUrl = null, tags = null, holderSrc = null } = {}) {
+    const holder = fileUrl == null
+        ? null
+        : { getAttribute: name => (name === 'data-file-url' ? fileUrl : null) };
+    const article = tags == null
+        ? null
+        : { getAttribute: name => (name === 'data-tags' ? tags : null) };
+    return {
+        currentSrc: src,
+        src,
+        _holderSrc: holderSrc,
+        getAttribute: name => (name === 'data-file-url' ? fileUrl : null),
+        closest: selector => {
+            if (selector === '[data-file-url]') return holder;
+            if (selector === 'article[data-tags]') return article;
+            return null;
+        },
+    };
+}
+
+function loadAdapters(hostname) {
+    const context = {
+        console,
+        URL,
+        WeakMap,
+        Map,
+        Set,
+        Object,
+        Array,
+        String,
+        Number,
+        Boolean,
+        JSON,
+        RegExp,
+        Error,
+        Date,
+        Math,
+        setTimeout,
+        clearTimeout,
+        location: { hostname, href: `https://${hostname}/`, origin: `https://${hostname}` },
+        document: {
+            title: '',
+            getElementById: () => null,
+            querySelectorAll: () => [],
+            querySelector: () => null,
+            addEventListener: () => {},
+        },
+    };
+    context.window = context;
+    vm.createContext(context);
+    vm.runInContext(adaptersSource, context, { filename: 'adapters.js' });
+    return context;
+}
+
+function findAdapter(context) {
+    return context.SiteAdapters.find(adapter => {
+        try {
+            return adapter.match() === true;
+        } catch (error) {
+            return false;
+        }
+    }) || null;
+}
+
+const MD5 = '1c46b500dc3e77d06adbad817b431975';
+
+test('the list thumbnail resolves to original candidates on the same CDN', () => {
+    const adapter = findAdapter(loadAdapters('aibooru.online'));
+    assert.ok(adapter, 'a Danbooru-family adapter must match');
+
+    const thumb = `https://cdn.example-cdn.test/180x180/1c/46/${MD5}.jpg`;
+    const candidates = adapter.resolve(imageStub({ src: thumb }));
+    assert.deepEqual([...candidates], [
+        `https://cdn.example-cdn.test/original/1c/46/${MD5}.png`,
+        `https://cdn.example-cdn.test/original/1c/46/${MD5}.jpg`,
+        `https://cdn.example-cdn.test/original/1c/46/${MD5}.webp`,
+    ]);
+});
+
+test('a post page resolves from the container attribute without any derivation', () => {
+    const adapter = findAdapter(loadAdapters('aibooru.online'));
+    const original = `https://cdn.example-cdn.test/original/33/9a/339ad0b21aaf1c8d2cdd9c2ed3ca24e7.jpg`;
+    const resolved = adapter.resolve(imageStub({
+        src: `https://cdn.example-cdn.test/sample/33/9a/sample-339ad0b21aaf1c8d2cdd9c2ed3ca24e7.jpg`,
+        fileUrl: original,
+    }));
+    assert.equal(resolved, original);
+});
+
+test('the sample and preview paths are understood as thumbnails', () => {
+    const adapter = findAdapter(loadAdapters('aibooru.online'));
+    for (const src of [
+        `https://cdn.example-cdn.test/sample/1c/46/sample-${MD5}.jpg`,
+        `https://cdn.example-cdn.test/inline-preview/1c/46/${MD5}.jpg`,
+    ]) {
+        const candidates = adapter.resolve(imageStub({ src }));
+        assert.ok(Array.isArray(candidates), `${src} must resolve`);
+        assert.equal(candidates[0], `https://cdn.example-cdn.test/original/1c/46/${MD5}.png`);
+    }
+});
+
+test('unrelated image URLs stay unresolved', () => {
+    const adapter = findAdapter(loadAdapters('aibooru.online'));
+    for (const src of [
+        'https://cdn.example-cdn.test/180x180/zz/yy/not-a-hash.jpg',
+        'https://example.test/photo.png',
+        '',
+    ]) {
+        assert.equal(adapter.resolve(imageStub({ src })), null, `${src} must not resolve`);
+    }
+});
+
+test('the adapter only matches its own hosts and opts out of the size gate', () => {
+    const onSite = findAdapter(loadAdapters('aibooru.online'));
+    assert.ok(onSite);
+    assert.equal(onSite.ignoreSizeLimits, true, 'thumbnails are the entry point');
+
+    for (const host of ['example.test', 'aibooru.online.evil.test', 'notaibooru.online']) {
+        assert.equal(findAdapter(loadAdapters(host)), null, `${host} must not match`);
+    }
+});
+
+test('content.js honours ignoreSizeLimits for adapter-resolved thumbnails', () => {
+    assert.match(contentSource, /const adapterIgnoresSizeLimits = false;|let adapterIgnoresSizeLimits = false;/);
+    assert.match(contentSource, /if \(adapter\.ignoreSizeLimits === true\) adapterIgnoresSizeLimits = true;/);
+    assert.match(contentSource, /!adapterIgnoresSizeLimits && isLinkedImage &&/);
+    assert.match(contentSource, /!adapterIgnoresSizeLimits && !isLinkedImage && pixelCount/);
+});
+
+test('the content script is declared for the site', () => {
+    const always = manifest.content_scripts.find(entry => entry.matches.includes('<all_urls>'));
+    const conditional = manifest.content_scripts.find(entry => entry !== always);
+    assert.ok(conditional.matches.includes('*://aibooru.online/*'));
+    assert.ok(conditional.matches.includes('*://*.aibooru.online/*'));
+    assert.deepEqual(conditional.js, ['adapters.js']);
+});
+
+test('the adapter paces automatic analysis of gallery thumbnails', () => {
+    const adapter = findAdapter(loadAdapters('aibooru.online'));
+    assert.equal(adapter.requestIntervalMs, 300, 'starts are spaced instead of bursting');
+
+    // content.js は宣言された間隔で開始をずらし、hover は通さない。
+    assert.match(contentSource, /function siteRequestIntervalMs\(\)/);
+    assert.match(contentSource, /const interval = siteRequestIntervalMs\(\);/);
+    assert.match(contentSource, /this\.pacingTimer = setTimeout\(\(\) => \{/);
+    // 間隔の判定はアダプターの宣言だけを見る（= 汎用フォールバックには効かない）。
+    assert.match(contentSource, /const interval = Number\(adapter\.requestIntervalMs\);/);
+});
+
+test('video posts on list pages resolve to the mp4 original from the poster', () => {
+    const adapter = findAdapter(loadAdapters('aibooru.online'));
+    // dir は md5 の先頭 2 文字ずつ（1c/46）。
+    const poster = `https://cdn.example-cdn.test/180x180/1c/46/${MD5}.jpg`;
+    const videoPost = imageStub({ src: poster, tags: '1girl animated highres video solo' });
+
+    assert.deepEqual([...adapter.videoCandidates(videoPost)], [
+        `https://cdn.example-cdn.test/original/1c/46/${MD5}.mp4`,
+        `https://cdn.example-cdn.test/original/1c/46/${MD5}.webm`,
+    ], 'the poster cannot tell mp4 from webm, so both are offered in order');
+    assert.equal(
+        adapter.videoOriginal(videoPost),
+        `https://cdn.example-cdn.test/original/1c/46/${MD5}.mp4`
+    );
+    // 一覧のポスターはタグ推定なので画像解析は止めない（gif / zip を巻き込まない）。
+    assert.equal(adapter.isAnalysisExcluded(videoPost), false);
+    // ただし画像経路には動画の原本を流さない（サムネイル JPEG を見るだけ）。
+    assert.equal(adapter.resolve(videoPost), null);
+
+    const imagePost = imageStub({ src: poster, tags: '1girl highres solo' });
+    assert.equal(adapter.videoOriginal(imagePost), '');
+    assert.equal(adapter.isAnalysisExcluded(imagePost), false);
+    assert.ok(Array.isArray(adapter.resolve(imagePost)), 'image posts still resolve as images');
+});
+
+test('video posts on post pages use the container file-url', () => {
+    const adapter = findAdapter(loadAdapters('aibooru.online'));
+    const mp4 = `https://cdn.example-cdn.test/original/1c/46/${MD5}.mp4`;
+    const video = imageStub({ src: mp4, fileUrl: mp4, tags: 'animated video' });
+    assert.deepEqual([...adapter.videoCandidates(video)], [mp4], 'the container URL is exact');
+    assert.equal(adapter.videoOriginal(video), mp4);
+    assert.equal(adapter.isAnalysisExcluded(video), true);
+
+    // webm の投稿ページは webm だけを返す（余計な 404 を出さない）。
+    const webm = `https://cdn.example-cdn.test/original/1c/46/${MD5}.webm`;
+    const webmVideo = imageStub({ src: webm, fileUrl: webm, tags: 'animated video' });
+    assert.deepEqual([...adapter.videoCandidates(webmVideo)], [webm]);
+
+    // 画像の data-file-url は動画経路に流さない。
+    const png = `https://cdn.example-cdn.test/original/1c/46/${MD5}.png`;
+    const image = imageStub({ src: png, fileUrl: png });
+    assert.equal(adapter.videoOriginal(image), '');
+    assert.equal(adapter.isAnalysisExcluded(image), false);
+    assert.equal(adapter.resolve(image), png);
+});
+
+test('content.js routes adapter-reported video originals into the video path', () => {
+    assert.match(contentSource, /function getAdapterVideoOriginal\(element\)/);
+    assert.match(contentSource, /return Boolean\(getVideoLinkedAnchor\(img\)\) \|\| Boolean\(getAdapterVideoOriginal\(img\)\);/);
+    assert.match(contentSource, /const adapterSource = getAdapterVideoOriginal\(element\);/);
+    assert.match(contentSource, /if \(adapterSource\) \{/);
+    // 候補列もアダプターから取り、動画側が順に試す。
+    assert.match(contentSource, /function getAdapterVideoCandidates\(element\)/);
+    assert.match(contentSource, /const list = adapter\.videoCandidates\(element\);/);
+    assert.match(uiSource, /function videoAnalysisCandidates\(element, url\)/);
+    assert.match(uiSource, /for \(const \[candidateIndex, candidate\] of candidates\.entries\(\)\)/);
+    // 存在するが空（confirmed-empty）のときは次の候補へ進まない。
+    assert.match(
+        uiSource,
+        /if \(response\?\.analysisState === 'confirmed-empty' && response\.success === true\) \{[\s\S]{0,400}return;/
+    );
+    // 画像経路はアダプターの除外判定を resolve より先に見る。
+    const excludeIndex = contentSource.indexOf('adapter.isAnalysisExcluded?.(img)');
+    const resolveIndex = contentSource.indexOf('adapter.resolve(img)');
+    assert.ok(excludeIndex > 0 && resolveIndex > excludeIndex, 'exclusion is checked before resolve');
+});

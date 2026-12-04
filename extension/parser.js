@@ -91,6 +91,50 @@ function classifyPngPrefix(buffer) {
 }
 
 /**
+ * PNG の IHDR から色情報だけを取り出す。
+ * Stealth メタデータ（画素 LSB）の判定可否を UI が決めるために使う。
+ * PNG シグネチャ + 最初の IHDR チャンク（先頭 26 bytes まで）で足りる。
+ *
+ * @param {ArrayBuffer|Uint8Array} buffer - 先頭数十 bytes の画像データ
+ * @returns {{format:string,width:number,height:number,bitDepth:number,colorType:number,
+ *   hasAlpha:boolean,hasRgb:boolean,stealthEligible:boolean}|null} - PNG でなければ null
+ */
+function parsePngIhdrInfo(buffer) {
+  const view = buffer instanceof Uint8Array ? buffer : new Uint8Array(buffer);
+  if (classifyPngPrefix(view) !== PNG_PREFIX_PNG) return null;
+  if (view.length < 26) return null;
+  if (!(view[12] === 0x49 && view[13] === 0x48 && view[14] === 0x44 && view[15] === 0x52)) return null;
+  const width = ((view[16] << 24) | (view[17] << 16) | (view[18] << 8) | view[19]) >>> 0;
+  const height = ((view[20] << 24) | (view[21] << 16) | (view[22] << 8) | view[23]) >>> 0;
+  const bitDepth = view[24];
+  const colorType = view[25];
+  const hasAlpha = colorType === 4 || colorType === 6;
+  const hasRgb = colorType === 2 || colorType === 6;
+  // インターレース PNG は scanner が画素を読めない（対象外）。IHDR の
+  // interlace バイトは 28 番目にあり、先頭 29 bytes 未満しか渡されなければ
+  // 判定できないので、その場合は従来どおり対象として扱う。
+  const interlace = view.length > 28 ? view[28] : 0;
+  // scanner の対応レイアウト（LAYOUTS）に合わせる:
+  // Alpha は 4/6 の 8/16bit、RGB は 8bit（2:8）を対象にする。
+  // 4:1 / 4:2 / 4:4 のように LAYOUTS に無い組み合わせは対象外にする
+  // （ボタンを出しても画素を読めず、必ず「未検出」になるため）。
+  const stealthEligible = interlace === 0 && (
+    (hasAlpha && (bitDepth === 8 || bitDepth === 16)) ||
+    (colorType === 2 && bitDepth === 8)
+  );
+  return {
+    format: 'png',
+    width,
+    height,
+    bitDepth,
+    colorType,
+    hasAlpha,
+    hasRgb,
+    stealthEligible,
+  };
+}
+
+/**
  * 画像形式を判定し、判定不能かどうかも返す。
  * 「非対応形式」と「prefix不足で未判定」を呼び出し側が区別できるようにする。
  * @param {ArrayBuffer|Uint8Array} buffer - 画像バイナリデータ
@@ -245,6 +289,46 @@ function getExifTypeSize(type) {
  * TIFF/EXIFのIFD構造から生成情報に使われるタグだけを取得する。
  * `data` はEXIF領域の先頭prefixでもよく、未読範囲に対象値があればunresolvedを返す。
  */
+/**
+ * 自由記述が生成記録の様式に当たるか。
+ *
+ * EXIF の UserComment は誰でも書ける自由記述なので、内容を見ずに
+ * `parameters` へ入れると「家族写真」のような一文でバッジが出る。
+ * 分類器（metadata_classifier.js）があればその判定をそのまま使う。
+ *
+ * @param {string} text
+ * @returns {boolean}
+ */
+function looksLikeGenerationRecord(text) {
+  if (typeof text !== 'string' || !text.trim()) return false;
+  const classifier = typeof globalThis !== 'undefined' ? globalThis.MetadataClassifier : undefined;
+  if (classifier && typeof classifier.hasGenerationText === 'function') {
+    try {
+      return classifier.hasGenerationText(text) === true;
+    } catch (_) {
+      // 分類器が読めない場合は下の控えめな形判定へ落とす。
+    }
+  }
+  const value = text.trim();
+  if (/^[{[]/.test(value)) {
+    // 分類器と同じ規則: 強い固有キーは単独で昇格し、弱いキーは 2 つ以上。
+    if (/"class_type"|"widgets_values"|"nodes"|"links"|"v4_prompt"|"v4_negative_prompt"|"uc"|"sui_image_params"|"invokeai_metadata"|"sd-metadata"|"sd_metadata"|"generation_data"|"generationData"|"Dream"/i.test(value)) {
+      return true;
+    }
+    const weak = ['prompt', 'negativePrompt', 'negative_prompt', 'seed', 'steps', 'sampler', 'samplerName', 'sampler_name', 'cfg', 'cfgScale', 'cfg_scale', 'model', 'scheduler', 'guidance'];
+    let matches = 0;
+    for (const key of weak) {
+      const pattern = new RegExp(`"${key}"\\s*:`, 'i');
+      if (!pattern.test(value)) continue;
+      matches += 1;
+      if (matches >= 2) return true;
+    }
+    return false;
+  }
+  return /(?:^|\n)[ \t]*(?:Negative prompt:|Steps:[ \t]*\d)/i.test(value) ||
+    /Job ID:|\s--(?:ar|v|seed|stylize|chaos|quality|no|sref|cref|profile|style|weird|tile)\b/i.test(value);
+}
+
 function extractExifMetadata(dataValue, options = {}) {
   const data = dataValue instanceof Uint8Array
     ? dataValue
@@ -303,6 +387,9 @@ function extractExifMetadata(dataValue, options = {}) {
   let entryCountTotal = 0;
   let foundIncompleteValue = false;
   let requiredEnd = null;
+  // 項目から辿るサブIFDポインタ（Exif/GPS/Interop/SubIFD）の範囲外検出。
+  // 良いIFDを読めていれば無視してよいが、そこが唯一の経路なら「正常」にしない。
+  let invalidIfdPointer = false;
 
   const readEntryValue = (entryOffset, type, count) => {
     const typeSize = getExifTypeSize(type);
@@ -338,7 +425,10 @@ function extractExifMetadata(dataValue, options = {}) {
     visited.add(relativeIfdOffset);
 
     const ifdStart = tiffStart + relativeIfdOffset;
-    if (relativeIfdOffset + 2 > declaredLength) return invalid('ifd-count-outside-exif-data');
+    // 範囲外を指すディレクトリポインタは「これ以上無い」と解釈する。
+    // 一部の書き出し実装は next-IFD 欄を省略し、値をその位置に置くため
+    // （その場合ここに来るのは値のバイト列であり、辿る先は存在しない）。
+    if (relativeIfdOffset + 2 > declaredLength) continue;
     if (ifdStart + 2 > data.length) {
       return incomplete('ifd-count-truncated', relativeIfdOffset + 2);
     }
@@ -377,7 +467,14 @@ function extractExifMetadata(dataValue, options = {}) {
             if (description) metadata.Description = description;
           } else if (tag === 0x9286) {
             const comment = parseExifUserComment(value.bytes, isLittleEndian);
-            if (comment) metadata.parameters = comment;
+            // UserComment は文字コード違いの自由記述でもある。生成記録の様式に
+            // 当たるものだけを parameters（生成情報の担体）へ入れ、それ以外は
+            // 値を捨てずに UserComment として残す（分類器では未分類の来歴になり、
+            // バッジも Stealth 抑制も起きない）。
+            if (comment) {
+              if (looksLikeGenerationRecord(comment)) metadata.parameters = comment;
+              else metadata.UserComment = comment;
+            }
           } else {
             let softwareEnd = value.bytes.length;
             while (softwareEnd > 0 && value.bytes[softwareEnd - 1] === 0) softwareEnd -= 1;
@@ -402,18 +499,39 @@ function extractExifMetadata(dataValue, options = {}) {
         for (let pointerIndex = 0; pointerIndex < count; pointerIndex += 1) {
           const pointerOffset = readTiffUint32(pointers.bytes, pointerIndex * 4, isLittleEndian);
           if (pointerOffset === null) return incomplete('ifd-pointer-truncated');
-          if (pointerOffset !== 0) queue.push(pointerOffset);
+          if (pointerOffset === 0) continue;
+          // 範囲外を指すサブIFDポインタは、辿る先が存在しない壊れた値。
+          // キューへ入れる前に検証し、無言で読み飛ばして正常扱いにしない。
+          if (pointerOffset < 8 || pointerOffset + 2 > declaredLength) {
+            invalidIfdPointer = true;
+            continue;
+          }
+          queue.push(pointerOffset);
         }
       }
     }
 
     const nextIfdOffset = readTiffUint32(data, ifdStart + 2 + entryCount * 12, isLittleEndian);
     if (nextIfdOffset === null) return incomplete('next-ifd-pointer-truncated');
-    if (nextIfdOffset !== 0) queue.push(nextIfdOffset);
+    if (nextIfdOffset !== 0) {
+      // 次IFDポインタもサブIFDポインタと同じ規則で検証する。TIFFヘッダの
+      // 内部（1〜7）や宣言長の外を指す値は、IFDエントリとして読むと
+      // バイト列を誤読するため、無効として印を付けて辿らない。
+      if (nextIfdOffset < 8 || nextIfdOffset + 2 > declaredLength) {
+        invalidIfdPointer = true;
+      } else {
+        queue.push(nextIfdOffset);
+      }
+    }
   }
 
   if (foundIncompleteValue) {
     return incomplete('exif-value-truncated', requiredEnd);
+  }
+  // 有効な IFD から何も取れず、壊れたサブIFDポインタだけがあった場合は
+  // 「メタデータなし確定」にしない（読み残しの可能性を残す）。
+  if (invalidIfdPointer && Object.keys(metadata).length === 0) {
+    return invalid('invalid-ifd-pointer-range');
   }
   return setParserState(metadata,
     Object.keys(metadata).length > 0 ? PARSER_STATE_RESOLVED : PARSER_STATE_EMPTY_CONFIRMED);
@@ -712,6 +830,21 @@ function extractWebpMetadata(buffer, options = {}) {
 
     const chunkDataEnd = chunk.dataOffset + chunk.size;
     const chunkComplete = chunkDataEnd <= availableEnd && chunk.nextOffset <= availableEnd;
+    // アニメーション WebP はここで打ち切る（サイト限定のオプション）。
+    // VP8X のフラグ bit1 が animation。後続の ANMF を読まずに終わる。
+    if (chunk.type === 'VP8X' && chunk.size >= 1 && chunk.dataOffset < availableEnd &&
+        (view[chunk.dataOffset] & 0x02) !== 0) {
+      if (options.skipAnimated === true) {
+        return setParserState({}, PARSER_STATE_UNSUPPORTED_FORMAT, { parserReason: 'animated-webp-skipped' });
+      }
+      // 打ち切らない場合も、アニメーションであることは結果に残す。
+      // キャッシュの読み書きで skipAnimated の指定と突き合わせるために使う。
+      Object.defineProperty(metadata, 'webpAnimated', {
+        value: true,
+        enumerable: false,
+        configurable: true,
+      });
+    }
     if (chunk.type === 'EXIF') {
       const payload = view.subarray(chunk.dataOffset, Math.min(chunkDataEnd, availableEnd));
       const parsed = extractExifPayload(payload, {
@@ -765,6 +898,7 @@ function extractWebpMetadata(buffer, options = {}) {
 }
 
 function createWebpMetadataStreamScanner(options = {}) {
+  const skipAnimated = options.skipAnimated === true;
   const maxMetadataBytes = Number.isSafeInteger(options.maxMetadataBytes) && options.maxMetadataBytes > 0
     ? Math.min(options.maxMetadataBytes, 256 * 1024)
     : 64 * 1024;
@@ -788,6 +922,7 @@ function createWebpMetadataStreamScanner(options = {}) {
   let invalidMetadataChunk = false;
   let metadataPartial = false;
   let resourceLimited = false;
+  let animated = false;
 
   const parseCapture = (chunkComplete) => {
     if (!capture || capture.parsed) return;
@@ -827,6 +962,7 @@ function createWebpMetadataStreamScanner(options = {}) {
     incompleteMetadataChunk,
     invalidMetadataChunk,
     metadataPartial,
+    webpAnimated: animated,
     bytesRead: position,
   });
 
@@ -870,6 +1006,16 @@ function createWebpMetadataStreamScanner(options = {}) {
       }
       if (activeChunk) {
         const payloadOffset = absoluteOffset - activeChunk.dataOffset;
+        // アニメーション WebP はフラグを見た瞬間に打ち切る（ANMF を読まない）。
+        if (activeChunk.type === 'VP8X' && payloadOffset === 0 && activeChunk.size >= 1 &&
+            (bytes[index] & 0x02) !== 0) {
+          if (skipAnimated) {
+            complete = true;
+            state = PARSER_STATE_UNSUPPORTED_FORMAT;
+            break;
+          }
+          animated = true;
+        }
         const remaining = activeChunk.size - payloadOffset;
         const amount = Math.min(bytes.length - index, remaining);
         if (capture && payloadOffset < capture.bytes.length && amount > 0) {
@@ -1529,18 +1675,15 @@ function extractMetadata(buffer, options = {}) {
     // 診断ログ: 最初の16バイトをヘキサ表示
     const view = new Uint8Array(buffer.slice(0, 16));
     const hex = Array.from(view).map(b => b.toString(16).padStart(2, '0')).join(' ');
+    // デバッグログが無効な環境では何も出さない（コンソールを汚さない）。
     if (typeof debugLog === 'function') {
       debugLog(`[AI Meta Viewer] extractMetadata: format not detected. Buffer size: ${buffer.byteLength}, header hex: ${hex}`);
-    } else {
-      console.log(`[AI Meta Viewer] extractMetadata: format not detected. Buffer size: ${buffer.byteLength}, header hex: ${hex}`);
     }
     return setParserState({}, PARSER_STATE_UNSUPPORTED_FORMAT);
   }
 
   if (typeof debugLog === 'function') {
     debugLog(`[AI Meta Viewer] extractMetadata: format detected: ${detectedFormat}, buffer size: ${buffer.byteLength}`);
-  } else {
-    console.log(`[AI Meta Viewer] extractMetadata: format detected: ${detectedFormat}, buffer size: ${buffer.byteLength}`);
   }
 
   let result;
