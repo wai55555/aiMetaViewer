@@ -455,3 +455,80 @@ test('a single-line JSON payload is shown with line breaks but copied verbatim',
     // 原文は保持する（コピー用）。
     assert.equal(area.aiMetaSourceText, payload);
 });
+
+test('a partial decode shows the recovered prefix, a warning and the closed fields', async () => {
+    const { context, body } = loadUi({
+        probePngInfo: () => ({ success: true, format: 'png', hasAlpha: true, stealthEligible: true }),
+        scanStealthMetadata: () => ({
+            success: true,
+            stealth: {
+                key: 'Stealth PNG Info (Alpha) · partial',
+                value: '{"prompt":"a cat","steps":',
+                state: 'partial',
+                signature: 'stealth_pnginfo',
+                mode: 'Alpha',
+                compressed: false,
+                recoveredBytes: 26,
+                fields: [{ key: 'prompt', value: 'a cat' }],
+            },
+        }),
+    });
+    const { block, footer } = mountStealth(context, body, 'https://example.com/partial.png', {});
+    await flush();
+    footer.children[0].click();
+    await flush();
+    await flush();
+
+    const text = block.section.textContent;
+    assert.match(text, /partial decode: 26 bytes recovered/);
+    assert.match(text, /stealth_pnginfo \(Alpha\)/);
+    assert.match(text, /Only the beginning of the payload could be decoded/);
+    const prefix = block.section.querySelector('.ai-meta-stealth-prefix');
+    assert.ok(prefix, 'the prefix is rendered in a pre block');
+    assert.equal(prefix.textContent, '{"prompt":"a cat","steps":');
+    // 閉じているフィールドだけを、部分復号からの抽出として併記する。
+    assert.match(text, /Fields closed before the cut/);
+    assert.match(text, /prompt/);
+    // 完全なペイロードとして見せない。
+    assert.equal(/No stealth payload found/.test(text), false);
+});
+
+test('an undecodable payload explains that the data is damaged', async () => {
+    const { context, body } = loadUi({
+        probePngInfo: () => ({ success: true, format: 'png', hasAlpha: true, stealthEligible: true }),
+        scanStealthMetadata: () => ({
+            success: true,
+            stealth: {
+                key: 'Stealth PNG Info (Alpha) · undecodable',
+                value: '',
+                state: 'undecodable',
+                signature: 'stealth_pngcomp',
+                mode: 'Alpha',
+                compressed: true,
+                recoveredBytes: 0,
+            },
+        }),
+    });
+    const { block, footer } = mountStealth(context, body, 'https://example.com/broken.png', {});
+    await flush();
+    footer.children[0].click();
+    await flush();
+    await flush();
+    const text = block.section.textContent;
+    assert.match(text, /stealth_pngcomp \(Alpha\) · compressed/);
+    assert.match(text, /payload could not be decoded/);
+    assert.match(text, /image data is damaged/);
+    assert.equal(/No stealth payload found/.test(text), false);
+});
+
+test('a probe candidate shows that a stealth signature was detected', async () => {
+    const { context, body } = loadUi({
+        probePngInfo: () => ({ success: true, format: 'png', hasAlpha: true, stealthEligible: true }),
+    });
+    const metadata = { stealthCandidate: true, stealthSignature: 'stealth_pnginfo', stealthState: 'partial' };
+    const { block } = mountStealth(context, body, 'https://example.com/candidate.png', metadata);
+    await flush();
+    const text = block.section.textContent;
+    assert.match(text, /A stealth_pnginfo signature was detected/);
+    assert.match(text, /last scan recovered only a prefix/);
+});

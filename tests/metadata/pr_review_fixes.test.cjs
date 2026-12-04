@@ -202,7 +202,10 @@ test('項目1b: the handler returns a candidate hit as a resolved candidate', ()
     // バッジが消える。ヒット経路で候補として返すこと。
     assert.match(backgroundSource, /const STEALTH_CANDIDATE_STATE = 'stealth-candidate';/);
     assert.match(backgroundSource, /if \(cachedMetadata\.cacheEntryState === STEALTH_CANDIDATE_STATE\) \{/);
-    assert.match(backgroundSource, /stealthCandidate: true,\s*\n\s*cached: true,/);
+    assert.match(backgroundSource, /stealthCandidate: true,[\s\S]{0,500}cached: true,/);
+    // 部分復号・復号不能の状態も候補ヒットで返す。
+    assert.match(backgroundSource, /stealthState: candidateState/);
+    assert.match(backgroundSource, /stealthSignature: candidateSignature/);
     // 候補は負キャッシュ（empty-confirmed）として保存しない。
     assert.match(backgroundSource, /parserState: STEALTH_CANDIDATE_STATE,/);
 });
