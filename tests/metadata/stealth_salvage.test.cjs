@@ -26,6 +26,7 @@ const {
     loadScannerContext,
     exactArrayBuffer,
     makePng,
+    pngChunk,
 } = require('./phase3_helpers.cjs');
 
 const REPO = path.resolve(__dirname, '../..');
@@ -191,4 +192,81 @@ test('salvage is wired to the explicit scan and the forced full fetch only', () 
     for (const options of calls) {
         assert.match(options, /salvage: [^\n]*forceStealth === true[^\n]*debugForceFullFetch/);
     }
+});
+
+/* ------------------------------------------------- 部分復号後も IDAT 検証は続く */
+
+/**
+ * 破損ペイロードを持つ大きな PNG。IDAT を複数チャンクに分けるので、部分復号が
+ * 先頭付近で確定したあとも行の検証が続く（打ち切ると正常な PNG まで失敗する）。
+ */
+function salvagePngWithSplitIdat(context, { width = 128, height = 128, chunks = 8 } = {}) {
+    const bytesPerPixel = 4;
+    const rowBytes = width * bytesPerPixel;
+    const raw = Buffer.alloc(height * (rowBytes + 1));
+    // 圧縮で小さくならない画素（決定的な擬似乱数）にする。IDAT が複数チャンクに
+    // 分かれたとき、部分復号の確定時点では行がまだ途中になる。
+    let seed = 0x2545f491;
+    for (let index = 0; index < raw.length; index += 1) {
+        if (index % (rowBytes + 1) === 0) continue; // フィルタ種別は 0 のまま
+        seed = (seed * 1103515245 + 12345) & 0x7fffffff;
+        raw[index] = (seed >>> 16) & 0xff;
+    }
+    const gzip = zlib.gzipSync(Buffer.from('{"prompt":"a fox","steps":28}', 'utf8'));
+    // gzip ヘッダの直後で壊す（復号できる本文は 0 バイト）。
+    const payload = Buffer.concat([gzip.subarray(0, 10), Buffer.from([0xff, 0xff, 0xff, 0xff])]);
+    const signatureBytes = Buffer.from('stealth_pngcomp', 'ascii');
+    const header = Buffer.alloc(signatureBytes.length + 4);
+    signatureBytes.copy(header, 0);
+    header.writeUInt32BE(payload.length * 8, signatureBytes.length);
+    const full = Buffer.concat([header, payload]);
+    for (let bit = 0; bit < full.length * 8; bit += 1) {
+        const value = (full[bit >>> 3] >>> (7 - (bit & 7))) & 1;
+        // Alpha モードは 1 ビット = 1 画素（既存の stealthPng と同じ配置）。
+        const x = Math.floor(bit / height);
+        const y = bit % height;
+        if (x >= width) break;
+        const offset = y * (rowBytes + 1) + 1 + x * bytesPerPixel + (bytesPerPixel - 1);
+        raw[offset] = (raw[offset] & 0xfe) | value;
+    }
+    const deflated = zlib.deflateSync(raw);
+    const size = Math.ceil(deflated.length / chunks);
+    const parts = [];
+    for (let index = 0; index < chunks; index += 1) {
+        const slice = deflated.subarray(index * size, Math.min((index + 1) * size, deflated.length));
+        if (slice.length > 0) parts.push(pngChunk(context, 'IDAT', slice));
+    }
+    const ihdr = Buffer.alloc(13);
+    ihdr.writeUInt32BE(width, 0);
+    ihdr.writeUInt32BE(height, 4);
+    ihdr[8] = 8;
+    ihdr[9] = 6; // Alpha。ペイロードは画素のアルファ LSB に載せる
+    return Buffer.concat([
+        Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+        pngChunk(context, 'IHDR', ihdr),
+        ...parts,
+        pngChunk(context, 'IEND', Buffer.alloc(0)),
+    ]);
+}
+
+test('a split-IDAT image still scans after a partial decode', () => {
+    const context = loadScannerContext();
+    const png = salvagePngWithSplitIdat(context);
+    const salvaged = context.scanPngMetadataBuffer(exactArrayBuffer(png), { forceStealth: true, salvage: true });
+    // 行の検証を打ち切ると、正常な PNG が構造エラーになる。
+    assert.notEqual(salvaged.status, 'invalid', 'row validation must reach the end of IDAT');
+    assert.equal(salvaged.status, 'stealth');
+    assert.equal(salvaged.stealth.state, 'undecodable');
+    const structural = (salvaged.diagnostics || []).filter(entry => entry.category === 'structural-invalidity');
+    assert.deepEqual(Array.from(structural), [], 'no structural invalidity is reported');
+});
+
+test('the salvage path leaves the IDAT row validation running', () => {
+    const scannerSource = fs.readFileSync(path.join(REPO, 'extension/png_metadata_scanner.js'), 'utf8');
+    const startIndex = scannerSource.indexOf('const salvagePending = this.candidates.filter');
+    const endIndex = scannerSource.indexOf('if (allCandidatesRejected(this.candidates))', startIndex);
+    assert.ok(startIndex > 0 && endIndex > startIndex, 'the salvage branch is found');
+    const salvageBranch = scannerSource.slice(startIndex, endIndex);
+    // 打ち切ると finishIdat の行数検証が「IHDR と一致しない」で落ちる。
+    assert.doesNotMatch(salvageBranch, /rowAssembler\.stopped\s*=\s*true/, 'row validation continues after salvage');
 });

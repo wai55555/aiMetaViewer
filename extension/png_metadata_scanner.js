@@ -219,6 +219,63 @@
         return UTF8_FATAL_DECODER.decode(bytes);
     }
 
+    /**
+     * 不正な列を置換文字にしつつ UTF-8 として復号する（例外を投げない）。
+     * 部分復号の接頭辞は途中で切れているため、stric な復号は使えない。
+     * @param {Uint8Array} bytes
+     * @returns {string}
+     */
+    function decodeUtf8(bytes) {
+        const codes = [];
+        let index = 0;
+        while (index < bytes.length) {
+            const byte = bytes[index];
+            if (byte < 0x80) {
+                codes.push(byte);
+                index += 1;
+                continue;
+            }
+            let needed = 0;
+            let codePoint = 0;
+            if (byte >= 0xc2 && byte <= 0xdf) { needed = 1; codePoint = byte & 0x1f; }
+            else if (byte >= 0xe0 && byte <= 0xef) { needed = 2; codePoint = byte & 0x0f; }
+            else if (byte >= 0xf0 && byte <= 0xf4) { needed = 3; codePoint = byte & 0x07; }
+            if (needed === 0) {
+                codes.push(0xfffd);
+                index += 1;
+                continue;
+            }
+            if (index + needed >= bytes.length) {
+                codes.push(0xfffd);
+                break;
+            }
+            let valid = true;
+            for (let offset = 1; offset <= needed; offset += 1) {
+                const next = bytes[index + offset];
+                if ((next & 0xc0) !== 0x80) { valid = false; break; }
+                codePoint = (codePoint << 6) | (next & 0x3f);
+            }
+            if (!valid || codePoint > 0x10ffff) {
+                codes.push(0xfffd);
+                index += 1;
+                continue;
+            }
+            if (codePoint > 0xffff) {
+                const adjusted = codePoint - 0x10000;
+                codes.push(0xd800 + (adjusted >> 10), 0xdc00 + (adjusted & 0x3ff));
+            } else {
+                codes.push(codePoint);
+            }
+            index += needed + 1;
+        }
+        // 巨大な配列を一度に渡さないよう、4K 文字ずつ連結する。
+        let text = '';
+        for (let start = 0; start < codes.length; start += 4096) {
+            text += String.fromCharCode.apply(null, codes.slice(start, start + 4096));
+        }
+        return text;
+    }
+
     function findZero(bytes, start) {
         for (let index = start; index < bytes.length; index += 1) {
             if (bytes[index] === 0) return index;
@@ -871,6 +928,14 @@
             for (let offset = 1; offset <= continuation; offset += 1) {
                 if ((bytes[index + offset] & 0xc0) !== 0x80) return index;
             }
+            // 先頭バイトごとの第 2 バイトの範囲（過長形式・サロゲート・
+            // U+10FFFF 超を弾く）。ここを通すと、壊れた列を有効な本文として
+            // 復号してしまう。
+            const second = bytes[index + 1];
+            if (byte === 0xe0 && second < 0xa0) return index;
+            if (byte === 0xed && second > 0x9f) return index;
+            if (byte === 0xf0 && second < 0x90) return index;
+            if (byte === 0xf4 && second > 0x8f) return index;
             index += continuation + 1;
         }
         return index;
@@ -917,6 +982,9 @@
         }
         let index = start;
         while (index < text.length && !/[\s,}\]]/.test(text[index])) index += 1;
+        // 区切りが無いまま接頭辞が終わっている = 値が途中で切れている。
+        // `{"steps":2` を確定値として返さない（実際は 28 かもしれない）。
+        if (index >= text.length) return -1;
         return index > start ? index : -1;
     }
 
@@ -987,7 +1055,7 @@
         }
         const length = utf8ValidPrefixLength(output);
         const prefix = length > 0 ? output.subarray(0, length) : new Uint8Array(0);
-        const text = prefix.length > 0 ? decodeLatin1(prefix) : '';
+        const text = prefix.length > 0 ? decodeUtf8(prefix) : '';
         if (prefix.length === 0) {
             return { state: 'undecodable', text: '', bytes: 0, fields: [] };
         }
@@ -2104,8 +2172,9 @@
                 this.stealthStopped = true;
                 releaseCandidates(this.candidates, diagnosticOffset);
                 if (this.rowAssembler) {
+                    // 行の検証は最後まで続ける（打ち切ると finishIdat が
+                    // 「IHDR と一致しない」と判断し、正常な PNG まで失敗する）。
                     this.rowAssembler.candidates = [];
-                    this.rowAssembler.stopped = true;
                 }
                 return;
             }
