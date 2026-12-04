@@ -15,6 +15,7 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
+const vm = require('node:vm');
 
 const REPO = path.resolve(__dirname, '../..');
 const { createVideoCandidateSeam } = require('../../extension/video_observation_seam.js');
@@ -73,15 +74,23 @@ test('a candidate resolved before ui.js loads is handed over when the module is 
     assert.equal(harness.seam.pendingCount(), 0);
 });
 
-test('the old wiring dropped the notification when ui.js was not loaded', () => {
-    // 修正前: window.observeVideoCandidate があれば呼ぶ、無ければ何もしない。
-    const observed = [];
-    const preFixReanalyze = element => {
-        if (typeof observed.observeVideoCandidate === 'function') observed.observeVideoCandidate(element);
-    };
-    const img = makeImg(1);
-    preFixReanalyze(img);
-    assert.deepEqual(observed, [], 'the notification is lost, and no module load is requested');
+test('content.js has no direct video hand-over left outside the seam', () => {
+    // 旧配線（ui.js があれば直接呼ぶ）が戻ると、未読込時に通知が落ちる。
+    const reanalyzeStart = contentSource.indexOf('function reanalyzeElement(element)');
+    assert.ok(reanalyzeStart > 0, 'reanalyzeElement is present');
+    const reanalyzeBody = contentSource.slice(reanalyzeStart, contentSource.indexOf('window.__aiMetaViewerReanalyze', reanalyzeStart));
+    assert.doesNotMatch(reanalyzeBody, /observeVideoCandidate/, 'the hand-over goes through the seam');
+    assert.match(reanalyzeBody, /videoCandidateSeam\.request\(element\)/);
+    // 継ぎ目以外で observeVideoCandidate を直接呼ばない。
+    const seamCallIndex = contentSource.indexOf('observeCandidate: element => {');
+    const directCalls = [];
+    let index = contentSource.indexOf('window.observeVideoCandidate');
+    while (index >= 0) {
+        directCalls.push(index);
+        index = contentSource.indexOf('window.observeVideoCandidate', index + 1);
+    }
+    assert.equal(directCalls.length, 1, 'only the seam reads the UI hook');
+    assert.ok(directCalls[0] > seamCallIndex, 'the read is inside the seam dependency');
 });
 
 test('loading first and resolving later ends in the same place', () => {
@@ -172,4 +181,23 @@ test('content.js wires the seam into re-analysis, activation and cleanup', () =>
     const contentIndex = scripts.indexOf('content.js');
     assert.ok(seamIndex >= 0, 'the seam is injected');
     assert.ok(seamIndex < contentIndex, 'the seam is loaded before content.js');
+});
+
+test('content.js keeps working when the seam file is missing', () => {
+    // 継ぎ目の参照はガードし、無い場合は何もしない実装へ落とす。
+    assert.match(contentSource, /typeof VideoObservationSeam !== 'undefined' && VideoObservationSeam/);
+    assert.match(contentSource, /if \(typeof factory !== 'function'\) \{/);
+    // フォールバックは同じ操作を提供し、呼ばれても失敗しない。
+    const start = contentSource.indexOf('            request: () => false,');
+    const end = contentSource.indexOf('        };', start);
+    assert.ok(start > 0 && end > start, 'the fallback is present');
+    const source = contentSource.slice(start, end);
+    const context = { };
+    vm.createContext(context);
+    vm.runInContext(`globalThis.__seam = {\n${source}\n};`, context);
+    assert.equal(context.__seam.request({}, {}), false);
+    assert.equal(context.__seam.markStarted(), 0);
+    assert.equal(context.__seam.pendingCount(), 0);
+    assert.equal(context.__seam.isStarted(), false);
+    assert.doesNotThrow(() => context.__seam.forget({}));
 });

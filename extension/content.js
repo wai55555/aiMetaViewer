@@ -1786,17 +1786,33 @@ function hasVideoCandidate() {
 /**
  * 動画候補を監視へ載せる継ぎ目。API 照会で原本が後から決まる一覧ページでは
  * 候補の成立が非同期になるため、ui.js の読込順に依存しない受け渡しが要る。
+ * 継ぎ目のファイルが読めなかった場合は動画の受け渡しだけを諦め、content.js の
+ * 本体（画像解析・バッジ付与）は動かし続ける。
  */
-const videoCandidateSeam = VideoObservationSeam.createVideoCandidateSeam({
-    isCandidate: element => element.tagName === 'VIDEO' || isVideoLinkedThumbnail(element),
-    isConnected: element => element.isConnected === true,
-    observeCandidate: element => {
-        const observe = window.observeVideoCandidate;
-        if (typeof observe === 'function') observe(element);
-    },
-    // ui.js の読込と動画監視の開始を起動する（候補が無ければ何もしない）。
-    activate: () => activateLazyVideoObservation(),
-});
+const videoCandidateSeam = (() => {
+    const factory = typeof VideoObservationSeam !== 'undefined' && VideoObservationSeam
+        ? VideoObservationSeam.createVideoCandidateSeam
+        : null;
+    if (typeof factory !== 'function') {
+        return {
+            request: () => false,
+            markStarted: () => 0,
+            forget: () => {},
+            isStarted: () => false,
+            pendingCount: () => 0,
+        };
+    }
+    return factory({
+        isCandidate: element => element.tagName === 'VIDEO' || isVideoLinkedThumbnail(element),
+        isConnected: element => element.isConnected === true,
+        observeCandidate: element => {
+            const observe = window.observeVideoCandidate;
+            if (typeof observe === 'function') observe(element);
+        },
+        // ui.js の読込と動画監視の開始を起動する（候補が無ければ何もしない）。
+        activate: () => activateLazyVideoObservation(),
+    });
+})();
 
 function scheduleLazyVideoRetry() {
     if (lazyVideoRetryTimer !== null || lazyVideoRetryAttempts >= VIDEO_OBSERVATION_RETRY_LIMIT) return;
