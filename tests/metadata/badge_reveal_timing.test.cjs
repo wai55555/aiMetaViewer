@@ -212,3 +212,21 @@ test('a direct-image badge is pinned to the viewport corner and visible', () => 
     assert.equal(badge.classList.contains('visible'), true, 'the badge must not wait for a hover');
     assert.equal(body.children.includes(badge), true);
 });
+
+test('a Level 2 badge is marked so its colour differs from a normal detection', () => {
+    const { context } = loadBadgeController();
+    const metadata = { Comment: '{"prompt":"x"}' };
+    const marked = context.createBadgeElement(metadata, 'https://example.test/a.png', 'image', '', true);
+    assert.equal(marked.dataset.fullFetch, 'true', 'the full-fetch badge carries the marker');
+
+    // 通常解析で同じ要素を作り直したら、印は外れる。
+    context.updateBadgeInPlace(marked, metadata, 'https://example.test/a.png', 'image', '', false);
+    assert.equal(marked.dataset.fullFetch, undefined, 'the marker is cleared on a normal result');
+
+    const normal = context.createBadgeElement(metadata, 'https://example.test/b.png');
+    assert.equal(normal.dataset.fullFetch, undefined, 'a normal badge has no marker');
+
+    // 色は CSS 側で当てる（Level 2 のバッジだけ背景色を変える）。
+    const styles = fs.readFileSync(path.join(REPO, 'extension/styles.css'), 'utf8');
+    assert.match(styles, /\.ai-meta-badge\[data-full-fetch="true"\]\s*\{[^}]*background-color:/);
+});

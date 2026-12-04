@@ -762,6 +762,8 @@ async function checkImageMetadata(img, requestOptions = {}) {
     let metadata = null;
     let successUrl = null;
     let failureResponse = null;
+    // Level 2（強制フル取得）の応答か。バッジの色分けに使う。
+    let fullFetchResult = false;
     const classifyResponse = (response) => {
         const explicitState = response?.analysisState;
         if (['resolved', 'confirmed-empty', 'unresolved', 'failure'].includes(explicitState)) {
@@ -872,6 +874,7 @@ async function checkImageMetadata(img, requestOptions = {}) {
                 });
                 if (responseState === 'resolved') {
                     metadata = response.metadata;
+                    fullFetchResult = response.fullFetch === true;
                     if (debugAllDetections && response.debug && metadata && typeof metadata === 'object' &&
                         metadata.__debugDetection === undefined) {
                         metadata.__debugDetection = response.debug;
@@ -1004,8 +1007,8 @@ async function checkImageMetadata(img, requestOptions = {}) {
                 }
             }
 
-            // バッジを追加
-            addBadgeToImage(img, metadata, successUrl || src);
+            // バッジを追加（Level 2 のフル取得はバッジの色を変えて区別する）。
+            addBadgeToImage(img, metadata, successUrl || src, { fullFetch: fullFetchResult });
         } else {
             // confirmed-emptyだけを通常のメタデータなし経路へ渡す。
             debugLog('[AI Meta Viewer] No metadata found, removing badge if exists:', {

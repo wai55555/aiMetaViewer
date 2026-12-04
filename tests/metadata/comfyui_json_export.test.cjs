@@ -331,8 +331,14 @@ test('the badge derives the post id from listing markup', () => {
     assert.equal(postIdFromElement(fake({ parent: fake({ attributes: { 'data-id': 'abc' }, parent: img }) })), '');
     assert.equal(postIdFromElement(fake({ parent: fake({ tagName: 'A', href: 'https://aibooru.online/users/777', parent: img }) })), '');
     // 5) 両方のバッジ生成経路が投稿IDを渡す（一覧の解析は addBadgeToImage 経由）
-    assert.match(source, /addBadgeToImage[\s\S]{0,900}createBadgeElement\(metadata, originalUrl, 'image', postIdFromElement\(img\)\)/);
-    assert.match(source, /addBadgeToElement[\s\S]{0,900}createBadgeElement\(metadata, originalUrl, mediaType, postIdFromElement\(el\)\)/);
+    assert.match(
+        source,
+        /addBadgeToImage[\s\S]{0,1200}createBadgeElement\(metadata, originalUrl, 'image', postIdFromElement\(img\), fullFetch\)/
+    );
+    assert.match(
+        source,
+        /addBadgeToElement[\s\S]{0,1200}createBadgeElement\(metadata, originalUrl, mediaType, postIdFromElement\(el\), fullFetch\)/
+    );
 });
 
 test('the well-known booru URL shapes resolve to site_postId', () => {

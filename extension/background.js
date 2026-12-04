@@ -1756,7 +1756,14 @@ function requestImageMetadata(imageUrl, { tabId = null, priority = ANALYSIS_PRIO
                 order: entry.order,
                 signal: entry.signal,
             });
-            return applyMetadataDisplayGate(await handleFetchImageMetadata(imageUrl));
+            const gatedResult = applyMetadataDisplayGate(await handleFetchImageMetadata(imageUrl));
+            // Level 2（強制フル取得）で解析した結果は、通常の検知と区別できるよう
+            // 印を付ける（バッジの色分けに使う）。Level 2 はキャッシュを使わない
+            // ため、印が付く結果はすべて今回の取得で得たもの。
+            if (entry.debugForceFullFetch === true && gatedResult && typeof gatedResult === 'object') {
+                gatedResult.fullFetch = true;
+            }
+            return gatedResult;
         } catch (error) {
             debugLog('[AI Meta Viewer] Analysis rejected before completion:', {
                 url: imageUrl,

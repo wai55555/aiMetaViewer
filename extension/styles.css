@@ -37,6 +37,17 @@
   }
 }
 
+/* Level 2（強制フル取得）で得たメタデータのバッジ。通常の検知（範囲取得・
+ * キャッシュ）と見分けられるよう、背景色を変える。 */
+.ai-meta-badge[data-full-fetch="true"] {
+  background-color: rgba(124, 58, 237, 0.85);
+  color: #fff;
+}
+
+.ai-meta-badge[data-full-fetch="true"]:hover {
+  background-color: rgba(109, 40, 217, 0.95);
+}
+
 .ai-meta-badge:hover {
   background-color: rgba(0, 0, 0, 0.9);
   transform: scale(1.05);

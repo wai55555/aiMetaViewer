@@ -156,6 +156,25 @@ function createResidentBadge() {
     return badge;
 }
 
+/**
+ * Level 2（強制フル取得）で得た結果のバッジに印を付ける。
+ * 通常の検知（範囲取得・キャッシュ）と見分けられるよう、背景色を変える。
+ * 印が外れたら（通常解析で作り直されたら）属性も外す。
+ * @param {HTMLElement} badge
+ */
+function applyFullFetchBadgeMark(badge) {
+    if (!badge || typeof badge !== 'object') return;
+    const fullFetch = badge._fullFetch === true;
+    if (badge.dataset && typeof badge.dataset === 'object') {
+        if (fullFetch) badge.dataset.fullFetch = 'true';
+        else delete badge.dataset.fullFetch;
+        return;
+    }
+    if (typeof badge.removeAttribute === 'function' && !fullFetch) {
+        badge.removeAttribute('data-full-fetch');
+    }
+}
+
 function applyDebugBadgeLabel(badge) {
     if (window.settings?.debugAllDetections !== true && window.settings?.debugForceFullFetch !== true) return;
     badge.textContent = 'DEBUG';
@@ -316,16 +335,18 @@ window.__aiMetaViewerSiteStatus = {
  * @param {string} postId - 保存名に使う投稿ID（不明なら空）
  * @returns {HTMLElement}
  */
-function createBadgeElement(metadata, originalUrl, mediaType = 'image', postId = '') {
+function createBadgeElement(metadata, originalUrl, mediaType = 'image', postId = '', fullFetch = false) {
     const badge = createResidentBadge();
     badge.style.zIndex = '2147483640';
     badge._metadata = metadata;
     badge._originalUrl = originalUrl;
     badge._postId = /^\d+$/.test(String(postId || '')) ? String(postId) : '';
     badge._mediaType = mediaType === 'video' ? 'video' : 'image';
+    badge._fullFetch = fullFetch === true;
     if (badge._mediaType === 'video') badge.setAttribute('aria-label', 'Click to view video metadata');
     applyRichBadgePresentation(badge);
     applyDebugBadgeLabel(badge);
+    applyFullFetchBadgeMark(badge);
     badge.addEventListener('mouseenter', () => requestUiForBadge(badge), { once: true });
     return badge;
 }
@@ -340,12 +361,13 @@ function createBadgeElement(metadata, originalUrl, mediaType = 'image', postId =
  * @param {string} mediaType
  * @param {string} postId
  */
-function updateBadgeInPlace(badge, metadata, originalUrl, mediaType, postId) {
+function updateBadgeInPlace(badge, metadata, originalUrl, mediaType, postId, fullFetch = false) {
     if (!badge || typeof badge !== 'object') return false;
     badge._metadata = metadata;
     badge._originalUrl = originalUrl;
     badge._postId = /^\d+$/.test(String(postId || '')) ? String(postId) : '';
     badge._mediaType = mediaType === 'video' ? 'video' : 'image';
+    badge._fullFetch = fullFetch === true;
     if (badge._mediaType === 'video') {
         badge.setAttribute('aria-label', 'Click to view video metadata');
     } else if (typeof badge.removeAttribute === 'function') {
@@ -353,6 +375,7 @@ function updateBadgeInPlace(badge, metadata, originalUrl, mediaType, postId) {
     }
     applyRichBadgePresentation(badge);
     applyDebugBadgeLabel(badge);
+    applyFullFetchBadgeMark(badge);
     return true;
 }
 
@@ -629,8 +652,10 @@ function attachBadgeToWebPage(img, badge) {
  * @param {HTMLImageElement} img 
  * @param {Object} metadata 
  * @param {string} originalUrl
+ * @param {{fullFetch?: boolean}} [options] - Level 2（強制フル取得）の結果か
  */
-function addBadgeToImage(img, metadata, originalUrl) {
+function addBadgeToImage(img, metadata, originalUrl, options = {}) {
+    const fullFetch = options?.fullFetch === true;
     // 既にバッジがある場合はチェック
     if (processedImages.has(img)) {
         const existing = processedImages.get(img);
@@ -641,12 +666,12 @@ function addBadgeToImage(img, metadata, originalUrl) {
                 new: originalUrl
             });
             // 要素は使い回す（作り直すとクリックを取り落とす）。
-            updateBadgeInPlace(existing.badge, metadata, originalUrl, 'image', postIdFromElement(img));
+            updateBadgeInPlace(existing.badge, metadata, originalUrl, 'image', postIdFromElement(img), fullFetch);
             return;
         }
     }
 
-    const badge = createBadgeElement(metadata, originalUrl, 'image', postIdFromElement(img));
+    const badge = createBadgeElement(metadata, originalUrl, 'image', postIdFromElement(img), fullFetch);
 
     const imgRect = img.getBoundingClientRect();
     debugLog('[AI Meta Viewer] Badge created for image:', {
@@ -681,18 +706,19 @@ function addBadgeToImage(img, metadata, originalUrl) {
  */
 function addBadgeToElement(el, metadata, originalUrl, options = {}) {
     const mediaType = options?.mediaType === 'video' ? 'video' : 'image';
+    const fullFetch = options?.fullFetch === true;
     if (processedImages.has(el)) {
         const existing = processedImages.get(el);
         if (existing && existing.badge) {
             if (existing.badge._originalUrl === originalUrl && existing.badge._mediaType === mediaType) return true;
             // 動画バッジも同じ要素を使い回す。
-            return updateBadgeInPlace(existing.badge, metadata, originalUrl, mediaType, postIdFromElement(el));
+            return updateBadgeInPlace(existing.badge, metadata, originalUrl, mediaType, postIdFromElement(el), fullFetch);
         }
     }
 
     if (!document.body) return false;
 
-    const badge = createBadgeElement(metadata, originalUrl, mediaType, postIdFromElement(el));
+    const badge = createBadgeElement(metadata, originalUrl, mediaType, postIdFromElement(el), fullFetch);
     attachBadgeClickHandler(badge);
 
     badge.style.position = 'fixed';
