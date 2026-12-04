@@ -909,15 +909,6 @@ function buildSectionsInternal(metadata) {
             dataFields: []
         }));
 
-        // (B) プラットフォーム記録が正になった場合は、由来を明示する（REQ-C2）。
-        if (summary.platform) {
-            sections.push(createSectionModel(
-                'comfyRecordOrigin', 'Prompt Source', 'settings', true,
-                `The prompts below come from the ${summary.platform.source} record, `
-                + 'not from the graph. The graph itself is kept in the raw sections below.',
-                { editable: false, highlight: true }
-            ));
-        }
         if (summary.positive.length > 0) {
             sections.push(createSectionModel(
                 'comfySummaryPositive', 'Positive Prompt Summary', 'positive', true, '',
@@ -934,12 +925,6 @@ function buildSectionsInternal(metadata) {
         // SD Prompt Reader round-trips, ...). Fall back to the A1111-style
         // `parameters` carrier and label the origin instead of guessing.
         if (summary.fallback) {
-            sections.push(createSectionModel(
-                'comfyFallbackOrigin', 'Prompt Source', 'settings', true,
-                'No prompt text could be resolved from the ComfyUI graph. '
-                + 'The prompts below come from the A1111-format `parameters` carrier.',
-                { editable: false, highlight: true }
-            ));
             if (summary.fallback.positive) {
                 sections.push(createSectionModel(
                     'comfyFallbackPositive', 'Positive Prompt (parameters)', 'positive', true,
@@ -1001,6 +986,25 @@ function buildSectionsInternal(metadata) {
             sections.push(createSectionModel(
                 'other', 'Other Settings', 'settings', false, otherText,
                 { dataFields: ['other'], rawText: true }
+            ));
+        }
+
+        // 由来の注記は本文の先頭を占領しないよう、末尾（Stealth セクションの
+        // 直前）へ置く。本文より先に「出典」を読ませる必要はない。
+        if (summary.platform) {
+            sections.push(createSectionModel(
+                'comfyRecordOrigin', 'Prompt Source', 'settings', false,
+                `The prompts above come from the ${summary.platform.source} record, `
+                + 'not from the graph. The graph itself is kept in the raw sections above.',
+                { editable: false, highlight: true }
+            ));
+        }
+        if (summary.fallback) {
+            sections.push(createSectionModel(
+                'comfyFallbackOrigin', 'Prompt Source', 'settings', false,
+                'No prompt text could be resolved from the ComfyUI graph. '
+                + 'The prompts above come from the A1111-format `parameters` carrier.',
+                { editable: false, highlight: true }
             ));
         }
         return sections;
@@ -2093,7 +2097,9 @@ function createStealthSection(imageUrl, metadata) {
             // ペイロード全文をそのまま DOM へ入れない（上限＋トークン省略）。
             // 保持しているデータは全文のまま。
             const payload = typeof result.stealth.value === 'string' ? result.stealth.value : '';
-            found.textContent = buildSectionDisplayText(payload);
+            // 1 行の JSON はそのままでは読みにくい。表示だけ整形し、保持する
+            // 原文（コピー用）は変えない。
+            found.textContent = buildSectionDisplayText(prettyPrintJsonText(payload));
             found.aiMetaSourceText = payload;
             body.appendChild(found);
             const meta = document.createElement('div');
@@ -2232,6 +2238,24 @@ const LONG_TOKEN_RENDER_LIMIT = 2000;
 /** 省略時に残す先頭と末尾の文字数。 */
 const LONG_TOKEN_HEAD = 128;
 const LONG_TOKEN_TAIL = 64;
+
+/**
+ * JSON の本文を表示用に整形する（1 行のペイロードを読みやすくする）。
+ * 解析できない値はそのまま返す。
+ * @param {*} text
+ * @returns {string}
+ */
+function prettyPrintJsonText(text) {
+    if (typeof text !== 'string') return '';
+    const value = text.trim();
+    if (!value || (value[0] !== '{' && value[0] !== '[')) return text;
+    try {
+        const parsed = JSON.parse(value);
+        return parsed && typeof parsed === 'object' ? JSON.stringify(parsed, null, 2) : text;
+    } catch (error) {
+        return text;
+    }
+}
 
 /**
  * 上限を超える本文を切り詰め、理由と全文の入手方法を末尾に付ける。

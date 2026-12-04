@@ -433,3 +433,25 @@ test('a PNG whose layout the extractor cannot read is treated as out of scope', 
     assert.ok(block);
     assert.equal(dispatch.some(call => call.action === 'scanStealthMetadata'), false);
 });
+
+test('a single-line JSON payload is shown with line breaks but copied verbatim', async () => {
+    const payload = '{"prompt":"cat","steps":28}';
+    const { context, body } = loadUi({
+        probePngInfo: () => ({ success: true, format: 'png', hasAlpha: true, stealthEligible: true }),
+        scanStealthMetadata: () => ({
+            success: true,
+            stealth: { key: 'Stealth PNG Info (Alpha)', value: payload, mode: 'Alpha', compressed: false },
+        }),
+    });
+    const { block, footer } = mountStealth(context, body, 'https://example.com/json.png', {});
+    await flush();
+    footer.children[0].click();
+    await flush();
+    await flush();
+    const area = block.section.querySelector('.ai-meta-text-area');
+    assert.ok(area, 'the payload is rendered');
+    // 表示は整形（改行が入る）。
+    assert.match(area.textContent, /\n {2}"prompt"/);
+    // 原文は保持する（コピー用）。
+    assert.equal(area.aiMetaSourceText, payload);
+});

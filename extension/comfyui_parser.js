@@ -1469,13 +1469,27 @@
      * @returns {{positive:string,negative:string,grid:Array<{key:string,value:string}>,
      *   models:Array<{label:string,text:string}>, loras:Array<{label:string,text:string}>}|null}
      */
+    /**
+     * NovelAI の Comment か（独自形式なので、この記録解釈の対象ではない）。
+     * `uc` / `v4_prompt` / `v4_negative_prompt` が NovelAI 固有の目印。
+     * @param {*} record
+     * @returns {boolean}
+     */
+    function looksLikeNovelAiRecord(record) {
+        if (!record || typeof record !== 'object' || Array.isArray(record)) return false;
+        const keys = Object.keys(record).map(key => key.toLowerCase());
+        return keys.includes('uc') || keys.includes('v4_prompt') || keys.includes('v4_negative_prompt');
+    }
+
     function parsePlatformRecord(value) {
         const parsed = parseJson(value) || value;
         if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
         if (looksLikeGraphRecord(parsed)) return null;
+        if (looksLikeNovelAiRecord(parsed)) return null;
         const record = unwrapPlatformRecord(parsed);
         if (!record || typeof record !== 'object' || Array.isArray(record)) return null;
         if (looksLikeGraphRecord(record)) return null;
+        if (looksLikeNovelAiRecord(record)) return null;
         const positive = readPlatformField(record, 'positive');
         const negative = readPlatformField(record, 'negative');
         const grid = [];

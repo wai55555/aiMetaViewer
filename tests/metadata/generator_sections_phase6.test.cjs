@@ -248,3 +248,47 @@ test('an InvokeAI record in Comment is attributed to InvokeAI', () => {
     const sections = buildSections(metadata);
     assert.equal(sections.some(section => section.id === 'comfySummaryPositive'), true);
 });
+
+test('a NovelAI comment uses its own sections instead of the record path', () => {
+    const metadata = {
+        Comment: JSON.stringify({
+            prompt: 'novelai base prompt',
+            uc: 'novelai undesired',
+            steps: 28,
+            seed: 1340544725,
+            scale: 6,
+            v4_prompt: { caption: { base_caption: 'novelai base prompt', char_captions: [] } },
+        }),
+        Description: 'novelai base prompt',
+        Software: 'NovelAI',
+        Source: 'NovelAI Diffusion V4.5 4BDE2A90',
+    };
+    assert.equal(detectGenerator(metadata), 'NovelAI');
+    const sections = buildSections(metadata);
+    const ids = Array.from(sections, section => section.id);
+    // 記録（ComfyUI）経路の見出しや由来の注記は出さない。
+    assert.equal(ids.includes('comfyRecordOrigin'), false);
+    assert.equal(ids.includes('comfySummaryPositive'), false);
+    assert.equal(ids.includes('other'), false);
+    // NovelAI のセクションで表示する。
+    assert.equal(ids.includes('positive'), true);
+    assert.equal(ids.includes('novelaiParams'), true);
+    const grid = buildGrid(metadata);
+    assert.equal(grid.some(row => row.key === 'Seed' && row.value === '1340544725'), true);
+});
+
+test('the record-origin note sits at the end, above the stealth section', () => {
+    const metadata = {
+        Comment: JSON.stringify({
+            sui_image_params: { prompt: 'swarm prompt', negativePrompt: 'swarm negative', seed: 5, steps: 25 },
+        }),
+        Software: 'SwarmUI',
+    };
+    const sections = buildSections(metadata);
+    const ids = Array.from(sections, section => section.id);
+    assert.equal(ids.includes('comfyRecordOrigin'), true);
+    // 本文（positive/negative）より後ろ、Other Settings の後ろに置く。
+    assert.ok(ids.indexOf('comfyRecordOrigin') > ids.indexOf('comfySummaryPositive'));
+    assert.ok(ids.indexOf('comfyRecordOrigin') > ids.indexOf('other'));
+    assert.equal(ids[ids.length - 1], 'comfyRecordOrigin');
+});

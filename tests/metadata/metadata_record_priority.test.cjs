@@ -202,13 +202,17 @@ test('REQ-C3: extraMetadata and generation_data are interpreted by shape, not by
 });
 
 test('REQ-C3: the same field aliases are read from a JSON string record', () => {
-    const record = parsePlatformRecord('{"prompt":"p","uc":"n","sampler":"euler","cfg_scale":4.5}');
+    const record = parsePlatformRecord('{"prompt":"p","negativePrompt":"n","sampler":"euler","cfg_scale":4.5}');
     assert.equal(record.positive, 'p');
     assert.equal(record.negative, 'n');
     assert.equal(record.grid.find(row => row.key === 'Sampler').value, 'euler');
     assert.equal(record.grid.find(row => row.key === 'CFG').value, '4.5');
     // グラフ形の値は記録としては解釈しない（グラフ段へ委ねる）。
     assert.equal(parsePlatformRecord(JSON.stringify(generationGraph())), null);
+    // NovelAI の Comment は独自形式なので、この解釈器の対象にしない
+    // （専用のセクション／Grid 経路が扱う）。
+    assert.equal(parsePlatformRecord('{"prompt":"p","uc":"n","steps":28}'), null);
+    assert.equal(parsePlatformRecord({ prompt: 'p', v4_prompt: { caption: {} } }), null);
 });
 
 // ---------------------------------------------------------------------------
