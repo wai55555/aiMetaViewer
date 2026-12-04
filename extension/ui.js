@@ -155,6 +155,10 @@ function isNovelAiComment(parsed) {
         return false;
     }
     if (keys.includes('uc') || keys.includes('v4_prompt') || keys.includes('v4_negative_prompt')) return true;
+    // V5 の記録は model_name / signed_hash / actual_prompts を持つ。
+    if (keys.includes('actual_prompts') || keys.includes('signed_hash')) {
+        if (keys.includes('model_name') || keys.includes('actual_prompts') || keys.includes('signed_hash')) return true;
+    }
     try {
         return /NovelAI Diffusion V[\d.]+/i.test(JSON.stringify(parsed));
     } catch (error) {
@@ -231,9 +235,10 @@ function detectGenerator(metadata) {
     }
 
     // NovelAI
-    // Comment が NovelAI の記録である場合。他形式の記録 JSON を NovelAI と
-    // 誤認しないよう、形を確認してから名乗る。
-    const novelAiComment = source.Comment ? parseCommentObject(source.Comment) : null;
+    // Comment、または eXIf の `parameters` が NovelAI の記録である場合。
+    // 他形式の記録 JSON を NovelAI と誤認しないよう、形を確認してから名乗る。
+    const novelAiRecord = resolveNovelAiRecord(source);
+    const novelAiComment = novelAiRecord.record;
     if (novelAiComment && isNovelAiComment(novelAiComment)) {
         let version = '';
         // inputフィールドなどからバージョンを探すヒューリスティック
@@ -397,17 +402,71 @@ function parseCommentObject(comment) {
 }
 
 /**
+ * 文字列（またはオブジェクト）が NovelAI の記録か。
+ * @param {*} value
+ * @returns {boolean}
+ */
+function isNovelAiRecordValue(value) {
+    if (value == null) return false;
+    const parsed = typeof value === 'string' ? parseStructuredMetadata(value) : value;
+    return Boolean(parsed) && isNovelAiComment(parsed);
+}
+
+/**
+ * NovelAI の記録と、それを運んでいる担体を返す。
+ * `Comment` を優先し、無ければ eXIf の `parameters`（JSON 文字列）を見る。
+ * @param {Object} source
+ * @returns {{record:Object|null, carrier:string}}
+ */
+function resolveNovelAiRecord(source) {
+    const fromComment = parseCommentObject(source?.Comment);
+    if (fromComment && isNovelAiComment(fromComment)) {
+        return { record: fromComment, carrier: 'Comment' };
+    }
+    if (typeof source?.parameters === 'string') {
+        const parsed = parseStructuredMetadata(source.parameters);
+        if (parsed && isNovelAiComment(parsed)) return { record: parsed, carrier: 'parameters' };
+    }
+    return { record: fromComment, carrier: 'Comment' };
+}
+
+/**
+ * 記録の `actual_prompts`（実際に使われた正／負）を読む。
+ * @param {Object|null} comment
+ * @returns {{positive:string, negative:string}}
+ */
+function novelAiActualPrompts(comment) {
+    const actual = comment && typeof comment === 'object' ? comment.actual_prompts : null;
+    if (!actual || typeof actual !== 'object') return { positive: '', negative: '' };
+    const pick = names => {
+        for (const name of names) {
+            const text = toDisplayText(actual[name]).trim();
+            if (text) return text;
+        }
+        return '';
+    };
+    return {
+        positive: pick(['positive', 'positive_prompt', 'prompt', 'positive_text']),
+        negative: pick(['negative', 'negative_prompt', 'uc', 'undesired_content']),
+    };
+}
+
+/**
  * NovelAI のベース負値を既存優先順で抽出する。
  * @param {Object|null} comment - 解析済みComment JSON
  * @returns {{text:string,dataFields:string[]}} - 負値本文と書き戻し先
  */
-function extractNovelAiNegative(comment) {
+function extractNovelAiNegative(comment, carrierPrefix = 'comment', actualNegative = '') {
+    // actual_prompts（実際に使われた負値）があれば、それを最優先の正とする。
+    if (typeof actualNegative === 'string' && actualNegative.trim()) {
+        return { text: actualNegative.trim(), dataFields: [`${carrierPrefix}.actual_prompts`] };
+    }
     const uc = toDisplayText(safeGet(comment, 'uc')).trim();
     const v4BasePath = 'v4_negative_prompt.caption.base_caption';
     const v4Base = toDisplayText(safeGet(comment, v4BasePath)).trim();
     const dataFields = [];
-    if (uc) dataFields.push('comment.uc');
-    if (v4Base) dataFields.push(`comment.${v4BasePath}`);
+    if (uc) dataFields.push(`${carrierPrefix}.uc`);
+    if (v4Base) dataFields.push(`${carrierPrefix}.${v4BasePath}`);
 
     if (uc) return { text: uc, dataFields };
     if (v4Base) return {
@@ -420,7 +479,7 @@ function extractNovelAiNegative(comment) {
     );
     if (fallback) return {
         text: fallback.text.trim(),
-        dataFields: [`comment.${fallback.path}`]
+        dataFields: [`${carrierPrefix}.${fallback.path}`]
     };
 
     return { text: '', dataFields: [] };
@@ -567,7 +626,7 @@ function buildA1111Sections(source) {
  * @param {Object|null} comment - 解析済みComment JSON
  * @returns {Array<Object>} - V3用セクション
  */
-function buildNovelAiLegacySections(source, comment) {
+function buildNovelAiLegacySections(source, comment, carrierPrefix = 'comment') {
     const sections = [];
     const commentPrompt = toDisplayText(safeGet(comment, 'prompt'));
     const description = toDisplayText(source.Description);
@@ -575,7 +634,7 @@ function buildNovelAiLegacySections(source, comment) {
     const promptFields = [];
 
     if (description) promptFields.push('description');
-    if (commentPrompt) promptFields.push('comment.prompt');
+    if (commentPrompt) promptFields.push(`${carrierPrefix}.prompt`);
     if (promptText) {
         sections.push(createSectionModel(
             'positive', 'Prompt', 'positive', true, promptText,
@@ -583,7 +642,7 @@ function buildNovelAiLegacySections(source, comment) {
         ));
     }
 
-    const negative = extractNovelAiNegative(comment);
+    const negative = extractNovelAiNegative(comment, carrierPrefix);
     if (negative.text) {
         sections.push(createSectionModel(
             'negative', 'Undesired Content', 'negative', false, negative.text,
@@ -603,7 +662,7 @@ function buildNovelAiLegacySections(source, comment) {
         }
         if (value != null && value !== '') {
             parameterLines.push(`${key}: ${toDisplayText(value)}`);
-            parameterFields.push(`comment.${fieldKey}`);
+            parameterFields.push(`${carrierPrefix}.${fieldKey}`);
         }
     });
     if (parameterLines.length > 0) {
@@ -954,6 +1013,21 @@ function buildSectionsInternal(metadata) {
                 { children: makeChildren(modelAndLora), editable: false }
             ));
         }
+        // 接続はされているが、正／負のどちらか決められないプロンプト。
+        // 未接続の下書き（Unconnected）とは混ぜない。
+        if (summary.unattributed?.length > 0) {
+            sections.push(createSectionModel(
+                'comfySummaryUnattributed', 'Connected Prompts (attribution unknown)', 'settings', false, '',
+                { children: makeChildren(summary.unattributed), editable: false }
+            ));
+        }
+        // 後処理グラフ（検出・拡大・合成）の事実。生 JSON を読まなくても要点が分かる。
+        if (summary.facts?.length > 0) {
+            sections.push(createSectionModel(
+                'comfySummaryFacts', 'Post-processing', 'settings', false, '',
+                { children: makeChildren(summary.facts.map(item => ({ label: item.key, text: item.value }))), editable: false }
+            ));
+        }
 
         const promptText = formatComfyJson(source.prompt);
         if (promptText) {
@@ -1010,8 +1084,13 @@ function buildSectionsInternal(metadata) {
         return sections;
     }
 
-    if (generatorName.startsWith('NovelAI') || source.Description || source.Comment) {
-        const comment = parseCommentObject(source.Comment);
+    if (generatorName.startsWith('NovelAI') || source.Description || source.Comment ||
+        isNovelAiRecordValue(source.parameters)) {
+        // NovelAI の記録は Comment 担体にも、eXIf の `parameters` にも載る。
+        // 同じ解釈経路へ流し、書き戻し先だけ担体に合わせる。
+        const novelAiSource = resolveNovelAiRecord(source);
+        const comment = novelAiSource.record;
+        const carrierPrefix = novelAiSource.carrier === 'parameters' ? 'parameters' : 'comment';
         const hasNovelAiV4Prompt = Boolean(
             safeGet(comment, 'v4_prompt') || safeGet(comment, 'v4_negative_prompt')
         );
@@ -1020,26 +1099,30 @@ function buildSectionsInternal(metadata) {
             /(?:v4|caption|char|negative|undesired)/i.test(entry.path) &&
             entry.path !== 'prompt' && entry.path !== 'uc'
         );
-        if (source.Comment && !hasNovelAiV4Prompt && !hasV4LikeCaptions) {
-            return buildNovelAiLegacySections(source, comment);
+        if (comment && !hasNovelAiV4Prompt && !hasV4LikeCaptions) {
+            return buildNovelAiLegacySections(source, comment, carrierPrefix);
         }
+        const actualPrompts = novelAiActualPrompts(comment);
         const v4Base = safeGet(comment, 'v4_prompt.caption.base_caption');
         const legacyBase = safeGet(comment, 'prompt');
-        let baseText = source.Description || v4Base || legacyBase || '';
-        let baseFields = source.Description && v4Base
-            ? ['description', 'comment.v4_prompt.caption.base_caption']
-            : source.Description
-                ? ['description']
-                : v4Base
-                    ? ['comment.v4_prompt.caption.base_caption']
-                    : ['comment.prompt'];
+        // 実際に使われたプロンプト（actual_prompts）があれば、それを最優先の正とする。
+        let baseText = actualPrompts.positive || source.Description || v4Base || legacyBase || '';
+        let baseFields = actualPrompts.positive
+            ? [`${carrierPrefix}.actual_prompts`]
+            : source.Description && v4Base
+                ? ['description', `${carrierPrefix}.v4_prompt.caption.base_caption`]
+                : source.Description
+                    ? ['description']
+                    : v4Base
+                        ? [`${carrierPrefix}.v4_prompt.caption.base_caption`]
+                        : [`${carrierPrefix}.prompt`];
         if (!baseText) {
             const fallbackBase = fallbackEntries.find(entry =>
                 !isNegativeCaptionPath(entry.path) && !isCharacterCaptionPath(entry.path)
             );
             if (fallbackBase) {
                 baseText = fallbackBase.text;
-                baseFields = [`comment.${fallbackBase.path}`];
+                baseFields = [`${carrierPrefix}.${fallbackBase.path}`];
             }
         }
         if (baseText) {
@@ -1051,7 +1134,7 @@ function buildSectionsInternal(metadata) {
 
         let positiveCharacters = buildCharacterChildren(
             safeGet(comment, 'v4_prompt.caption.char_captions'),
-            'comment.v4_prompt.caption.char_captions'
+            `${carrierPrefix}.v4_prompt.caption.char_captions`
         );
         if (positiveCharacters.length === 0) {
             positiveCharacters = collectCharacterChildrenFallback(comment, false);
@@ -1063,10 +1146,10 @@ function buildSectionsInternal(metadata) {
             ));
         }
 
-        const negative = extractNovelAiNegative(comment);
+        const negative = extractNovelAiNegative(comment, carrierPrefix, actualPrompts.negative);
         let negativeCharacters = buildCharacterChildren(
             safeGet(comment, 'v4_negative_prompt.caption.char_captions'),
-            'comment.v4_negative_prompt.caption.char_captions'
+            `${carrierPrefix}.v4_negative_prompt.caption.char_captions`
         );
         if (negativeCharacters.length === 0) {
             negativeCharacters = collectCharacterChildrenFallback(comment, true);
@@ -1098,7 +1181,7 @@ function buildSectionsInternal(metadata) {
             }
             if (value != null && value !== '') {
                 parameterLines.push(`${key}: ${toDisplayText(value)}`);
-                parameterFields.push(`comment.${fieldKey}`);
+                parameterFields.push(`${carrierPrefix}.${fieldKey}`);
             }
         });
         if (parameterLines.length > 0) {
@@ -1111,8 +1194,11 @@ function buildSectionsInternal(metadata) {
         if (comment) {
             const rawComment = toDisplayText(comment);
             if (rawComment) {
+                // 記録が `parameters` に載っている場合は、その担体名で見せる。
                 sections.push(createSectionModel(
-                    'rawComment', 'Raw Comment', 'raw', false, rawComment,
+                    'rawComment',
+                    novelAiSource.carrier === 'parameters' ? 'Raw Parameters Record' : 'Raw Comment',
+                    'raw', false, rawComment,
                     { dataFields: ['raw_comment'] }
                 ));
             }
@@ -1123,7 +1209,7 @@ function buildSectionsInternal(metadata) {
             if (fallback) {
                 sections.push(createSectionModel(
                     'positive', 'Base Prompt', 'positive', true, fallback.text,
-                    { dataFields: [`comment.${fallback.path}`] }
+                    { dataFields: [`${carrierPrefix}.${fallback.path}`] }
                 ));
             }
         }
@@ -2200,14 +2286,38 @@ function createStealthSection(imageUrl, metadata) {
         }
         failureNodes = [];
     };
-    const renderProbeFailure = () => {
+    // 取得拒否（サーバーが返した）と、取得・解析の失敗を分けて伝える。
+    // HTTP ステータスはデバッグ表示側にだけ出す。
+    const renderProbeFailure = info => {
         clearFailureNodes();
         showSection();
+        const status = Number.isInteger(info?.status) ? info.status : null;
+        const refused = status !== null && [401, 403, 407, 451].includes(status);
         const note = document.createElement('div');
         note.className = 'ai-meta-text-area empty';
-        note.textContent = 'Could not read the PNG header, so the pixel LSBs were not checked.';
+        // 利用者向けの文言にステータスコードは出さない（デバッグ表示側にだけ出す）。
+        note.textContent = refused
+            ? 'The server refused to serve the image, so the pixel LSBs were not checked.'
+            : status !== null
+                ? 'The image could not be fetched (the server returned an error), '
+                    + 'so the pixel LSBs were not checked.'
+                : 'The PNG header could not be read (the request failed or timed out), '
+                    + 'so the pixel LSBs were not checked.';
         body.appendChild(note);
         failureNodes = [note];
+        if (status !== null) {
+            // ステータスはデバッグ側にだけ残す（利用者向けの文言には出さない）。
+            if (typeof debugLog === 'function') {
+                debugLog({ category: 'acquisition', phase: 'content', status });
+            }
+            if (window.settings?.debugMode === true) {
+                const detail = document.createElement('div');
+                detail.className = 'ai-meta-char-label';
+                detail.textContent = `HTTP ${status}`;
+                body.appendChild(detail);
+                failureNodes.push(detail);
+            }
+        }
         const retry = createTrigger('Retry header check');
         retry.onclick = event => {
             event.stopPropagation();
@@ -2219,7 +2329,7 @@ function createStealthSection(imageUrl, metadata) {
     const renderProbe = info => {
         clearFailureNodes();
         if (!info || info.success !== true) {
-            renderProbeFailure();
+            renderProbeFailure(info);
             return;
         }
         if (info.format !== 'png' || info.stealthEligible !== true) {

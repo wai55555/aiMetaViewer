@@ -256,6 +256,65 @@
         return match ? match[0].replace(/\s*[:=]$/, '').toLowerCase() : '';
     }
 
+    // グラフ内のサンプラー（名前で分かるもの）と、抽出できるパラメータ。
+    const SAMPLER_NAME = /(?:KSampler|SamplerCustom)/i;
+    const GRAPH_PARAM_KEYS = ['seed', 'noise_seed', 'steps', 'cfg'];
+
+    function hasScalarValue(value) {
+        if (value == null || Array.isArray(value)) return false;
+        return String(value).trim() !== '';
+    }
+
+    function parseStructured(value) {
+        if (value && typeof value === 'object' && !Array.isArray(value)) return value;
+        if (typeof value !== 'string') return null;
+        const text = value.trim();
+        if (!text || (text[0] !== '{' && text[0] !== '[')) return null;
+        try {
+            return JSON.parse(text);
+        } catch (_) {
+            return null;
+        }
+    }
+
+    function graphNodesOf(parsed) {
+        if (!parsed || typeof parsed !== 'object') return null;
+        if (Array.isArray(parsed.nodes)) return parsed.nodes;
+        const nodes = [];
+        for (const key of Object.keys(parsed)) {
+            const value = parsed[key];
+            if (value && typeof value === 'object' && !Array.isArray(value) &&
+                (value.class_type || value.inputs)) nodes.push(value);
+        }
+        return nodes.length > 0 ? nodes : null;
+    }
+
+    /**
+     * グラフにサンプラー（正負の両方にリンクが入り seed / steps を持つノードを
+     * 含む）が在り、seed / steps / cfg のいずれかが抽出できるか。
+     * プロンプト本文を持たない条件付けでも、これが揃えば生成記録として扱う。
+     * @param {*} value - graph carrier (object or JSON string)
+     * @returns {boolean}
+     */
+    function hasGraphGenerationSignal(value) {
+        const nodes = graphNodesOf(parseStructured(value));
+        if (!nodes) return false;
+        for (const node of nodes) {
+            if (!node || typeof node !== 'object') continue;
+            const type = String(node.class_type || node.type || '');
+            const objectInputs = node.inputs && typeof node.inputs === 'object' && !Array.isArray(node.inputs)
+                ? node.inputs
+                : {};
+            const widgetValues = Array.isArray(node.widgets_values) ? node.widgets_values : [];
+            const hasPorts = Array.isArray(objectInputs.positive) && Array.isArray(objectInputs.negative);
+            const hasParam = GRAPH_PARAM_KEYS.some(key => hasScalarValue(objectInputs[key])) ||
+                widgetValues.some(hasScalarValue);
+            if (SAMPLER_NAME.test(type) && (hasParam || hasPorts)) return true;
+            if (hasPorts && hasParam) return true;
+        }
+        return false;
+    }
+
     /**
      * 散文が生成記録の様式に一致するか（REQ-G5 / D3）。
      * 言語や文面のブラックリストは作らない。既知の生成様式に当たるかだけを見る。
@@ -361,13 +420,17 @@
         if (GRAPH_CARRIER_KEYS.has(normalized)) {
             if (normalized === 'parameters') {
                 // REQ-C1: a graph embedded in `parameters` is a workflow, not prose.
-                return looksStructured(value)
-                    ? entry(CATEGORY.WORKFLOW, 'graph-in-parameters')
-                    : entry(CATEGORY.GENERATION, 'parameters');
+                if (!looksStructured(value)) return entry(CATEGORY.GENERATION, 'parameters');
+                // サンプラーとパラメータが揃ったグラフは生成記録として扱う
+                // （プロンプト本文を持たない条件付けでも表示の根拠になる）。
+                return hasGraphGenerationSignal(value)
+                    ? entry(CATEGORY.GENERATION, 'graph-generation-signal')
+                    : entry(CATEGORY.WORKFLOW, 'graph-in-parameters');
             }
-            return looksStructured(value)
-                ? entry(CATEGORY.WORKFLOW, 'graph')
-                : entry(CATEGORY.GENERATION, 'prompt-carrier');
+            if (!looksStructured(value)) return entry(CATEGORY.GENERATION, 'prompt-carrier');
+            return hasGraphGenerationSignal(value)
+                ? entry(CATEGORY.GENERATION, 'graph-generation-signal')
+                : entry(CATEGORY.WORKFLOW, 'graph');
         }
         if (PROMPT_CARRIER_KEYS.has(normalized)) {
             return looksStructured(value)
@@ -523,6 +586,7 @@
         isOpaqueToken,
         authenticityLabel,
         isStealthCarrierKey,
+        hasGraphGenerationSignal,
     };
 
     root.MetadataClassifier = api;

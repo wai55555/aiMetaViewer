@@ -71,6 +71,9 @@
         if (partsPattern) entry.partsPattern = partsPattern;
         if (spec.sort === 'numeric' || spec.sort === 'alpha') entry.sort = spec.sort;
         if (spec.prefer === true) entry.prefer = true;
+        if (typeof spec.previewField === 'string' && spec.previewField.trim()) {
+            entry.previewField = spec.previewField;
+        }
         if (typeof spec.delimiterField === 'string' && spec.delimiterField.trim()) {
             entry.delimiterField = spec.delimiterField;
         }
@@ -133,6 +136,15 @@
         { type: 'SDXL Power Prompt - Simple / Negative (rgthree)', fields: ['prompt_g', 'prompt_l'] },
         { type: 'PromptBuilder //Inspire', fields: ['text'] },
         { type: 'TextEncodeForSamplerParams', fields: ['text'] },
+
+        // --- prompt compositors: show the field texts, or the recorded
+        // preview when the node saved one (the node's own tag selection is not
+        // reproduced here). ---
+        {
+            type: 'DanbooruPositivePromptEncode',
+            fields: ['quality_and_style', 'danbooru_tags'],
+            previewField: 'converted_prompt_preview',
+        },
 
         // --- wildcard: the expanded text is what actually got encoded ----
         { type: 'ImpactWildcardProcessor', fields: ['populated_text', 'wildcard_text'], prefer: true },
@@ -885,6 +897,12 @@
             }
             if (values.length === 0) return '';
             ctx.consumed.add(node.id);
+            if (resolver && resolver.previewField) {
+                // 合成済みプレビューが記録されていれば、それを優先する。
+                const preview = resolveLinkedField(graph, node, resolver.previewField, ctx);
+                const previewText = display(preview);
+                if (previewText) return previewText;
+            }
             const joined = resolver && resolver.prefer
                 ? values[0]
                 : values.join(resolver ? resolver.join : '\n');
@@ -1096,6 +1114,126 @@
         return { entries: found, promptNodeIds };
     }
 
+    /**
+     * 名前テーブルに無くても、サンプラー相当の役割を持つノードか。
+     * 正負の両方にリンクが入り、seed / steps をスカラーで持つ形をアンカーとする
+     * （UltimateSDUpscale や FaceDetailer のように、サンプラーとして動くノード）。
+     * @param {Object} node
+     * @returns {boolean}
+     */
+    function isShapeAnchor(node) {
+        if (!node || typeof node !== 'object') return false;
+        const inputs = node.inputs || {};
+        const isLink = name => Array.isArray(inputs[name]) && inputs[name].length >= 1;
+        if (!isLink('positive') || !isLink('negative')) return false;
+        const isScalar = name => inputs[name] != null && !Array.isArray(inputs[name]) && display(inputs[name]) !== '';
+        return isScalar('seed') || isScalar('noise_seed') || isScalar('steps');
+    }
+
+    function isSamplerLike(node) {
+        return SAMPLER_TYPE.test(node.type) || isShapeAnchor(node);
+    }
+
+    /**
+     * ガイダー鎖を辿り、正／負の条件付けポートを集める。
+     * Director → Guide → Guider のように中継が続く形と、Director 自身が
+     * プロンプトを持つ形の両方を扱う。帰属できない中継は unattributed に回す。
+     * @param {Object} graph
+     * @param {string} originId
+     * @param {Object} budget
+     * @returns {{ports:Array, unattributed:Array}}
+     */
+    function collectGuiderPorts(graph, originId, budget) {
+        const ports = [];
+        const unattributed = [];
+        const visited = new Set();
+        const walk = (id, depth) => {
+            if (depth > 8 || visited.has(String(id)) || !consumeGraphWork(budget)) return;
+            const node = graph.nodes.get(String(id));
+            if (!node) return;
+            visited.add(String(id));
+            if (isTextCarrier(node)) {
+                ports.push({ port: 'positive', link: { originId: node.id, originSlot: 0 } });
+                return;
+            }
+            const conditioningLinks = [];
+            for (const link of graph.inbound.get(node.id) || []) {
+                if (!consumeGraphWork(budget)) return;
+                const name = String(link.name || '').toLowerCase();
+                if (name === 'positive' || name === 'negative') {
+                    ports.push({ port: name, link });
+                } else if (name === 'guider') {
+                    walk(link.originId, depth + 1);
+                } else if (name === 'conditioning' || /^conditioning_\d+$/.test(name)) {
+                    conditioningLinks.push(link);
+                }
+            }
+            if (conditioningLinks.length === 1) {
+                // 中継が続く場合は 1 段下まで辿る（Director → Guide 等）。
+                walk(conditioningLinks[0].originId, depth + 1);
+            } else if (conditioningLinks.length > 1) {
+                // 中継ノードが複数の条件付けを持つ: どちらが正負か決めない。
+                // 未接続の下書きと混ぜず、帰属不明として残す。
+                for (const link of conditioningLinks) unattributed.push(link);
+            }
+        };
+        walk(originId, 0);
+        return { ports, unattributed };
+    }
+
+    // 後処理グラフ（検出・拡大・合成など）で意味のある事実だけを拾う表。
+    // 実例が増えたらこの表に足す（全ノードの列挙はしない）。
+    const POST_PROCESS_FACTS = [
+        {
+            key: 'Detector',
+            type: /(?:UltralyticsDetectorProvider|BboxDetector|SegmDetector|ImpactDetector)/i,
+            fields: ['model_name', 'bbox_detector', 'segm_detector', 'model'],
+        },
+        { key: 'Upscale model', type: /UpscaleModelLoader/i, fields: ['model_name'] },
+        {
+            key: 'Upscaler',
+            type: /(?:UltimateSDUpscale|ImageUpscaleWithModel|UpscaleImage|ImageScale|ImageScaleBy)/i,
+            fields: ['upscale_by', 'upscale_method', 'scale_by', 'megapixels'],
+        },
+        {
+            key: 'Input file',
+            type: /(?:LoadImage|LoadVideo|VHS_LoadVideo|SDBatchLoader)/i,
+            fields: ['image', 'video', 'path', 'filename'],
+        },
+        {
+            key: 'Output file',
+            type: /(?:SaveImage|PreviewImage|SaveVideo|VHS_VideoCombine|VideoCombine)/i,
+            fields: ['filename_prefix', 'filename'],
+        },
+    ];
+
+    /**
+     * 後処理グラフの事実（検出器モデル・拡大方法と倍率・入出力ファイル）を集める。
+     * @param {Object} graph
+     * @param {Set<string>} scope
+     * @param {Object} budget
+     * @returns {Array<{key:string, value:string}>}
+     */
+    function collectPostProcessFacts(graph, scope, budget) {
+        const facts = [];
+        const seen = new Set();
+        for (const entry of POST_PROCESS_FACTS) {
+            for (const id of scope) {
+                if (!consumeGraphWork(budget)) return facts;
+                const node = graph.nodes.get(String(id));
+                if (!node || !entry.type.test(node.type)) continue;
+                const value = inputValueFrom(graph, node, ...entry.fields);
+                if (!value) continue;
+                const token = `${entry.key}\0${value}`;
+                if (seen.has(token)) continue;
+                seen.add(token);
+                facts.push({ key: entry.key, value });
+                if (facts.length >= MAX_SUMMARY_ITEMS) return facts;
+            }
+        }
+        return facts;
+    }
+
     function analyzeGraph(graphValue, graphLabel) {
         const graph = normalizeGraph(graphValue);
         if (!graph) return null;
@@ -1103,17 +1241,20 @@
         // 生成アンカー: サンプラーかテキストエンコーダ。これが無いグラフは
         // 後処理グラフ（VHS_VideoCombine 等）であり、Unconnected を出さない。
         const hasGenerationAnchor = allNodes.some(node =>
-            SAMPLER_TYPE.test(node.type) || TEXT_TYPE.test(node.type));
+            SAMPLER_TYPE.test(node.type) || TEXT_TYPE.test(node.type) || isShapeAnchor(node));
         // ガイダー鎖（Director／Guide／Guider）があるグラフだけ、サンプラーの
         // `guider` 入力から条件付けを辿る。無いグラフではコストを増やさない（D1）。
         const hasGuiderChain = allNodes.some(node => GUIDER_CHAIN_TYPE.test(node.type));
+        // 通常サンプラーが 1 つでもあるグラフでは、アンカーの値で Grid を補わない。
+        const graphHasNamedSampler = allNodes.some(node => SAMPLER_TYPE.test(node.type));
         let outputs = allNodes.filter(node => OUTPUT_TYPE.test(node.type));
         if (outputs.length === 0) outputs = allNodes.filter(node => SAMPLER_TYPE.test(node.type));
         if (outputs.length === 0) outputs = [{ id: '__all__', title: 'Workflow', type: 'Workflow' }];
 
         const budget = { remaining: MAX_GRAPH_WORK, exhausted: false };
         const result = {
-            positive: [], negative: [], unconnected: [], models: [], loras: [], grid: [],
+            positive: [], negative: [], unconnected: [], unattributed: [],
+            models: [], loras: [], grid: [], facts: [],
             limited: graph.limited || outputs.length > MAX_SUMMARY_OUTPUTS,
             hasGenerationAnchor,
         };
@@ -1133,7 +1274,9 @@
             result.grid.push({ key, value: text });
         };
 
-        const resultSeen = Object.fromEntries(['positive', 'negative', 'unconnected', 'models', 'loras'].map(key => [key, new Set()]));
+        const resultSeen = Object.fromEntries(
+            ['positive', 'negative', 'unconnected', 'unattributed', 'models', 'loras'].map(key => [key, new Set()])
+        );
         // LoRAs are a set, not per-output data: the same loader can sit behind
         // several SaveImage/PreviewImage nodes.
         const loraTexts = new Set();
@@ -1143,22 +1286,32 @@
             const scope = output.id === '__all__' ? new Set(graph.nodes.keys()) : ancestors(graph, output.id, budget);
             const label = outputs.length > 1 ? (output.title || output.type || `Output ${outputIndex + 1}`) : (output.title || graphLabel || 'Workflow');
             const samplers = [];
+            const anchorOnly = [];
             for (const id of scope) {
                 if (!consumeGraphWork(budget)) break;
                 const node = graph.nodes.get(id);
-                if (node && SAMPLER_TYPE.test(node.type)) samplers.push(node);
+                if (!node) continue;
+                if (SAMPLER_TYPE.test(node.type)) samplers.push(node);
+                else if (isShapeAnchor(node)) anchorOnly.push(node);
             }
+            // 正負のテキストは、名前で分かるサンプラーと形で判定したアンカーの両方から
+            // 辿る（アンカーに接続されたテキストを Unconnected に出さない）。
+            const samplerSources = samplers.concat(anchorOnly);
+            // Grid の値は通常サンプラーを優先し、グラフに通常サンプラーが無い場合だけ
+            // アンカー由来の値を使う。
+            const gridSources = graphHasNamedSampler ? samplers : anchorOnly;
             const positive = [];
             const negative = [];
             const positiveSeen = new Set();
             const negativeSeen = new Set();
-            for (const sampler of samplers) {
+            for (const sampler of samplerSources) {
                 if (!consumeGraphWork(budget)) break;
                 const links = graph.inbound.get(sampler.id) || [];
                 // サンプラーが直接持つ positive／negative に加え、`guider` 入力の
                 // 先（BasicGuider 等）が持つ positive／negative／conditioning を
                 // 同じ組として扱う（Flux／SD3 の標準形を含む）。
                 const promptPorts = [];
+                const unattributedLinks = [];
                 for (const link of links) {
                     const name = link.name.toLowerCase();
                     if (name === 'positive' || name === 'negative') promptPorts.push({ port: name, link });
@@ -1167,19 +1320,22 @@
                     for (const link of links) {
                         if (!consumeGraphWork(budget)) break;
                         if (link.name.toLowerCase() !== 'guider') continue;
-                        const guider = graph.nodes.get(String(link.originId));
-                        if (!guider) continue;
-                        for (const guiderLink of graph.inbound.get(guider.id) || []) {
-                            if (!consumeGraphWork(budget)) break;
-                            const name = guiderLink.name.toLowerCase();
-                            if (name === 'positive' || name === 'negative') {
-                                promptPorts.push({ port: name, link: guiderLink });
-                            } else if (name === 'conditioning') {
-                                // 単一の conditioning ポートは正として扱う。
-                                promptPorts.push({ port: 'positive', link: guiderLink });
-                            }
-                        }
+                        const collected = collectGuiderPorts(graph, link.originId, budget);
+                        promptPorts.push(...collected.ports);
+                        unattributedLinks.push(...collected.unattributed);
                     }
+                }
+                for (const link of unattributedLinks) {
+                    if (!consumeGraphWork(budget)) break;
+                    const traversal = textNodesFrom(graph, link.originId, link.originSlot, budget, '', textState);
+                    for (const id of traversal.promptNodeIds) connectedPromptIds.add(id);
+                    for (const entry of traversal.entries) {
+                        if (!addUniqueBounded(result.unattributed, resultSeen.unattributed, {
+                            label: entry.label,
+                            text: entry.text,
+                        }, budget)) break;
+                    }
+                    if (budget.exhausted) break;
                 }
                 for (const port of ['positive', 'negative']) {
                     for (const entry of promptPorts) {
@@ -1207,12 +1363,13 @@
                     }
                     if (budget.exhausted) break;
                 }
+                if (!gridSources.includes(sampler)) continue;
                 const addSamplerValue = (keys, label) => {
-                    for (const key of keys) {
-                        if (!consumeGraphWork(budget)) return;
-                        const value = inputValueFrom(graph, sampler, key);
-                        if (value) addGrid(label || key, value);
-                    }
+                    const value = keys.reduce((found, key) => {
+                        if (found || !consumeGraphWork(budget)) return found;
+                        return inputValueFrom(graph, sampler, key);
+                    }, '');
+                    if (value) addGrid(label || keys[0], value);
                 };
                 addSamplerValue(['seed', 'noise_seed'], 'Seed');
                 addSamplerValue(['steps'], 'Steps');
@@ -1223,12 +1380,19 @@
                 if (budget.exhausted) break;
             }
 
+            // 出力が 1 つだけのグラフは、どのノードが読んだテキストかをノード名で示す
+            // （合成ノードの素材を名指しできる）。複数出力では出力名で区別する。
+            const entryLabel = item => (outputs.length > 1 ? label : (item.label || label));
             for (const item of positive) {
-                addUniqueBounded(result.positive, resultSeen.positive, { label, text: item.text }, budget);
+                addUniqueBounded(result.positive, resultSeen.positive, {
+                    label: entryLabel(item), text: item.text,
+                }, budget);
                 if (budget.exhausted) break;
             }
             for (const item of negative) {
-                addUniqueBounded(result.negative, resultSeen.negative, { label, text: item.text }, budget);
+                addUniqueBounded(result.negative, resultSeen.negative, {
+                    label: entryLabel(item), text: item.text,
+                }, budget);
                 if (budget.exhausted) break;
             }
 
@@ -1293,6 +1457,13 @@
                 text = genericTextField(node);
             }
             if (text) addUniqueBounded(result.unconnected, resultSeen.unconnected, { label: node.title, text }, budget);
+        }
+        // 生成アンカーが無い後処理グラフは、意味のある事実だけを抽出する。
+        if (!hasGenerationAnchor) {
+            const factScope = new Set(graph.nodes.keys());
+            for (const fact of collectPostProcessFacts(graph, factScope, budget)) {
+                result.facts.push(fact);
+            }
         }
         if (budget.exhausted) result.limited = true;
         // 深さ上限などで本文の一部が欠けた場合も「上限に当たった」と伝える。
@@ -1478,7 +1649,9 @@
     function looksLikeNovelAiRecord(record) {
         if (!record || typeof record !== 'object' || Array.isArray(record)) return false;
         const keys = Object.keys(record).map(key => key.toLowerCase());
-        return keys.includes('uc') || keys.includes('v4_prompt') || keys.includes('v4_negative_prompt');
+        if (keys.includes('uc') || keys.includes('v4_prompt') || keys.includes('v4_negative_prompt')) return true;
+        // V5 の記録は model_name / signed_hash / actual_prompts を持つ。
+        return keys.includes('signed_hash') || keys.includes('actual_prompts');
     }
 
     function parsePlatformRecord(value) {
@@ -1588,7 +1761,8 @@
     function summarize(sourceValue) {
         const source = sourceValue && typeof sourceValue === 'object' ? sourceValue : {};
         const summary = {
-            positive: [], negative: [], unconnected: [], models: [], loras: [], grid: [], limited: false,
+            positive: [], negative: [], unconnected: [], unattributed: [],
+            models: [], loras: [], grid: [], facts: [], limited: false,
             // Set only when the graph yields no prompt at all and the
             // `parameters` carrier can be read instead. Consumers must show its
             // origin explicitly instead of passing it off as graph prompts.
@@ -1598,7 +1772,9 @@
             // Which record supplied the prompts: 'graph' | 'container' | 'record' | 'parameters' | 'none'
             primary: 'none',
         };
-        const entrySeen = Object.fromEntries(['positive', 'negative', 'unconnected', 'models', 'loras'].map(key => [key, new Set()]));
+        const entrySeen = Object.fromEntries(
+            ['positive', 'negative', 'unconnected', 'unattributed', 'models', 'loras'].map(key => [key, new Set()])
+        );
         const appendEntries = (target, seen, items) => {
             for (const item of items || []) {
                 const token = `${item.label}\0${item.text}`;
@@ -1744,9 +1920,24 @@
             appendEntries(summary.models, entrySeen.models, item.summary.models);
             appendEntries(summary.loras, entrySeen.loras, item.summary.loras);
         }
-        // Unconnected はグラフの表示補助。アンカーの無いグラフは自分で空を返す。
+        // Unconnected / 帰属不明 はグラフの表示補助。アンカーの無いグラフは空を返す。
         for (const item of graphs) {
             appendEntries(summary.unconnected, entrySeen.unconnected, item.summary.unconnected);
+            appendEntries(summary.unattributed, entrySeen.unattributed, item.summary.unattributed);
+        }
+        // 後処理グラフの事実は、プロンプトの出所とは独立して集める。
+        const factSeen = new Set();
+        for (const item of graphs) {
+            for (const fact of item.summary.facts || []) {
+                const token = `${fact.key}\0${fact.value}`;
+                if (factSeen.has(token)) continue;
+                factSeen.add(token);
+                if (summary.facts.length >= MAX_SUMMARY_ITEMS) {
+                    summary.limited = true;
+                    break;
+                }
+                summary.facts.push({ key: fact.key, value: fact.value });
+            }
         }
 
         if (source.model != null) {
