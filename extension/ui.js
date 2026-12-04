@@ -171,8 +171,65 @@ function isNovelAiComment(parsed) {
  * @param {Object} metadata - 生のメタデータ
  * @returns {string} - ツール名とバージョン（例: "NovelAI V4.5", "ComfyUI workflow", "Civitai", "Stable Diffusion WebUI"）
  */
-function detectGenerator(metadata) {
+/**
+ * 完全復号できた Stealth ペイロードの本文。
+ * 部分復号・復号不能（キーに状態が付く）と空は対象外。
+ * @param {Object|null} metadata
+ * @returns {string}
+ */
+function stealthPayloadText(metadata) {
+    if (!metadata || typeof metadata !== 'object') return '';
+    for (const [key, value] of Object.entries(metadata)) {
+        if (!/^stealth\s*png\s*info/i.test(key)) continue;
+        if (/·\s*(?:partial|undecodable)\b/i.test(key)) continue;
+        const text = toDisplayText(value).trim();
+        if (text) return text;
+    }
+    return '';
+}
+
+/**
+ * Stealth の完全な記録を `parameters` と同じ担体として見せる。
+ *
+ * 画素 LSB の Stealth は他の担体と同じ生成記録なので、A1111 形式の本文も、
+ * NovelAI／ComfyUI の JSON も既存の解釈経路へそのまま流す。既に `parameters`
+ * がある場合はそちらを優先する（担体の優先順は変えない）。
+ * @param {Object|null} metadata
+ * @returns {Object}
+ */
+function withStealthCarrier(metadata) {
     const source = metadata && typeof metadata === 'object' ? metadata : {};
+    const existing = typeof source.parameters === 'string' ? source.parameters.trim() : '';
+    if (existing) return source;
+    const payload = stealthPayloadText(source);
+    // 解釈できない本文は担体にしない（生テキストのセクションとして見せる）。
+    if (!payload || !isInterpretableStealthPayload(payload)) return source;
+    return { ...source, parameters: payload };
+}
+
+/**
+ * 解釈できる記録の形か（A1111 の本文／生成記録形の JSON）。
+ * 判定は分類器と同じ述語を使い、独自の言語・文面リストは持たない。
+ * @param {string} text
+ * @returns {boolean}
+ */
+function isInterpretableStealthPayload(text) {
+    const value = typeof text === 'string' ? text.trim() : '';
+    if (!value) return false;
+    const classifier = metadataClassifier();
+    if (classifier && typeof classifier.hasGenerationText === 'function') {
+        try {
+            return classifier.hasGenerationText(value) === true;
+        } catch (error) {
+            return false;
+        }
+    }
+    // 分類器が読めない環境では、JSON 形式だけを手掛かりにする。
+    return /^[{[]/.test(value);
+}
+
+function detectGenerator(metadata) {
+    const source = withStealthCarrier(metadata);
 
     if (source.generator === 'ComfyUI') return 'ComfyUI';
 
@@ -213,6 +270,11 @@ function detectGenerator(metadata) {
         return 'ComfyUI';
     }
     if (window.ComfyUIParser?.normalizeGraph(source.prompt)) {
+        return 'ComfyUI';
+    }
+    // `parameters` に埋め込まれたグラフも同じ解釈段（セクション構築）へ回るので、
+    // 帰属もそちらに合わせる。
+    if (typeof source.parameters === 'string' && window.ComfyUIParser?.normalizeGraph(source.parameters)) {
         return 'ComfyUI';
     }
 
@@ -913,7 +975,8 @@ function metadataRoute(source, generatorName) {
  * @returns {Array<Object>} - 表示セクション
  */
 function buildSectionsInternal(metadata) {
-    const source = metadata && typeof metadata === 'object' ? { ...metadata } : {};
+    // 完全復号できた Stealth は `parameters` と同じ担体として解釈する。
+    const source = { ...withStealthCarrier(metadata) };
     delete source.__debugDetection;
     const generatorName = detectGenerator(source);
     const sections = [];

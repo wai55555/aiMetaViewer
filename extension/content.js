@@ -516,6 +516,32 @@ function takePendingAnalyzingBadge(img) {
 }
 
 /**
+ * 全文復号できた Stealth の本文を、バッジの判定材料にも載せる。
+ *
+ * 応答の `stealth` にだけ入っていて metadata に無い場合、分類（表示シグナル）も
+ * セクション構築も本文を見られない。復号できた全文だけを、未収載のときに足す。
+ * 部分復号・復号不能は載せない（署名だけの候補と同じ扱いにする）。
+ * @param {Object|null} metadata
+ * @param {Object|null} stealth - 解析応答の stealth 結果
+ * @returns {boolean} 追加した場合 true
+ */
+function attachFullStealthPayload(metadata, stealth) {
+    if (!metadata || typeof metadata !== 'object') return false;
+    if (!stealth || typeof stealth !== 'object' || stealth.state !== 'full') return false;
+    const value = typeof stealth.value === 'string' ? stealth.value : '';
+    if (!value.trim()) return false;
+    const keys = Object.keys(metadata);
+    if (keys.some(key => /^stealth\s*png\s*info/i.test(key))) return false;
+    const mode = typeof stealth.mode === 'string' && stealth.mode ? stealth.mode : 'Alpha';
+    try {
+        metadata[`Stealth PNG Info (${mode})`] = value;
+        return true;
+    } catch (error) {
+        return false;
+    }
+}
+
+/**
  * 解析へ引き継ぐ「解析中」バッジの状態を作る。
  *
  * 引き継いだバッジは、この解析の状態として登録しないと完了時の片付け
@@ -1012,6 +1038,9 @@ async function checkImageMetadata(img, requestOptions = {}) {
                 if (responseState === 'resolved') {
                     metadata = response.metadata;
                     resolvedResponse = response;
+                    // 全文復号できた Stealth は、バッジの表示可否とセクションの
+                    // 両方の材料になる（署名だけの候補では何もしない）。
+                    attachFullStealthPayload(metadata, response.stealth);
                     fullFetchResult = response.fullFetch === true;
                     if (debugAllDetections && response.debug && metadata && typeof metadata === 'object' &&
                         metadata.__debugDetection === undefined) {

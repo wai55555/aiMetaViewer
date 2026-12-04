@@ -13,6 +13,21 @@ Stealth 候補を作らず、IDAT はフレーミング + CRC だけを見る（
 Stealth 側が通常表示に出ない。フル展開は 1024² で 70ms 級、4096² で 180ms 級かかるため、
 常時判定には戻さず、明示操作のときだけ走らせる。
 
+## 1.1 復号できた本文の扱い（表示の可否）
+
+画素 LSB の Stealth も他の担体と同じ生成記録として解釈する。
+
+| 復号状態 | 分類 | バッジ（Level 2） | モーダル |
+| --- | --- | --- | --- |
+| full（中身が A1111 本文／NovelAI JSON／ComfyUI グラフ） | 生成シグナル | `View Metadata` | その担体と同じセクション（Positive／Negative／Other Settings、NovelAI の各セクション、ComfyUI の要約） |
+| full（上記のどれでもない） | 来歴 | `DEBUG` | 生テキストのセクションのみ |
+| partial／undecodable | 来歴 | `DEBUG` | 署名種別と回収結果（§2 の表） |
+| 署名のみ（候補） | 来歴 | `DEBUG` | — |
+
+- 解釈はモーダルのセクション構築だけでなく生成元の判定にも効かせる（A1111 本文 → Stable Diffusion WebUI、NovelAI／ComfyUI の JSON → それぞれの帰属）。
+- 担体名は `Stealth PNG Info (Alpha)` 等のまま。既に `parameters` がある画像ではそちらを優先する（優先順は変えない）。
+- 全文復号の結果が応答の `stealth` にだけ入っている場合は、バッジの判定材料（metadata）へも載せる。部分復号・復号不能は載せない。
+
 ## 2. UI 仕様
 
 | 項目 | 挙動 |
@@ -126,7 +141,7 @@ Stealth 側が通常表示に出ない。フル展開は 1024² で 70ms 級、4
   - ペイロード描画後にボタンを残さない
   - 抽出側が読めないレイアウトの PNG は対象外としてセクションを出さない
 
-`node --test tests/metadata/*.test.cjs` → **694 pass / 0 fail**。
+`node --test tests/metadata/*.test.cjs` → **702 pass / 0 fail**。
 
 - `stealth_modal.test.cjs` は「ヘッダ取得に失敗したときは黙って消さず、理由と
   `Retry header check` を出す」ことも固定している（`file://` の取得制限を可視化するため）。

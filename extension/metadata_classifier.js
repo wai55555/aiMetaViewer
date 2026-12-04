@@ -410,8 +410,17 @@
         // 実際のシグナルは prompt／workflow 側が持つ（D3）。
         if (normalized === 'generator') return entry(CATEGORY.PROVENANCE, 'generator-attribution');
 
-        // Stealth payloads are structured generation records.
-        if (/^stealth\s*png\s*info/i.test(rawKey)) return entry(CATEGORY.GENERATION, 'stealth-payload');
+        // Stealth payloads are generation records only when the payload itself is
+        // one: a partial or undecodable decode has no body to show, and a payload
+        // that is not a record shape stays a provenance note.
+        if (/^stealth\s*png\s*info/i.test(rawKey)) {
+            if (/·\s*(?:partial|undecodable)\b/i.test(rawKey)) {
+                return entry(CATEGORY.PROVENANCE, 'stealth-payload-unreadable');
+            }
+            return hasGenerationText(value)
+                ? entry(CATEGORY.GENERATION, 'stealth-payload')
+                : entry(CATEGORY.PROVENANCE, 'stealth-payload-uninterpreted');
+        }
 
         // REQ-G3: Software is provenance, never a generation signal.
         if (normalized === 'software') {
