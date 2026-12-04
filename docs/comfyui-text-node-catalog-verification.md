@@ -151,7 +151,7 @@ LoRA は引き続き0件になる。
 回帰テスト追加: `tests/metadata/comfyui_prompt_fallback.test.cjs`
 「table keys are class_type strings, not Python class names」で
 `//Inspire` と `CLIPTextEncodeSDXL+` を解決し、Python クラス名が
-positive/negative に昇格しないことを確認。**702 pass / 0 fail**（スイート全体）。
+positive/negative に昇格しないことを確認。**705 pass / 0 fail**（スイート全体）。
 
 ## 5. 次段（P0）に必要なデータ仕様（実装は承認後）
 
@@ -266,6 +266,11 @@ Efficiency `LoRA Stacker`。作業ブランチ `comfyui-prompt-fallback`（workt
 - 数値・真偽値（`1.5`, `true`）はプロンプトとみなさない。
   対象PNGでは `DF_Float` / `JWFloat` の `value: 1.5` が誤って unconnected に出るのを防いだ。
 - 役割が決まらないテキストは従来どおり `unconnected`。
+- ガイダー辿り（`SamplerCustomAdvanced → BasicGuider → …`）では、`conditioning` の先の
+  ノードが表に無いテキスト担体でなくても、`prompt` / `text` / `string` のリテラルだけを持ち
+  `positive` / `negative` / `conditioning` / `guider` の入力を持たないなら、その本文を
+  正の出所として採用する（`MiniMaxH3ImageToVideo` のような条件付け生成ノード）。
+  条件付け系の入力を持つノードは従来どおり中継として辿り、フィールド側は採用しない。
 
 ### 8.3 発見1: ComfyUI の API prompt は素の `NaN` を含みうる（重要）
 
@@ -314,7 +319,7 @@ parameters フォールバック = 発動せず（グラフから正負が取れ
 
 ### 8.7 テスト
 
-`node --test tests/metadata/*.test.cjs` → **702 pass / 0 fail**。
+`node --test tests/metadata/*.test.cjs` → **705 pass / 0 fail**。
 P0 用に `tests/metadata/comfyui_prompt_resolution.test.cjs`（19ケース）を追加:
 JPS連結、wildcard の populated 優先、連結4形状と delimiter、`easy fullLoader` スロット、
 LoRA 3種と除外規則、汎用規則、NaN/Infinity 耐性、mode 2/4 除外、数値 widget の除外、

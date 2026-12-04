@@ -533,3 +533,60 @@ test('a prompt compositor with empty fields still shows its preview', () => {
     } });
     assert.deepEqual(texts(result.positive), ['1girl, best quality']);
 });
+
+/* ---------------------- ガイダー辿りの先にある条件付け生成ノード（出所） */
+
+test('a conditioning producer reached through the guider chain owns its prompt', () => {
+    // SamplerCustomAdvanced → BasicGuider（単一 conditioning）→ MiniMaxH3ImageToVideo。
+    // このノードは prompt フィールドに本文を持ち、条件付けを出力する。
+    const result = summarize({ prompt: {
+        '1': { class_type: 'MiniMaxH3ImageToVideo', inputs: { prompt: 'a cat surfing at dusk', image: 'x.png' } },
+        '2': { class_type: 'BasicGuider', inputs: { conditioning: ['1', 0], model: ['3', 0] } },
+        '3': { class_type: 'SomeCheckpointLoader', inputs: { ckpt_name: 'model.safetensors' } },
+        '4': { class_type: 'SamplerCustomAdvanced', inputs: { guider: ['2', 0] } },
+        '5': { class_type: 'SaveImage', inputs: { images: ['4', 0] } },
+    } });
+    assert.deepEqual(texts(result.positive), ['a cat surfing at dusk']);
+    assert.deepEqual(texts(result.unconnected), []);
+});
+
+test('the working guider and sampler shapes keep their baseline result', () => {
+    const carrierThroughBasicGuider = summarize({ prompt: {
+        '1': { class_type: 'CLIPTextEncode', inputs: { text: 'clip positive' } },
+        '2': { class_type: 'BasicGuider', inputs: { conditioning: ['1', 0] } },
+        '3': { class_type: 'SamplerCustomAdvanced', inputs: { guider: ['2', 0] } },
+        '4': { class_type: 'SaveImage', inputs: { images: ['3', 0] } },
+    } });
+    assert.deepEqual(texts(carrierThroughBasicGuider.positive), ['clip positive']);
+
+    const cfgGuider = summarize({ prompt: {
+        '1': { class_type: 'MiniMaxH3ImageToVideo', inputs: { prompt: 'cfg positive' } },
+        '2': { class_type: 'BasicGuider', inputs: { conditioning: ['1', 0] } },
+        '4': { class_type: 'CFGGuider', inputs: { positive: ['1', 0], negative: ['1', 0] } },
+        '5': { class_type: 'SamplerCustomAdvanced', inputs: { guider: ['4', 0] } },
+        '6': { class_type: 'SaveImage', inputs: { images: ['5', 0] } },
+    } });
+    assert.deepEqual(texts(cfgGuider.positive), ['cfg positive']);
+
+    const direct = summarize({ prompt: {
+        '1': { class_type: 'MiniMaxH3ImageToVideo', inputs: { prompt: 'direct positive' } },
+        '2': { class_type: 'KSampler', inputs: { seed: 1, positive: ['1', 0] } },
+        '3': { class_type: 'SaveImage', inputs: { images: ['2', 0] } },
+    } });
+    assert.deepEqual(texts(direct.positive), ['direct positive']);
+});
+
+test('a relay with both a prompt field and conditioning inputs keeps relaying', () => {
+    // 中継ノードはフィールドではなく、辿った先の本文を正とする。
+    const result = summarize({ prompt: {
+        '1': { class_type: 'CLIPTextEncode', inputs: { text: 'real prompt' } },
+        '2': {
+            class_type: 'Some Conditioning Relay',
+            inputs: { prompt: 'stale relay field', conditioning: ['1', 0] },
+        },
+        '3': { class_type: 'BasicGuider', inputs: { conditioning: ['2', 0] } },
+        '4': { class_type: 'SamplerCustomAdvanced', inputs: { guider: ['3', 0] } },
+        '5': { class_type: 'SaveImage', inputs: { images: ['4', 0] } },
+    } });
+    assert.deepEqual(texts(result.positive), ['real prompt']);
+});

@@ -1216,19 +1216,35 @@
                 return;
             }
             const conditioningLinks = [];
+            // positive／negative／guider のいずれかを持つノードは中継として扱う
+            // （プロンプト系フィールドを持っていても、辿れる間はそちらを正とする）。
+            let hasRelayInputs = false;
             for (const link of graph.inbound.get(node.id) || []) {
                 if (!consumeGraphWork(budget)) return;
                 const name = String(link.name || '').toLowerCase();
                 if (name === 'positive' || name === 'negative') {
+                    hasRelayInputs = true;
                     // 検証済みの出力スロットから入ってきた場合は、その側だけを辿る
                     // （負側の出力を正として取り込まない）。
                     if (inherit.side && name !== inherit.side) continue;
                     ports.push({ port: name, link, zeroed });
                 } else if (name === 'guider') {
+                    hasRelayInputs = true;
                     walk(link.originId, depth + 1, { port: '', zeroed, side: '' });
                 } else if (name === 'conditioning' || /^conditioning_\d+$/.test(name)) {
                     conditioningLinks.push(link);
                 }
+            }
+            if (conditioningLinks.length === 0 && !hasRelayInputs) {
+                // 条件付け系の入力を持たない「出所」。下流のテキスト解決と同じ
+                // 汎用採用の条件（prompt／text／string のリテラル）を満たすなら、
+                // その本文を出所として登録する（単一 conditioning は正として扱う
+                // 既存規則に倣い、引き継いだ側があればそちらを使う）。
+                const text = genericTextField(node);
+                if (text) {
+                    ports.push({ port: inherit.port || 'positive', link: { originId: node.id, originSlot: 0 }, zeroed });
+                }
+                return;
             }
             if (conditioningLinks.length === 1) {
                 // 中継が続く場合は 1 段下まで辿る（Director → Guide 等）。
