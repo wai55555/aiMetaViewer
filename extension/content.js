@@ -888,6 +888,21 @@ async function checkImageMetadata(img, requestOptions = {}) {
                                 enumerable: false,
                                 configurable: true,
                             });
+                            // 署名の種別と、前回の復号結果（partial / undecodable）も
+                            // モーダルへ渡す（再訪時も状態を出せるようにする）。
+                            for (const [field, value] of [
+                                ['stealthSignature', response.stealthSignature],
+                                ['stealthMode', response.stealthMode],
+                                ['stealthState', response.stealthState],
+                            ]) {
+                                if (typeof value === 'string' && value) {
+                                    Object.defineProperty(metadata, field, {
+                                        value,
+                                        enumerable: false,
+                                        configurable: true,
+                                    });
+                                }
+                            }
                         }
                         contentMetadataCache.set(url, metadata);
                     }

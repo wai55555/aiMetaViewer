@@ -2089,14 +2089,76 @@ function createStealthSection(imageUrl, metadata) {
         return button;
     };
 
+    const signatureLabel = stealth => {
+        const signature = typeof stealth.signature === 'string' && stealth.signature
+            ? stealth.signature
+            : 'stealth signature';
+        const mode = typeof stealth.mode === 'string' && stealth.mode ? stealth.mode : '';
+        return `${signature}${mode ? ` (${mode})` : ''}${stealth.compressed === true ? ' · compressed' : ''}`;
+    };
+    const createLabel = text => {
+        const meta = document.createElement('div');
+        meta.className = 'ai-meta-char-label';
+        meta.textContent = text;
+        return meta;
+    };
     const renderResult = result => {
         body.textContent = '';
-        if (result && result.stealth) {
+        const stealth = result && result.stealth ? result.stealth : null;
+        if (stealth) {
+            const state = typeof stealth.state === 'string' ? stealth.state : 'full';
+            const payload = typeof stealth.value === 'string' ? stealth.value : '';
+            if (state === 'undecodable') {
+                // 署名は一致したが復号できなかった。壊れていることを明示する。
+                body.appendChild(createLabel(`${signatureLabel(stealth)} — payload could not be decoded`));
+                const note = document.createElement('div');
+                note.className = 'ai-meta-text-area';
+                note.textContent = 'A stealth signature was found in the pixel LSBs, but the payload does '
+                    + 'not decode: the image data is damaged (for example, it was cropped or re-encoded after '
+                    + 'generation), so there is no text to show.';
+                body.appendChild(note);
+                return;
+            }
+            if (state === 'partial') {
+                const recovered = Number.isFinite(stealth.recoveredBytes) ? stealth.recoveredBytes : payload.length;
+                body.appendChild(createLabel(
+                    `${signatureLabel(stealth)} — partial decode: ${recovered} bytes recovered`
+                ));
+                const warning = document.createElement('div');
+                warning.className = 'ai-meta-text-area';
+                warning.textContent = 'Only the beginning of the payload could be decoded. The rest is damaged, '
+                    + 'so this text may end mid-field and later characters may be garbled.';
+                body.appendChild(warning);
+                // 接頭辞は pre 形式でそのまま見せる（整形すると壊れた JSON が読めなくなる）。
+                const prefix = document.createElement('pre');
+                prefix.className = 'ai-meta-text-area ai-meta-stealth-prefix';
+                prefix.textContent = buildSectionDisplayText(payload);
+                prefix.aiMetaSourceText = payload;
+                body.appendChild(prefix);
+                const fields = Array.isArray(stealth.fields) ? stealth.fields.slice(0, 20) : [];
+                if (fields.length > 0) {
+                    body.appendChild(createLabel('Fields closed before the cut (from the partial decode)'));
+                    const list = document.createElement('div');
+                    list.className = 'ai-meta-text-area ai-meta-stealth-fields';
+                    for (const field of fields) {
+                        const row = document.createElement('div');
+                        const key = document.createElement('span');
+                        key.className = 'ai-meta-grid-key';
+                        key.textContent = `${field.key}: `;
+                        const value = document.createElement('span');
+                        value.textContent = String(field.value);
+                        row.appendChild(key);
+                        row.appendChild(value);
+                        list.appendChild(row);
+                    }
+                    body.appendChild(list);
+                }
+                return;
+            }
             const found = document.createElement('div');
             found.className = 'ai-meta-text-area';
             // ペイロード全文をそのまま DOM へ入れない（上限＋トークン省略）。
             // 保持しているデータは全文のまま。
-            const payload = typeof result.stealth.value === 'string' ? result.stealth.value : '';
             // 1 行の JSON はそのままでは読みにくい。表示だけ整形し、保持する
             // 原文（コピー用）は変えない。
             found.textContent = buildSectionDisplayText(prettyPrintJsonText(payload));
@@ -2104,7 +2166,7 @@ function createStealthSection(imageUrl, metadata) {
             body.appendChild(found);
             const meta = document.createElement('div');
             meta.className = 'ai-meta-char-label';
-            meta.textContent = `${result.stealth.key}${result.stealth.compressed ? ' · compressed' : ''}`;
+            meta.textContent = `${stealth.key}${stealth.compressed ? ' · compressed' : ''}`;
             body.insertBefore(meta, found);
             return;
         }
@@ -2177,6 +2239,23 @@ function createStealthSection(imageUrl, metadata) {
             ? 'This image already has metadata, so the pixel LSBs were not scanned. '
                 + 'Scanning reads the image again and can take a moment for large PNGs.'
             : 'Scanning reads the image again and can take a moment for large PNGs.');
+        if (metadata && metadata.stealthCandidate === true) {
+            // 署名プローブで表示が成立した画像は、そのこと（と前回の復号結果）を示す。
+            const signature = typeof metadata.stealthSignature === 'string' && metadata.stealthSignature
+                ? metadata.stealthSignature
+                : 'stealth signature';
+            const lastState = typeof metadata.stealthState === 'string' ? metadata.stealthState : '';
+            const suffix = lastState === 'partial'
+                ? ' The last scan recovered only a prefix of it.'
+                : lastState === 'undecodable'
+                    ? ' The last scan could not decode it.'
+                    : '';
+            const hint = document.createElement('div');
+            hint.className = 'ai-meta-text-area empty';
+            hint.textContent = `A ${signature} signature was detected in this PNG's pixel LSBs.${suffix}`;
+            body.appendChild(hint);
+            failureNodes.push(hint);
+        }
         const button = createTrigger('Check stealth metadata');
         button.setAttribute('data-tooltip', 'Scan pixel LSBs for stealth_pnginfo (extra read, no cache write)');
         button.onclick = async event => {

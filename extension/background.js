@@ -469,6 +469,20 @@ class PersistentLRUCache {
                             configurable: true,
                         });
                     }
+                    if (cachedValue.stealthState) {
+                        Object.defineProperty(metadata, 'cacheEntryStealthState', {
+                            value: cachedValue.stealthState,
+                            enumerable: false,
+                            configurable: true,
+                        });
+                    }
+                    if (cachedValue.stealthSignature) {
+                        Object.defineProperty(metadata, 'cacheEntryStealthSignature', {
+                            value: cachedValue.stealthSignature,
+                            enumerable: false,
+                            configurable: true,
+                        });
+                    }
                 }
                 return metadata;
             }
@@ -517,7 +531,8 @@ class PersistentLRUCache {
             this.index.set(url, { t: Date.now(), s: size });
             this.totalBytes += size;
             const cacheValue = options.scannerVersion || options.parserVersion || options.videoParserVersion ||
-                options.parserState || typeof options.animatedWebp === 'boolean' || options.parserReason
+                options.parserState || typeof options.animatedWebp === 'boolean' || options.parserReason ||
+                options.stealthState || options.stealthSignature
                 ? {
                     [CACHE_ENTRY_MARKER]: true,
                     ...(options.scannerVersion ? { scannerVersion: options.scannerVersion } : {}),
@@ -526,6 +541,8 @@ class PersistentLRUCache {
                     ...(options.parserState ? { parserState: options.parserState } : {}),
                     ...(typeof options.animatedWebp === 'boolean' ? { animatedWebp: options.animatedWebp } : {}),
                     ...(options.parserReason ? { parserReason: options.parserReason } : {}),
+                    ...(options.stealthState ? { stealthState: options.stealthState } : {}),
+                    ...(options.stealthSignature ? { stealthSignature: options.stealthSignature } : {}),
                     metadata,
                 }
                 : metadata;
@@ -1459,6 +1476,7 @@ async function runGatedPngStreamScan({ charge, context, openStream }) {
                 signal: controller.signal,
                 debugAllDetections: context?.debugAllDetections === true,
                 forceStealth: context?.forceStealth === true,
+                salvage: context?.forceStealth === true || context?.debugForceFullFetch === true,
                 ...(level2PngScanLimits(context?.debugForceFullFetch === true) || {}),
             }
         );
@@ -1509,6 +1527,7 @@ async function runGatedPngBufferScan({ buffer, charge, context }) {
             signal: context?.signal ?? null,
             debugAllDetections: context?.debugAllDetections === true,
             forceStealth: context?.forceStealth === true,
+            salvage: context?.forceStealth === true || context?.debugForceFullFetch === true,
             ...(level2PngScanLimits(context?.debugForceFullFetch === true) || {}),
         });
         if (context?.signal?.aborted) throw createAnalysisAbortError();
@@ -3654,7 +3673,10 @@ async function handleFetchImageMetadata(imageUrl) {
 
         if (cachedMetadata.cacheEntryState === STEALTH_CANDIDATE_STATE) {
             // 署名プローブの候補。通常メタデータは無い（来歴が同居していれば
-            // そのまま返す）が、表示は成立させる。
+            // そのまま返す）が、表示は成立させる。部分復号・復号不能の状態も
+            // 覚えていれば一緒に返す。
+            const candidateState = cachedMetadata.cacheEntryStealthState || undefined;
+            const candidateSignature = cachedMetadata.cacheEntryStealthSignature || undefined;
             return isFileScheme
                 ? {
                     analysisState: 'resolved',
@@ -3662,6 +3684,8 @@ async function handleFetchImageMetadata(imageUrl) {
                     metadata: cachedMetadata,
                     parserState: 'resolved',
                     stealthCandidate: true,
+                    ...(candidateState ? { stealthState: candidateState } : {}),
+                    ...(candidateSignature ? { stealthSignature: candidateSignature } : {}),
                     cached: true,
                 }
                 : {
@@ -3669,6 +3693,8 @@ async function handleFetchImageMetadata(imageUrl) {
                     metadata: cachedMetadata,
                     analysisState: 'resolved',
                     stealthCandidate: true,
+                    ...(candidateState ? { stealthState: candidateState } : {}),
+                    ...(candidateSignature ? { stealthSignature: candidateSignature } : {}),
                     cached: true,
                 };
         }
@@ -5326,6 +5352,7 @@ async function handleFetchImageMetadata(imageUrl) {
                     signal: analysisSignal,
                     debugAllDetections,
                     forceStealth: requestContext?.forceStealth === true,
+                    salvage: requestContext?.forceStealth === true || debugForceFullFetch,
                     ...(level2PngScanLimits(debugForceFullFetch) || {}),
                 });
             } else {
@@ -5339,6 +5366,20 @@ async function handleFetchImageMetadata(imageUrl) {
                 scanResult.debug.forcedFullFetch = true;
             }
             const forcedStealthScan = requestContext?.forceStealth === true;
+            // 明示操作の走査で部分復号・復号不能になった場合、候補の状態として
+            // 覚えておく（バッジを格下げせず、次回も状態を出せるようにする）。
+            const salvagedState = scanResult.stealth && typeof scanResult.stealth === 'object'
+                ? scanResult.stealth.state
+                : null;
+            if (forcedStealthScan && (salvagedState === 'partial' || salvagedState === 'undecodable')) {
+                await metadataCache.set(imageUrl, {}, {
+                    scannerVersion: PNG_SCANNER_CACHE_VERSION,
+                    parserState: STEALTH_CANDIDATE_STATE,
+                    stealthState: salvagedState,
+                    stealthSignature: scanResult.stealth.signature,
+                    animatedWebp: false,
+                });
+            }
             // 追補5 A': 通常抽出で生成／workflow シグナルが得られなかった PNG に
             // 限り、既に取得済みのヘッドバイトだけで stealth 署名を確認する。
             // 追加の取得はせず、判定できなければ何もしない。
@@ -5436,6 +5477,11 @@ async function handleFetchImageMetadata(imageUrl) {
                             diagnostics: scanResult.diagnostics,
                         };
                     candidateResult.stealthCandidate = true;
+                    if (stealthProbe) {
+                        candidateResult.stealthSignature = stealthProbe.signature;
+                        candidateResult.stealthMode = stealthProbe.mode;
+                        candidateResult.stealthCompressed = stealthProbe.compressed === true;
+                    }
                     return candidateResult;
                 }
                 // IENDまで到達したnot-foundだけを、版数付きnegative cacheへ保存する。
