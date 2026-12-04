@@ -24,7 +24,9 @@ Stealth 側が通常表示に出ない。フル展開は 1024² で 70ms 級、4
 | 初期状態 | セクションは展開（ヘッダ「Stealth Metadata (PNG LSB)」）。probe 完了までは非表示 |
 | 押下 | 「Check stealth metadata」→ 実行中は「Scanning…」＋無効化。**押した瞬間にセクションを本文先頭へ移し、スクロールも先頭へ戻す**（進捗と結果がその場で見える） |
 | 位置とスクロール | 本文を下まで読んでいても、押下・結果表示・失敗表示のいずれでも先頭へ戻す。モーダルを開いただけでは移動もスクロールもしない |
-| 成功（検出） | ペイロード本文と担体名（`Stealth PNG Info (Alpha)` 等）を表示、ボタンは消える |
+| 成功（完全復号） | ペイロード本文と担体名（`Stealth PNG Info (Alpha)` 等）を表示、ボタンは消える |
+| 成功（部分復号） | 署名種別・モード・回収バイト数を表示し、接頭辞を `pre` で示す。末尾が壊れている旨を明記し、値が閉じているフィールドだけを「部分復号からの抽出」として併記する |
+| 成功（復号不能） | 署名は一致したが復号できなかったことと、画像データが壊れている旨を表示する |
 | 成功（未検出） | 「No stealth payload found in the pixel LSBs.」 |
 | 上限・未対応 | `unsupported-stealth-*` 診断がある場合は「Not checked: …」と理由を表示 |
 | 失敗（スキャン） | 「Stealth scan failed.」＋「Retry stealth scan」で再試行可 |
@@ -124,7 +126,7 @@ Stealth 側が通常表示に出ない。フル展開は 1024² で 70ms 級、4
   - ペイロード描画後にボタンを残さない
   - 抽出側が読めないレイアウトの PNG は対象外としてセクションを出さない
 
-`node --test tests/metadata/*.test.cjs` → **589 pass / 0 fail**。
+`node --test tests/metadata/*.test.cjs` → **599 pass / 0 fail**。
 
 - `stealth_modal.test.cjs` は「ヘッダ取得に失敗したときは黙って消さず、理由と
   `Retry header check` を出す」ことも固定している（`file://` の取得制限を可視化するため）。
