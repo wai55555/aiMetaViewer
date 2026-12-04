@@ -37,6 +37,16 @@
         return window.self === window.top;
     }
 
+    // 常駐 content script が無いページでは loadSettings も window.settings も無い。
+    // スキャナが使う設定の既定値を持っておく（保存値があればそちらを優先）。
+    const SCANNER_SETTINGS_DEFAULTS = Object.freeze({
+        disableScanner: false,
+        minPixelCount: 250000,
+        minImageSize: 120,
+        errorNotification: false,
+        debugMode: false,
+    });
+
     function getScanContext() {
         return {
             pageTitle: document.title,
@@ -46,7 +56,17 @@
     }
 
     async function getSettingsForScan() {
-        return typeof loadSettings !== 'undefined' ? await loadSettings() : window.settings;
+        if (typeof loadSettings === 'function') return await loadSettings();
+        if (window.settings) return window.settings;
+        // 常駐側が無い場合は保存済み設定を直接読む（chrome.storage は
+        // 注入されたスクリプトからも使える）。
+        const defaults = window.DEFAULT_SETTINGS || SCANNER_SETTINGS_DEFAULTS;
+        try {
+            const stored = await chrome.storage.sync.get(null);
+            return { ...defaults, ...(stored || {}) };
+        } catch (error) {
+            return { ...defaults };
+        }
     }
 
     async function collectFrameScan(settings, scanId) {
