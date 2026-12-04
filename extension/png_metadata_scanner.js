@@ -25,6 +25,23 @@
     const MAX_STEALTH_METADATA_BYTES = 8 * 1024 * 1024;
     const MAX_TEXT_CHUNK_BYTES = 8 * 1024 * 1024;
     const MAX_EXIF_CHUNK_PREFIX_BYTES = 64 * 1024;
+    // 走査を打ち切った上限を、結果の debug.limited で区別できる名前へ対応づける。
+    const LIMIT_REASON_NAMES = Object.freeze({
+        MAX_TEXT_CHUNK_BYTES: 'png-text-chunk-limit',
+        MAX_ZTXT_COMPRESSED_BYTES: 'png-ztxt-limit',
+        MAX_DECODED_BYTES: 'png-decoded-limit',
+        MAX_STEALTH_COMPRESSED_BYTES: 'png-stealth-compressed-limit',
+        MAX_STEALTH_METADATA_BYTES: 'png-stealth-metadata-limit',
+        MAX_EXIF_CHUNK_PREFIX_BYTES: 'png-exif-prefix-limit',
+        MAX_TRAILING_BYTES: 'png-trailing-limit',
+        MAX_PNG_DIMENSION: 'png-dimension-limit',
+        MAX_ROW_BYTES: 'png-row-limit',
+    });
+
+    function limitReasonForName(name) {
+        if (typeof name !== 'string' || !name) return null;
+        return LIMIT_REASON_NAMES[name] || `png-limit:${name}`;
+    }
     const MAX_STEALTH_HEADER_ROWS = 160;
     const MAX_STEALTH_PIXELS = 1 << 25; // 33,554,432
     const MAX_IDAT_INFLATE_PUSH_BYTES = 4 * 1024;
@@ -1268,6 +1285,16 @@
             // 通常メタデータによる Stealth 抑制をバイパスする（オンデマンド判定用）。
             // debug とは独立で、担体情報の収集は有効にしない。
             this.forceStealth = this.options.forceStealth === true;
+            // 走査範囲の上限。呼び出し側が広げた値を渡せる（既定は現行定数）。
+            this.maxTrailingBytes = Number.isFinite(this.options.maxTrailingBytes) &&
+                this.options.maxTrailingBytes >= 0
+                ? this.options.maxTrailingBytes
+                : MAX_TRAILING_BYTES;
+            this.maxExifChunkBytes = Number.isFinite(this.options.maxExifChunkBytes) &&
+                this.options.maxExifChunkBytes >= 0
+                ? this.options.maxExifChunkBytes
+                : MAX_EXIF_CHUNK_PREFIX_BYTES;
+            this.limitReason = null;
             this.debugCarriers = this.debugEnabled ? [] : null;
             this.collector = new DiagnosticCollector();
             this.metadata = Object.create(null);
@@ -1454,7 +1481,9 @@
                     keyword: null,
                 };
             } else if (this.currentType === CHUNK_EXIF) {
-                this.currentData = new Uint8Array(Math.min(this.currentLength, MAX_EXIF_CHUNK_PREFIX_BYTES));
+                const captureBytes = Math.min(this.currentLength, this.maxExifChunkBytes);
+                if (this.currentLength > captureBytes) this.noteLimit('png-exif-prefix-limit');
+                this.currentData = new Uint8Array(captureBytes);
             }
             if (this.currentType !== CHUNK_IDAT && this.idatOpen) this.finishIdat();
             this.currentCrcState = globalObject.createCrc32State();
@@ -1910,9 +1939,15 @@
             if (merged && source.metadataPartial === true) this.metadataPartial = true;
         }
 
+        noteLimit(reason) {
+            if (!reason) return;
+            this.limitReason = this.limitReason || reason;
+        }
+
         scanTrailingBytes(bytes, absoluteStart) {
             if (!bytes || bytes.length < 12) return;
-            const end = Math.min(bytes.length, MAX_TRAILING_BYTES);
+            const end = Math.min(bytes.length, this.maxTrailingBytes);
+            if (bytes.length > end) this.noteLimit('png-trailing-limit');
             let cursor = 0;
             while (cursor + 12 <= end) {
                 const length = readUint32(bytes, cursor);
@@ -1991,8 +2026,9 @@
                     parseZtxt(data, absoluteStart + cursor, this.collector, parsed);
                     this.mergeTrailingMetadata(parsed);
                 } else if (type === CHUNK_EXIF) {
+                    if (data.length > this.maxExifChunkBytes) this.noteLimit('png-exif-prefix-limit');
                     const parsed = globalObject.extractExifPayload(
-                        data.subarray(0, Math.min(data.length, MAX_EXIF_CHUNK_PREFIX_BYTES)),
+                        data.subarray(0, Math.min(data.length, this.maxExifChunkBytes)),
                         { declaredLength: data.length },
                     );
                     this.mergeTrailingMetadata(parsed);
@@ -2011,12 +2047,20 @@
                 result.stealth = this.stealthInfo;
             }
             if (!this.debugEnabled) return result;
+            // 打ち切りの理由は、広げた先に残っている上限ごとに区別できる文字列で残す。
+            const diagnosticLimit = (result.diagnostics || [])
+                .map(entry => limitReasonForName(entry && entry.limit))
+                .find(Boolean);
+            const limited = this.limitReason ||
+                (result.status === STATUS_RESOURCE_LIMIT ? limitReasonForName(result.limit) : null) ||
+                diagnosticLimit ||
+                (this.idatSeen
+                    ? (this.idatFramingOnly ? 'png-idat-framing-only' : null)
+                    : 'png-idat-not-acquired');
             result.debug = {
                 enabled: true,
                 carriers: this.debugCarriers.slice(),
-                limited: this.idatSeen
-                    ? (this.idatFramingOnly ? 'png-idat-framing-only' : null)
-                    : 'png-idat-not-acquired',
+                limited,
             };
             return result;
         }

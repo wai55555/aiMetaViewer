@@ -939,6 +939,10 @@ chrome.downloads.onChanged.addListener((delta) => {
 // JPEG、AVIF、WebP、Safetensorsは形式別head budgetを優先し、
 // PNGはこの上限を適用せずscannerの集約gateで同時性を制御する。
 const FULL_FETCH_SIZE_LIMIT = 2 * 1024 * 1024; // 2MiB
+// Level 2（強制フル取得）専用の非 PNG 全取得上限。通常経路の 2MiB とは別に、
+// 「通常の上限で見えていないだけ」を切り分けられる大きさにする。バッファを
+// 一括保持する経路なので、上限自体は残す。
+const FULL_FETCH_LEVEL2_SIZE_LIMIT = 64 * 1024 * 1024; // 64MiB
 // bodyなしResponseはarrayBuffer全量取得しかできないため、既知長のfallbackだけ許可する。
 const BODYLESS_PNG_FALLBACK_LIMIT = 16 * 1024 * 1024; // 16MiB
 const FILE_BODYLESS_FALLBACK_LIMIT = 16 * 1024 * 1024; // 16MiB
@@ -1455,6 +1459,7 @@ async function runGatedPngStreamScan({ charge, context, openStream }) {
                 signal: controller.signal,
                 debugAllDetections: context?.debugAllDetections === true,
                 forceStealth: context?.forceStealth === true,
+                ...(level2PngScanLimits(context?.debugForceFullFetch === true) || {}),
             }
         );
         if (result && typeof result === 'object') {
@@ -1504,12 +1509,27 @@ async function runGatedPngBufferScan({ buffer, charge, context }) {
             signal: context?.signal ?? null,
             debugAllDetections: context?.debugAllDetections === true,
             forceStealth: context?.forceStealth === true,
+            ...(level2PngScanLimits(context?.debugForceFullFetch === true) || {}),
         });
         if (context?.signal?.aborted) throw createAnalysisAbortError();
         return result;
     } finally {
         release();
     }
+}
+
+/**
+ * Level 2 でだけ広げる PNG の走査範囲。通常経路は null（既定値のまま）。
+ * 入力は既に取得済みなので、追加の通信は発生しない。
+ * @param {boolean} fullFetch
+ * @returns {{maxTrailingBytes:number, maxExifChunkBytes:number}|null}
+ */
+function level2PngScanLimits(fullFetch) {
+    if (fullFetch !== true) return null;
+    return {
+        maxTrailingBytes: Number.MAX_SAFE_INTEGER,
+        maxExifChunkBytes: Number.MAX_SAFE_INTEGER,
+    };
 }
 
 // metadata head 取得のゲート。軽いので比較的広く取る。
@@ -2119,13 +2139,30 @@ function mergeWebpStreamMetadata(metadata, result) {
     return merged;
 }
 
-function getMetadataHeadBudget(format) {
+/**
+ * 非 PNG の全取得上限。通常経路と Level 2 で切り替える。
+ * @param {boolean} fullFetch - Level 2（強制フル取得）か
+ * @returns {number}
+ */
+function fullFetchSizeLimit(fullFetch) {
+    return fullFetch === true ? FULL_FETCH_LEVEL2_SIZE_LIMIT : FULL_FETCH_SIZE_LIMIT;
+}
+
+/**
+ * 形式ごとの取得上限。Level 2 では JPEG／AVIF の head budget を外し、
+ * 取得済みバッファ全体をパーサへ渡す（パーサ側の仕様は変えない）。
+ * @param {string|null} format
+ * @param {{fullFetch?: boolean}} [options]
+ * @returns {number}
+ */
+function getMetadataHeadBudget(format, options = {}) {
+    const fullFetch = options.fullFetch === true;
     switch (format) {
-        case 'jpeg': return METADATA_JPEG_HEAD_BUDGET_BYTES;
-        case 'avif': return METADATA_AVIF_HEAD_BUDGET_BYTES;
+        case 'jpeg': return fullFetch ? FULL_FETCH_LEVEL2_SIZE_LIMIT : METADATA_JPEG_HEAD_BUDGET_BYTES;
+        case 'avif': return fullFetch ? FULL_FETCH_LEVEL2_SIZE_LIMIT : METADATA_AVIF_HEAD_BUDGET_BYTES;
         case 'webp': return METADATA_WEBP_HEAD_BUDGET_BYTES;
         case 'safetensors': return METADATA_SAFETENSORS_HEAD_BUDGET_BYTES;
-        default: return FULL_FETCH_SIZE_LIMIT;
+        default: return fullFetchSizeLimit(fullFetch);
     }
 }
 
@@ -3913,7 +3950,9 @@ async function handleFetchImageMetadata(imageUrl) {
                 const bodylessPng = contentType.includes('image/png');
                 const bodylessLimit = allowBodylessFileFallback
                     ? FILE_BODYLESS_FALLBACK_LIMIT
-                    : bodylessPng ? BODYLESS_PNG_FALLBACK_LIMIT : FULL_FETCH_SIZE_LIMIT;
+                    : bodylessPng
+                        ? BODYLESS_PNG_FALLBACK_LIMIT
+                        : fullFetchSizeLimit(debugForceFullFetch);
                 if (!hasDeclaredLength || declaredLength > bodylessLimit) {
                     throw createMetadataSizeLimitError(
                         hasDeclaredLength ? declaredLength : bodylessLimit + 1,
@@ -3962,7 +4001,7 @@ async function handleFetchImageMetadata(imageUrl) {
                         totalFileSizeKnown: true,
                     };
                 }
-                const budget = getMetadataHeadBudget(format);
+                const budget = getMetadataHeadBudget(format, { fullFetch: debugForceFullFetch });
                 if (isBoundedMetadataFormat(format) && fullBuffer.byteLength > budget) {
                     const limited = fullBuffer.slice(0, budget);
                     const boundedMetadata = extractMetadata(limited, { skipAnimated: skipAnimatedWebp,
@@ -3977,8 +4016,9 @@ async function handleFetchImageMetadata(imageUrl) {
                     }
                     throw createMetadataHeadBudgetError(fullBuffer.byteLength, budget, format);
                 }
-                if (!format && fullBuffer.byteLength > FULL_FETCH_SIZE_LIMIT) {
-                    throw createMetadataSizeLimitError(fullBuffer.byteLength, FULL_FETCH_SIZE_LIMIT);
+                const unknownFormatLimit = fullFetchSizeLimit(debugForceFullFetch);
+                if (!format && fullBuffer.byteLength > unknownFormatLimit) {
+                    throw createMetadataSizeLimitError(fullBuffer.byteLength, unknownFormatLimit);
                 }
                 return { kind: 'buffer', buffer: fullBuffer };
             }
@@ -4134,7 +4174,7 @@ async function handleFetchImageMetadata(imageUrl) {
                             webpBytesScanned += scanLength;
                         }
                     }
-                    const budget = getMetadataHeadBudget(format);
+                    const budget = getMetadataHeadBudget(format, { fullFetch: debugForceFullFetch });
                     const remaining = budget - totalLength;
                     if (remaining <= 0 && format !== 'webp') {
                         await cancelReader();
@@ -4254,12 +4294,13 @@ async function handleFetchImageMetadata(imageUrl) {
                     format,
                     inputComplete: true,
                 });
+                const finalBudget = getMetadataHeadBudget(format, { fullFetch: debugForceFullFetch });
                 if (getMetadataState(finalMetadata) === 'unresolved' &&
-                    isBoundedMetadataFormat(format) && totalLength >= getMetadataHeadBudget(format)) {
-                    throw createMetadataHeadBudgetError(totalLength, getMetadataHeadBudget(format), format);
+                    isBoundedMetadataFormat(format) && totalLength >= finalBudget) {
+                    throw createMetadataHeadBudgetError(totalLength, finalBudget, format);
                 }
-            } else if (totalLength > FULL_FETCH_SIZE_LIMIT) {
-                throw createMetadataSizeLimitError(totalLength, FULL_FETCH_SIZE_LIMIT);
+            } else if (totalLength > fullFetchSizeLimit(debugForceFullFetch)) {
+                throw createMetadataSizeLimitError(totalLength, fullFetchSizeLimit(debugForceFullFetch));
             }
             assertReaderActive();
             return { kind: 'buffer', buffer };
@@ -4301,11 +4342,13 @@ async function handleFetchImageMetadata(imageUrl) {
                                 ? 'safetensors'
                                 : null;
             const localPngLimit = PNG_FULL_STREAM_INFLIGHT_BUDGET_BYTES;
+            // Level 2 では HTTP(S) 経路と同じ範囲まで読む（形式別 head budget を外す）。
+            const localLevel2Limit = fullFetchSizeLimit(debugForceFullFetch);
             const getLocalLimit = (format) => {
                 switch (format) {
                     case 'jpeg':
                     case 'avif':
-                        return METADATA_JPEG_HEAD_BUDGET_BYTES;
+                        return debugForceFullFetch ? localLevel2Limit : METADATA_JPEG_HEAD_BUDGET_BYTES;
                     case 'webp':
                         return MAX_WEBP_BODYLESS_BUFFER_BYTES;
                     case 'safetensors':
@@ -4315,20 +4358,20 @@ async function handleFetchImageMetadata(imageUrl) {
                     default:
                         // Bodyless応答は読み込み前にsignatureを調べられないため、
                         // 形式不明時は対応形式の最大上限まで検出用に読む。
-                        return METADATA_SAFETENSORS_HEAD_BUDGET_BYTES;
+                        return debugForceFullFetch ? localLevel2Limit : METADATA_SAFETENSORS_HEAD_BUDGET_BYTES;
                 }
             };
             const localHeadLimit = (format) => {
                 switch (format) {
                     case 'jpeg':
                     case 'avif':
-                        return METADATA_JPEG_HEAD_BUDGET_BYTES;
+                        return debugForceFullFetch ? localLevel2Limit : METADATA_JPEG_HEAD_BUDGET_BYTES;
                     case 'webp':
                         return METADATA_WEBP_HEAD_BUDGET_BYTES;
                     case 'safetensors':
                         return METADATA_SAFETENSORS_HEAD_BUDGET_BYTES;
                     default:
-                        return METADATA_SAFETENSORS_HEAD_BUDGET_BYTES;
+                        return debugForceFullFetch ? localLevel2Limit : METADATA_SAFETENSORS_HEAD_BUDGET_BYTES;
                 }
             };
 
@@ -4627,7 +4670,9 @@ async function handleFetchImageMetadata(imageUrl) {
                         checkWebpDeclaredSize(prefix.subarray(0, prefixLength));
                         feedWebpScanner(chunk, copiedFromChunk);
                     }
-                    const storageLimit = format ? localHeadLimit(format) : METADATA_SAFETENSORS_HEAD_BUDGET_BYTES;
+                    const storageLimit = format
+                        ? localHeadLimit(format)
+                        : (debugForceFullFetch ? localLevel2Limit : METADATA_SAFETENSORS_HEAD_BUDGET_BYTES);
                     if (format === 'webp') {
                         appendHead(chunk, storageLimit);
                         if (!webpHeadFinalized && headLength >= METADATA_WEBP_HEAD_BUDGET_BYTES) {
@@ -5281,6 +5326,7 @@ async function handleFetchImageMetadata(imageUrl) {
                     signal: analysisSignal,
                     debugAllDetections,
                     forceStealth: requestContext?.forceStealth === true,
+                    ...(level2PngScanLimits(debugForceFullFetch) || {}),
                 });
             } else {
                 // partial headは後続断片へ接続せず、byte 0からのstreamだけを解析する。
@@ -5555,9 +5601,10 @@ async function handleFetchImageMetadata(imageUrl) {
                     const requestedRetryEnd = Number.isSafeInteger(metadata.suggestedSize) && metadata.suggestedSize > 0
                         ? metadata.suggestedSize
                         : 131072;
+                    const retryBudget = getMetadataHeadBudget(detectedFormat, { fullFetch: debugForceFullFetch });
                     const maxRetryEnd = isBoundedMetadataFormat(detectedFormat)
-                        ? getMetadataHeadBudget(detectedFormat) - 1
-                        : FULL_FETCH_SIZE_LIMIT - 1;
+                        ? retryBudget - 1
+                        : fullFetchSizeLimit(debugForceFullFetch) - 1;
                     const retrySize = Math.min(Math.max(0, requestedRetryEnd), maxRetryEnd);
                     debugLog(`[AI Meta Viewer] ⚠ Metadata is incomplete. Retrying with larger range: 0-${retrySize}`);
 
@@ -5616,7 +5663,9 @@ async function handleFetchImageMetadata(imageUrl) {
                                 });
                                 const retryState = getMetadataState(nextMetadata);
                                 const budgetReached = isBoundedMetadataFormat(detectedFormat) &&
-                                    newBuffer.byteLength >= getMetadataHeadBudget(detectedFormat);
+                                    newBuffer.byteLength >= getMetadataHeadBudget(detectedFormat, {
+                                        fullFetch: debugForceFullFetch,
+                                    });
                                 if (retryState === 'unresolved' && !budgetReached &&
                                     !fullFetchFallbackAttempted) {
                                     debugLog('[AI Meta Viewer] ⚠ Still incomplete. Falling back to safe full fetch.');
@@ -5869,8 +5918,25 @@ async function handleFetchImageMetadata(imageUrl) {
         debugLog('[AI Meta Viewer] handleFetchImageMetadata error:', error.message);
         const result = { success: false, error: error.message };
         if (Array.isArray(error.diagnostics)) result.diagnostics = error.diagnostics;
+        if (debugForceFullFetch) {
+            const limited = level2LimitReason(error);
+            if (limited) result.debug = { enabled: true, carriers: [], limited };
+        }
         return result;
     }
+}
+
+/**
+ * Level 2 で上限に当たった失敗を、理由つきで記録するための名前。
+ * @param {Error} error
+ * @returns {string} 理由。上限以外は空文字
+ */
+function level2LimitReason(error) {
+    const name = error && typeof error.name === 'string' ? error.name : '';
+    if (name === METADATA_SIZE_LIMIT_ERROR_NAME) return 'level2-size-limit';
+    if (name === METADATA_HEAD_BUDGET_ERROR_NAME) return 'level2-head-budget';
+    if (name === 'MetadataResourceLimitError') return 'level2-resource-limit';
+    return '';
 }
 
 // Service Worker起動時にライブラリを読み込む
