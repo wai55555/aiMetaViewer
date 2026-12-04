@@ -1131,3 +1131,49 @@ test('a penalty stored before the timestamp existed still decays', () => {
     // 合計 3 分 → 1/8。
     assert.equal(readInternals(context, 'mediaBoardPenalty("api")'), 1500);
 });
+
+/* ------------------------------------------------------ 解析中の表示（解析対象） */
+
+function loadAnalyzingBadgeRule() {
+    const start = contentSource.indexOf('function shouldShowAnalyzingBadge(');
+    assert.ok(start > 0, 'the rule is defined in content.js');
+    let depth = 0;
+    let end = -1;
+    const bodyStart = contentSource.indexOf('{', start);
+    for (let index = bodyStart; index < contentSource.length; index += 1) {
+        const character = contentSource[index];
+        if (character === '{') depth += 1;
+        else if (character === '}') {
+            depth -= 1;
+            if (depth === 0) { end = index + 1; break; }
+        }
+    }
+    assert.ok(end > 0, 'the rule is closed');
+    const context = vm.createContext({});
+    vm.runInContext(
+        `${contentSource.slice(start, end)}\nglobalThis.__rule = shouldShowAnalyzingBadge;`,
+        context,
+        { filename: 'analyzing-badge-rule.js' }
+    );
+    return context.__rule;
+}
+
+test('an adapter-resolved image shows Analyzing on a page that is not Pixiv', () => {
+    const rule = loadAnalyzingBadgeRule();
+    // 一覧のサムネイル（アダプターが原本を解決済み）。キャッシュの温冷で変わらない。
+    assert.equal(rule({ isPixiv: false, isLocalFile: false, isLinkedImage: true }, {}), true);
+    // Pixiv・ローカルは従来どおり。
+    assert.equal(rule({ isPixiv: true, isLocalFile: false, isLinkedImage: false }, {}), true);
+    assert.equal(rule({ isPixiv: false, isLocalFile: true, isLinkedImage: false }, {}), true);
+    // アダプター対象外の画像は従来どおり出さない。
+    assert.equal(rule({ isPixiv: false, isLocalFile: false, isLinkedImage: false }, {}), false);
+    // 全サイト設定は引き続きすべてで出す。
+    assert.equal(rule({ isPixiv: false, isLocalFile: false, isLinkedImage: false }, { analyzeEverywhere: true }), true);
+    assert.equal(rule(null, {}), false);
+});
+
+test('the analyzing decision reads the adapter-resolved flag', () => {
+    assert.match(contentSource, /const shouldShowBadge = shouldShowAnalyzingBadge\(\{ isPixiv, isLocalFile, isLinkedImage \}, settings\);/);
+    // 待機中の表示と同じ設定で止められる。
+    assert.match(contentSource, /!shouldShowBadge \|\| !settings\.showAnalyzingBadge/);
+});
