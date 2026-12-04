@@ -35,7 +35,8 @@ Level 2 は「取得の仕方を変える」だけでなく、**通常より明�
 - **キャッシュを使わない**: `debugAllDetections` と同じく永続キャッシュを bypass するため、
   同じ画像を再訪しても再取得・再走査になる（`PersistentLRUCache.get/set` が debug 中は無効）。
 - **同時実行が制限される**: PNG は full-body gate（同時本数・in-flight 予算）を通るため、
-  画像が多いページでは取得が直列化して待ち時間が伸びる。
+  画像が多いページでは取得が直列化して待ち時間が伸びる。PNG 以外の全取得も本体を
+  丸ごと保持するため、同じ考え方の gate（1 本・64MiB 予算）を通す。
 - **バッジの色が変わる**: このモードで取得した結果のバッジは背景色が変わり、
   通常の検知（範囲取得・キャッシュ）と見分けられる。実際に取得した画像だけが
   対象になる（Level 2 はキャッシュを使わない）。
@@ -135,4 +136,4 @@ Range を使わず full-body 取得し、バッジは背景色が Level 2 の色
 - ローカルHTTPサーバの観測: 画像取得に Range ヘッダなし（full-body GET）
 - UI: `DEBUG` バッジ、`Debug Detections`、`"forcedFullFetch": true`、
   Stealth / Software の担体を確認
-- 自動テスト: `node --test tests/metadata/*.test.cjs` 658 pass / 0 fail
+- 自動テスト: `node --test tests/metadata/*.test.cjs` 674 pass / 0 fail
