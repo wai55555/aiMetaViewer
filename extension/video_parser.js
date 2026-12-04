@@ -3,10 +3,12 @@
  * all offsets are relative to the original media resource unless noted.
  */
 
-const VIDEO_METADATA_MAX_BYTES = 2 * 1024 * 1024;
+// 動画メタデータの取得上限。ComfyUI の workflow は COMMENT/PROMPT タグに
+// 数 MiB で入ることがあるため、タグ 1 本と合計の両方に余裕を持たせる。
+const VIDEO_METADATA_MAX_BYTES = 8 * 1024 * 1024;
 const VIDEO_METADATA_HEAD_BYTES = 256 * 1024;
 const WEBM_MAX_RANGE_READS = 64;
-const WEBM_MAX_TAG_BYTES = 256 * 1024;
+const WEBM_MAX_TAG_BYTES = 4 * 1024 * 1024;
 const VIDEO_MAX_BOXES = 20000;
 const WEBM_MAX_ELEMENTS = 50000;
 const WEBM_MAX_DEPTH = 16;

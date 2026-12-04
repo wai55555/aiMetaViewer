@@ -1892,6 +1892,9 @@ const METADATA_HEAD_BUDGET_ERROR_NAME = 'MetadataHeadBudgetError';
 const METADATA_JPEG_HEAD_BUDGET_BYTES = 256 * 1024;
 const METADATA_AVIF_HEAD_BUDGET_BYTES = 256 * 1024;
 const METADATA_WEBP_HEAD_BUDGET_BYTES = 64 * 1024;
+// WebP の EXIF/XMP 取り込み上限。ヘッド取得（先頭 64KiB）とは別で、scanner が
+// 保持してよいメタデータ量。workflow 入りの WebP を取りこぼさない大きさにする。
+const MAX_WEBP_METADATA_BYTES = 2 * 1024 * 1024;
 const MAX_WEBP_RIFF_SIZE_BYTES = 256 * 1024 * 1024;
 const MAX_WEBP_STREAM_SCAN_BYTES = 2 * 1024 * 1024;
 const MAX_WEBP_DEEP_SCAN_BYTES = MAX_WEBP_RIFF_SIZE_BYTES;
@@ -3940,7 +3943,7 @@ async function handleFetchImageMetadata(imageUrl) {
                 const format = detectImageFormat(fullBuffer);
                 if (format === 'webp' && typeof createWebpMetadataStreamScanner === 'function') {
                     const scanner = createWebpMetadataStreamScanner({ skipAnimated: skipAnimatedWebp,
-                        maxMetadataBytes: METADATA_WEBP_HEAD_BUDGET_BYTES,
+                        maxMetadataBytes: MAX_WEBP_METADATA_BYTES,
                         maxContainerBytes: MAX_WEBP_RIFF_SIZE_BYTES,
                     });
                     scanner.push(new Uint8Array(fullBuffer, 0, Math.min(fullBuffer.byteLength, webpScanLimitBytes)));
@@ -4110,7 +4113,7 @@ async function handleFetchImageMetadata(imageUrl) {
                     if (format === 'webp' && typeof createWebpMetadataStreamScanner === 'function') {
                         if (!webpScanner) {
                             webpScanner = createWebpMetadataStreamScanner({ skipAnimated: skipAnimatedWebp,
-                                maxMetadataBytes: METADATA_WEBP_HEAD_BUDGET_BYTES,
+                                maxMetadataBytes: MAX_WEBP_METADATA_BYTES,
                                 maxContainerBytes: MAX_WEBP_RIFF_SIZE_BYTES,
                             });
                             const priorBytes = materialize();
@@ -4367,7 +4370,7 @@ async function handleFetchImageMetadata(imageUrl) {
                 }
                 if (format === 'webp' && typeof createWebpMetadataStreamScanner === 'function') {
                     const scanner = createWebpMetadataStreamScanner({ skipAnimated: skipAnimatedWebp,
-                        maxMetadataBytes: METADATA_WEBP_HEAD_BUDGET_BYTES,
+                        maxMetadataBytes: MAX_WEBP_METADATA_BYTES,
                         maxContainerBytes: MAX_WEBP_RIFF_SIZE_BYTES,
                     });
                     scanner.push(bytes.subarray(0, Math.min(bytes.byteLength, webpScanLimitBytes)));
@@ -4540,7 +4543,7 @@ async function handleFetchImageMetadata(imageUrl) {
                 };
                 if (!webpScanner) {
                     webpScanner = createWebpMetadataStreamScanner({ skipAnimated: skipAnimatedWebp,
-                        maxMetadataBytes: METADATA_WEBP_HEAD_BUDGET_BYTES,
+                        maxMetadataBytes: MAX_WEBP_METADATA_BYTES,
                         maxContainerBytes: MAX_WEBP_RIFF_SIZE_BYTES,
                     });
                     const priorPrefix = materialize(prefixChunks, prefixLength);
