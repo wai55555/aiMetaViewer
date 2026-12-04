@@ -307,12 +307,20 @@
             const objectInputs = node.inputs && typeof node.inputs === 'object' && !Array.isArray(node.inputs)
                 ? node.inputs
                 : {};
-            const widgetValues = Array.isArray(node.widgets_values) ? node.widgets_values : [];
-            const hasPorts = Array.isArray(objectInputs.positive) && Array.isArray(objectInputs.negative);
-            const hasParam = GRAPH_PARAM_KEYS.some(key => hasScalarValue(objectInputs[key])) ||
-                widgetValues.some(hasScalarValue);
-            if (SAMPLER_NAME.test(type) && !NOT_SAMPLER_NAME.test(type) && (hasParam || hasPorts)) return true;
-            if (hasPorts && hasParam) return true;
+            // UI 形式は接続も値も配列（{name, link} / {name, value}）で来る。
+            const arrayInputs = Array.isArray(node.inputs) ? node.inputs.filter(Boolean) : [];
+            const hasNamedPort = name => arrayInputs.some(input =>
+                String(input.name || '').toLowerCase() === name && input.link != null);
+            const hasPorts = (Array.isArray(objectInputs.positive) && Array.isArray(objectInputs.negative)) ||
+                (hasNamedPort('positive') && hasNamedPort('negative'));
+            // 抽出できるパラメータは名前で分かるものだけ。widget の並びは型ごとに
+            // 違うため、位置から seed / steps を推測しない。
+            const hasParam = GRAPH_PARAM_KEYS.some(key =>
+                hasScalarValue(objectInputs[key]) ||
+                arrayInputs.some(input => String(input.name || '').toLowerCase() === key && hasScalarValue(input.value)));
+            if (!hasParam) continue;
+            if (SAMPLER_NAME.test(type) && !NOT_SAMPLER_NAME.test(type)) return true;
+            if (hasPorts) return true;
         }
         return false;
     }

@@ -468,11 +468,10 @@ function extractNovelAiNegative(comment, carrierPrefix = 'comment', actualNegati
     if (uc) dataFields.push(`${carrierPrefix}.uc`);
     if (v4Base) dataFields.push(`${carrierPrefix}.${v4BasePath}`);
 
+    // V4 以降は v4 caption が実際に符号化された負値。テンプレート側の uc より
+    // 優先する（正側で v4 caption を優先するのと対称）。
+    if (v4Base) return { text: v4Base, dataFields };
     if (uc) return { text: uc, dataFields };
-    if (v4Base) return {
-        text: v4Base,
-        dataFields
-    };
 
     const fallback = collectCaptionsLike(comment).find(entry =>
         isNegativeCaptionPath(entry.path) && !isCharacterCaptionPath(entry.path)

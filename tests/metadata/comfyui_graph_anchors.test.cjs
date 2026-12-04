@@ -427,4 +427,109 @@ test('a sampler selector alone is not a generation signal', () => {
     assert.equal(classifier.hasGraphGenerationSignal(real.prompt), true);
     const advanced = { prompt: { '1': { class_type: 'SamplerCustomAdvanced', inputs: { noise_seed: 3, steps: 12 } } } };
     assert.equal(classifier.hasGraphGenerationSignal(advanced.prompt), true);
+    // seed / steps / cfg をすべてリンクで受けているサンプラーは、抽出できる
+    // パラメータが無いので生成シグナルにしない。
+    const linkedOnly = { prompt: { '1': { class_type: 'KSampler', inputs: {
+        positive: ['2', 0], negative: ['3', 0], seed: ['4', 0], steps: ['4', 1], cfg: ['4', 2],
+    } } } };
+    assert.equal(classifier.hasGraphGenerationSignal(linkedOnly.prompt), false);
+});
+
+test('a workflow-format anchor with parameters is a generation signal', () => {
+    const classifier = require('../../extension/metadata_classifier.js');
+    const workflow = {
+        nodes: [
+            { id: 3, type: 'FaceDetailer', inputs: [
+                { name: 'positive', link: 1 },
+                { name: 'negative', link: 2 },
+                { name: 'seed', value: 7 },
+                { name: 'steps', value: 20 },
+            ] },
+        ],
+        links: [],
+    };
+    assert.equal(classifier.hasGraphGenerationSignal(workflow), true);
+    // パラメータを持たない選択ノードだけでは生成シグナルにしない。
+    const selector = { nodes: [{ id: 1, type: 'KSamplerSelect', widgets_values: ['euler'], inputs: [] }], links: [] };
+    assert.equal(classifier.hasGraphGenerationSignal(selector), false);
+});
+
+test('a sampler on a dead branch does not hide the anchor values of the output', () => {
+    const result = summarize({ prompt: {
+        '1': { class_type: 'CLIPTextEncode', inputs: { text: 'anchor positive' } },
+        '2': { class_type: 'CLIPTextEncode', inputs: { text: 'anchor negative' } },
+        '3': {
+            class_type: 'FaceDetailer',
+            inputs: { positive: ['1', 0], negative: ['2', 0], seed: 11, steps: 22, cfg: 4 },
+        },
+        '4': { class_type: 'SaveImage', inputs: { images: ['3', 0] } },
+        // 出力に繋がらない枯れ枝のサンプラー。
+        '9': { class_type: 'KSampler', inputs: { seed: 999, steps: 1, cfg: 1, positive: ['1', 0] } },
+    } });
+    assert.deepEqual(texts(result.positive), ['anchor positive']);
+    assert.equal(result.grid.some(row => row.key === 'Seed' && row.value === '11'), true);
+    assert.equal(result.grid.some(row => row.key === 'Seed' && row.value === '999'), false);
+});
+
+test('a UI-format upscaler anchor attributes its connected prompts', () => {
+    // SaveImage が直接読むノード（末端）は、widget の位置から seed を読めなくても
+    // 正負のプロンプトの帰属先として扱う。
+    const result = summarize({ workflow: {
+        nodes: [
+            { id: 1, type: 'CLIPTextEncode', widgets_values: ['ui positive'], inputs: [] },
+            { id: 2, type: 'CLIPTextEncode', widgets_values: ['ui negative'], inputs: [] },
+            {
+                id: 3,
+                type: 'UltimateSDUpscale',
+                widgets_values: [2, 7, 'fixed', 20, 4, 'euler', 'normal', 0.2],
+                inputs: [{ name: 'positive', link: 1 }, { name: 'negative', link: 2 }],
+            },
+            { id: 4, type: 'SaveImage', inputs: [{ name: 'images', link: 3 }] },
+        ],
+        links: [
+            [1, 1, 0, 3, 0, 'CONDITIONING'],
+            [2, 2, 0, 3, 1, 'CONDITIONING'],
+            [3, 3, 0, 4, 0, 'IMAGE'],
+        ],
+    } });
+    assert.deepEqual(texts(result.positive), ['ui positive']);
+    assert.deepEqual(texts(result.negative), ['ui negative']);
+    assert.equal(result.unconnected.length, 0, 'nothing is left unconnected');
+});
+
+test('a V4 record without Description shows the v4 captions on both sides', () => {
+    // テンプレート（prompt / uc）と v4 caption を別の値にして、表示が
+    // v4 caption 側であることを固定する。
+    const record = novelAiRecord();
+    assert.notEqual(record.prompt, record.v4_prompt.caption.base_caption);
+    assert.notEqual(record.uc, record.v4_negative_prompt.caption.base_caption);
+    const sections = loadUi().buildSections({ Comment: JSON.stringify(record) });
+    const positive = sections.find(section => section.id === 'positive');
+    const negative = sections.find(section => section.id === 'negative');
+    assert.equal(positive.text, 'v4 positive');
+    assert.equal(negative.text, 'v4 negative');
+});
+
+test('a post-processing graph reports the upscale target size', () => {
+    const result = summarize({ prompt: {
+        '1': { class_type: 'LoadImage', inputs: { image: 'input.png' } },
+        '2': { class_type: 'ImageScale', inputs: { image: ['1', 0], upscale_method: 'lanczos', width: 2048, height: 2048 } },
+        '3': { class_type: 'SaveImage', inputs: { images: ['2', 0], filename_prefix: 'upscaled' } },
+    } });
+    const facts = Object.fromEntries(Array.from(result.facts || [], fact => [fact.key, fact.value]));
+    assert.equal(facts.Upscaler, 'lanczos');
+    // 拡大先サイズも同じ事実として読む。
+    assert.equal(facts['Upscaler size'], '2048 × 2048');
+});
+
+test('a prompt compositor with empty fields still shows its preview', () => {
+    const result = summarize({ prompt: {
+        '1': {
+            class_type: 'DanbooruPositivePromptEncode',
+            inputs: { quality_and_style: '', danbooru_tags: '', converted_prompt_preview: '1girl, best quality' },
+        },
+        '2': { class_type: 'KSampler', inputs: { seed: 1, positive: ['1', 0] } },
+        '3': { class_type: 'SaveImage', inputs: { images: ['2', 0] } },
+    } });
+    assert.deepEqual(texts(result.positive), ['1girl, best quality']);
 });

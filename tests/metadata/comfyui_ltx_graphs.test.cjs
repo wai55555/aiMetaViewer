@@ -180,7 +180,9 @@ test('a text resolved by one graph is not repeated as unconnected from another',
     );
 });
 
-test('the same unconnected text is listed once', () => {
+test('two unconnected drafts with the same text stay separate', () => {
+    // 同一本文でも別ノードなら別項目。本文だけを理由に畳むと、二重収集の
+    // ような上流の不具合が見えなくなる。
     const result = summarize({ workflow: {
         nodes: [
             { id: 1, type: 'CLIPTextEncode', title: 'A', widgets_values: ['orphan text'], inputs: [] },
@@ -188,9 +190,10 @@ test('the same unconnected text is listed once', () => {
         ],
         links: [],
     } });
-    assert.deepEqual(texts(result.unconnected), ['orphan text']);
+    const entries = Array.from(result.unconnected);
+    assert.equal(entries.length, 2);
+    assert.deepEqual(Array.from(entries, entry => entry.text), ['orphan text', 'orphan text']);
 });
-
 test('an unregistered conditioning node is still never split by slot order', () => {
     // 未登録ノードでは出力スロットで片側を選ばない（順序推測の禁止）。両側に
     // 同じ組が並ぶのは安全側の既存挙動であり、LTX の登録で変わらない。
@@ -209,4 +212,27 @@ test('an unregistered conditioning node is still never split by slot order', () 
     assert.deepEqual(texts(unknown.negative), []);
     // スロット順で片側を選んでいたら、正は 1 件になる（その回帰を防ぐ）。
     assert.notEqual(texts(unknown.positive).length, 1);
+});
+
+test('LTXVCropGuides keeps its latent output out of the prompt sides', () => {
+    const graph = {
+        '1': { class_type: 'CLIPTextEncode', inputs: { text: 'crop positive' } },
+        '2': { class_type: 'CLIPTextEncode', inputs: { text: 'crop negative' } },
+        '3': { class_type: 'LTXVConditioning', inputs: { positive: ['1', 0], negative: ['2', 0] } },
+        // slot 0=positive / 1=negative / 2=latent
+        '4': { class_type: 'LTXVCropGuides', inputs: { positive: ['3', 0], negative: ['3', 1] } },
+        '5': { class_type: 'KSampler', inputs: { seed: 1, positive: ['4', 0], negative: ['4', 1] } },
+        '6': { class_type: 'SaveImage', inputs: { images: ['5', 0] } },
+    };
+    const result = summarize({ prompt: graph });
+    assert.deepEqual(texts(result.positive), ['crop positive']);
+    assert.deepEqual(texts(result.negative), ['crop negative']);
+
+    // latent（slot 2）を conditioning として読むと、本文が混入する。
+    const latentAsPositive = summarize({ prompt: {
+        ...graph,
+        '5': { class_type: 'KSampler', inputs: { seed: 1, positive: ['4', 2], negative: ['4', 1] } },
+    } });
+    assert.deepEqual(texts(latentAsPositive.positive), [], 'the latent output is not a prompt');
+    assert.deepEqual(texts(latentAsPositive.negative), ['crop negative']);
 });

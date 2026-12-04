@@ -906,14 +906,14 @@
                 values.push(value);
                 if (Array.isArray(raw) && raw.length >= 1) hasLinkedValue = true;
             }
-            if (values.length === 0) return '';
+            // 合成済みプレビューが記録されていれば、フィールドが空でもそちらを
+            // 優先する（素材が空のまま本文を落とさない）。
+            const previewText = resolver && resolver.previewField
+                ? display(resolveLinkedField(graph, node, resolver.previewField, ctx))
+                : '';
+            if (values.length === 0 && !previewText) return '';
             ctx.consumed.add(node.id);
-            if (resolver && resolver.previewField) {
-                // 合成済みプレビューが記録されていれば、それを優先する。
-                const preview = resolveLinkedField(graph, node, resolver.previewField, ctx);
-                const previewText = display(preview);
-                if (previewText) return previewText;
-            }
+            if (previewText) return previewText;
             const joined = resolver && resolver.prefer
                 ? values[0]
                 : values.join(resolver ? resolver.join : '\n');
@@ -1136,24 +1136,51 @@
      * @param {Object} node
      * @returns {boolean}
      */
-    function isShapeAnchor(node, graph) {
+    /**
+     * 正負の受け口にリンクが入っているか。
+     * 接続は API 形式（配列）と UI 形式（正規化済みの inbound）の両方を見る。
+     * @param {Object} node
+     * @param {Object} [graph]
+     * @returns {boolean}
+     */
+    function hasPromptPorts(node, graph) {
         if (!node || typeof node !== 'object') return false;
         const inputs = node.inputs || {};
-        // 接続は API 形式（配列）と UI 形式（正規化済みの inbound）の両方を見る。
-        // UI 形式ではリンクが `inputs` の配列ではなくグラフ側にしか無い。
         const inbound = graph && graph.inbound ? graph.inbound.get(node.id) || [] : [];
         const isLink = name => {
             const raw = inputs[name];
             if (Array.isArray(raw) && raw.length >= 1) return true;
             return inbound.some(link => String(link.name || '').toLowerCase() === name);
         };
-        if (!isLink('positive') || !isLink('negative')) return false;
+        return isLink('positive') && isLink('negative');
+    }
+
+    function isShapeAnchor(node, graph) {
+        if (!hasPromptPorts(node, graph)) return false;
+        const inputs = node.inputs || {};
         const isScalar = name => inputs[name] != null && !Array.isArray(inputs[name]) && display(inputs[name]) !== '';
         return isScalar('seed') || isScalar('noise_seed') || isScalar('steps');
     }
 
     function isSamplerLike(node, graph) {
         return SAMPLER_TYPE.test(node.type) || isShapeAnchor(node, graph);
+    }
+
+    /**
+     * 正負のプロンプトを持つノード（形のアンカーを含む）。
+     * UI 形式では widget の位置から scalar を読めない型があるため、seed／steps が
+     * 取れなくても、出力に直結する末端ノードならプロンプトの帰属先として扱う。
+     * 中間の未知ノード（出力スロットが未登録のローダー等）は、これまでどおり
+     * 正負を推測しない。
+     * @param {Object} node
+     * @param {Object} graph
+     * @param {Set<string>} [outputConsumedIds] - 出力ノードが直接読むノードID
+     * @returns {boolean}
+     */
+    function isPromptAnchor(node, graph, outputConsumedIds) {
+        if (isShapeAnchor(node, graph)) return true;
+        if (!hasPromptPorts(node, graph)) return false;
+        return Boolean(outputConsumedIds) && outputConsumedIds.has(String(node.id));
     }
 
     /**
@@ -1235,6 +1262,8 @@
             key: 'Upscaler',
             type: /(?:UltimateSDUpscale|ImageUpscaleWithModel|UpscaleImage|ImageScale|ImageScaleBy)/i,
             fields: ['upscale_by', 'upscale_method', 'scale_by', 'megapixels'],
+            // 拡大先サイズは width と height の組で示す。
+            sizeFields: ['width', 'height'],
         },
         {
             key: 'Input file',
@@ -1263,12 +1292,24 @@
                 if (!consumeGraphWork(budget)) return facts;
                 const node = graph.nodes.get(String(id));
                 if (!node || !entry.type.test(node.type)) continue;
+                const pushFact = (key, text) => {
+                    const token = `${key}\0${text}`;
+                    if (!text || seen.has(token)) return false;
+                    seen.add(token);
+                    facts.push({ key, value: text });
+                    return true;
+                };
                 const value = inputValueFrom(graph, node, ...entry.fields);
-                if (!value) continue;
-                const token = `${entry.key}\0${value}`;
-                if (seen.has(token)) continue;
-                seen.add(token);
-                facts.push({ key: entry.key, value });
+                if (value) pushFact(entry.key, value);
+                // 拡大先サイズのように 2 つの値で 1 つの事実になる項目。
+                if (Array.isArray(entry.sizeFields)) {
+                    const parts = entry.sizeFields
+                        .map(name => inputValueFrom(graph, node, name))
+                        .filter(part => part);
+                    if (parts.length === entry.sizeFields.length) {
+                        pushFact(`${entry.key} size`, parts.join(' × '));
+                    }
+                }
                 if (facts.length >= MAX_SUMMARY_ITEMS) return facts;
             }
         }
@@ -1286,11 +1327,37 @@
         // ガイダー鎖（Director／Guide／Guider）があるグラフだけ、サンプラーの
         // `guider` 入力から条件付けを辿る。無いグラフではコストを増やさない（D1）。
         const hasGuiderChain = allNodes.some(node => GUIDER_CHAIN_TYPE.test(node.type));
-        // 通常サンプラーが 1 つでもあるグラフでは、アンカーの値で Grid を補わない。
-        const graphHasNamedSampler = allNodes.some(node => SAMPLER_TYPE.test(node.type));
         let outputs = allNodes.filter(node => OUTPUT_TYPE.test(node.type));
         if (outputs.length === 0) outputs = allNodes.filter(node => SAMPLER_TYPE.test(node.type));
         if (outputs.length === 0) outputs = [{ id: '__all__', title: 'Workflow', type: 'Workflow' }];
+
+        // 出力ノードが直接読むノード。UI 形式で widget を読めない型でも、末端の
+        // ノードは正負のプロンプトを持つ「アンカー」として扱える。
+        const outputConsumedIds = new Set();
+        for (const output of outputs) {
+            if (output.id === '__all__') continue;
+            for (const link of graph.inbound.get(output.id) || []) {
+                outputConsumedIds.add(String(link.originId));
+            }
+        }
+
+        // 出力から到達できる範囲に通常サンプラーがあるか。枯れ枝に残った
+        // サンプラーでアンカーの Grid を抑止しないよう、到達範囲で判定する。
+        const liveScope = new Set();
+        if (outputs.length === 0 || outputs.some(output => output.id === '__all__')) {
+            for (const id of graph.nodes.keys()) liveScope.add(id);
+        } else {
+            const liveBudget = { remaining: Math.min(MAX_GRAPH_WORK, 20000), exhausted: false };
+            for (const output of outputs.slice(0, MAX_SUMMARY_OUTPUTS)) {
+                for (const id of ancestors(graph, output.id, liveBudget)) liveScope.add(id);
+                if (liveBudget.exhausted) break;
+            }
+        }
+        const graphHasLiveSampler = Array.from(liveScope).some(id => {
+            const node = graph.nodes.get(id);
+            return Boolean(node) && SAMPLER_TYPE.test(node.type);
+        });
+
 
         const budget = { remaining: MAX_GRAPH_WORK, exhausted: false };
         const result = {
@@ -1333,14 +1400,14 @@
                 const node = graph.nodes.get(id);
                 if (!node) continue;
                 if (SAMPLER_TYPE.test(node.type)) samplers.push(node);
-                else if (isShapeAnchor(node, graph)) anchorOnly.push(node);
+                else if (isPromptAnchor(node, graph, outputConsumedIds)) anchorOnly.push(node);
             }
             // 正負のテキストは、名前で分かるサンプラーと形で判定したアンカーの両方から
             // 辿る（アンカーに接続されたテキストを Unconnected に出さない）。
             const samplerSources = samplers.concat(anchorOnly);
-            // Grid の値は通常サンプラーを優先し、グラフに通常サンプラーが無い場合だけ
-            // アンカー由来の値を使う。
-            const gridSources = graphHasNamedSampler ? samplers : anchorOnly;
+            // Grid の値は通常サンプラーを優先し、有効な経路に通常サンプラーが
+            // 無い場合だけアンカー由来の値を使う（枯れ枝のサンプラーは数えない）。
+            const gridSources = graphHasLiveSampler ? samplers : anchorOnly;
             const positive = [];
             const negative = [];
             const positiveSeen = new Set();
@@ -1968,8 +2035,9 @@
             appendEntries(summary.loras, entrySeen.loras, item.summary.loras);
         }
         // Unconnected / 帰属不明 はグラフの表示補助。アンカーの無いグラフは空を返す。
-        // いずれかのグラフで正／負として解決済みの本文は、未接続として
-        // 繰り返さない。同じ本文が複数件出る場合も表示補助として 1 件に畳む。
+        // いずれかのグラフで正／負として解決済みの本文は、未接続として繰り返さない。
+        // ただし別々のノードが同じ本文を持つ場合まで畳むと、二重収集のような
+        // 上流の不具合が見えなくなるため、本文だけを理由にした重複除去はしない。
         const resolvedPromptTexts = new Set(
             [...summary.positive, ...summary.negative]
                 .map(entry => (entry && typeof entry.text === 'string' ? entry.text : ''))
@@ -1982,10 +2050,8 @@
                 // ゼロ化された分岐は「有効なプロンプトではない」ことを示す別項目
                 // なので、本文の重複畳み込みから外す。
                 const zeroed = typeof item.label === 'string' && /ConditioningZeroOut/.test(item.label);
-                if (!zeroed) {
-                    if (resolvedPromptTexts.has(text)) continue;
-                    resolvedPromptTexts.add(text);
-                }
+                // 解決済みの本文だけを外す（重複した下書きは別項目として残す）。
+                if (!zeroed && resolvedPromptTexts.has(text)) continue;
                 appendEntries(summary.unconnected, entrySeen.unconnected, [item]);
             }
         };
