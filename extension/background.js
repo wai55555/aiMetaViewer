@@ -1556,6 +1556,52 @@ function level2PngScanLimits(fullFetch) {
     };
 }
 
+/**
+ * 1 件の解析がゲートを握ってよい時間の上限。
+ *
+ * 応答が返らない要求が集約ゲートを握り続けると、後続の解析が一斉に滞留する。
+ * 時間で打ち切って「未確定」の応答を返し、呼び出し側が再試行できるようにする。
+ * 根拠: 1 回の Range 取得は 10 秒（RANGE_REQUEST_TIMEOUT_MS）、PNG の stream
+ * 停滞は 15 秒（PNG_STREAM_STALL_TIMEOUT_MS）で打ち切られる。1 枚の解析は
+ * 数回の取得で終わるため、正当な最長処理は 1 分程度。3 分は通常の遅延では
+ * 発火せず、content 側の見切り（4 分）より先に応答を返す値。
+ */
+const ANALYSIS_REQUEST_TIMEOUT_MS = 3 * 60 * 1000;
+
+/**
+ * 解析の実行時間に上限を設ける。時間になったら controller を abort し、
+ * 呼び出し側が「未確定（再試行可）」として扱える結果を返す。
+ * @param {AbortController} controller
+ * @param {number} timeoutMs
+ * @returns {{timedOut: () => boolean, clear: () => void, result: () => Object}}
+ */
+function createAnalysisTimeout(controller, timeoutMs) {
+    let timedOut = false;
+    const timer = setTimeout(() => {
+        timedOut = true;
+        try {
+            controller.abort();
+        } catch (error) {
+            // abort できなくても、呼び出し側は上限で抜ける。
+        }
+    }, timeoutMs);
+    return {
+        timedOut: () => timedOut,
+        clear: () => clearTimeout(timer),
+        result: () => ({
+            success: false,
+            analysisState: 'unresolved',
+            timedOut: true,
+            diagnostics: {
+                category: 'acquisition',
+                phase: 'background',
+                errorType: 'timeout',
+                retryable: true,
+            },
+        }),
+    };
+}
+
 // metadata head 取得のゲート。軽いので比較的広く取る。
 const metadataHeadGate = new ConcurrencyGate({
     name: 'metadata-head',
@@ -1802,6 +1848,7 @@ function requestImageMetadata(imageUrl, { tabId = null, priority = ANALYSIS_PRIO
     entry.promise = (async () => {
         let release = null;
         let releaseFullFetchBody = null;
+        let analysisTimeout = null;
         try {
             release = await metadataHeadGate.acquire({
                 priority: () => entry.priority,
@@ -1809,6 +1856,8 @@ function requestImageMetadata(imageUrl, { tabId = null, priority = ANALYSIS_PRIO
                 order: entry.order,
                 signal: entry.signal,
             });
+            // 応答が返らない要求がゲートを握り続けないよう、実行時間に上限を置く。
+            analysisTimeout = createAnalysisTimeout(entry.controller, ANALYSIS_REQUEST_TIMEOUT_MS);
             // Level 2 の非 PNG 全取得は本体を丸ごと保持する。合計の保持量が
             // 予算を超えないよう、この経路だけ直列化する。
             if (entry.debugForceFullFetch === true && !looksLikePngUrl(imageUrl)) {
@@ -1820,7 +1869,9 @@ function requestImageMetadata(imageUrl, { tabId = null, priority = ANALYSIS_PRIO
                     charge: fullFetchSizeLimit(true),
                 });
             }
-            const gatedResult = applyMetadataDisplayGate(await handleFetchImageMetadata(imageUrl));
+            const rawResult = await handleFetchImageMetadata(imageUrl);
+            if (analysisTimeout.timedOut()) return analysisTimeout.result();
+            const gatedResult = applyMetadataDisplayGate(rawResult);
             // Level 2（強制フル取得）で解析した結果は、通常の検知と区別できるよう
             // 印を付ける（バッジの色分けに使う）。Level 2 はキャッシュを使わない
             // ため、印が付く結果はすべて今回の取得で得たもの。
@@ -1836,6 +1887,7 @@ function requestImageMetadata(imageUrl, { tabId = null, priority = ANALYSIS_PRIO
             });
             return { success: false, error: error.message, aborted: error.name === 'AbortError' };
         } finally {
+            if (analysisTimeout) analysisTimeout.clear();
             if (releaseFullFetchBody) releaseFullFetchBody();
             if (release) release();
             entry.settled = true;
@@ -1885,6 +1937,7 @@ function requestVideoMetadata(videoUrl, { tabId = null, fullFetch = false } = {}
     inFlightVideoAnalyses.set(cacheUrl, entry);
     entry.promise = (async () => {
         let release = null;
+        let analysisTimeout = null;
         try {
             release = await metadataHeadGate.acquire({
                 priority: ANALYSIS_PRIORITY_VIEWPORT,
@@ -1892,9 +1945,12 @@ function requestVideoMetadata(videoUrl, { tabId = null, fullFetch = false } = {}
                 order: ANALYSIS_ORDER_LIFO,
                 signal: entry.signal,
             });
+            // 画像経路と同じく、ゲートを握る時間に上限を置く。
+            analysisTimeout = createAnalysisTimeout(entry.controller, ANALYSIS_REQUEST_TIMEOUT_MS);
             const result = await handleFetchVideoMetadata(videoUrl, entry.signal, cacheUrl, {
                 fullFetch: entry.fullFetch === true,
             });
+            if (analysisTimeout.timedOut()) return analysisTimeout.result();
             // 強制フル取得で得た結果であることを、画像経路と同じ印で示す。
             if (entry.fullFetch === true && result && typeof result === 'object') {
                 result.fullFetch = true;
@@ -1912,6 +1968,7 @@ function requestVideoMetadata(videoUrl, { tabId = null, fullFetch = false } = {}
                 },
             };
         } finally {
+            if (analysisTimeout) analysisTimeout.clear();
             if (release) release();
             entry.settled = true;
             entry.activeRefs = 0;

@@ -391,6 +391,7 @@ function init() {
     }
     startLazyVideoObservation();
     startSpaUrlTracking();
+    startQueueLifecycleWatch();
 
     extensionInitialized = true;
 }
@@ -1009,6 +1010,13 @@ async function checkImageMetadata(img, requestOptions = {}) {
                     analysisOutcome: responseState,
                     activeRequest: false,
                 });
+                // 見切られた解析の遅延応答は、表示を巻き戻さない（バッジ・
+                // キャッシュには触れず、未確定のまま次回へ回す）。
+                if (requestOptions.guard && requestOptions.guard.abandoned === true) {
+                    analysisOutcome = 'cancelled';
+                    logImageDiagnostic('analysis-cancelled', img, { reason: 'abandoned' });
+                    break;
+                }
                 if (responseState === 'resolved') {
                     metadata = response.metadata;
                     resolvedResponse = response;
@@ -1294,6 +1302,10 @@ function handleSpaUrlChange(currentUrl, previousUrl) {
         try { b.remove(); } catch (e) { debugLog('Error removing badge:', e); }
     });
 
+    // キュー側の状態（running／pending／ペーシング）も同じ契機で畳む。
+    // processedImages だけ消して枠が埋まったまま残ると、新しいページで
+    // 解析が始まらない。
+    viewportAnalysisQueue.resetForNavigation('spa-url-change');
     if (typeof processedImages !== 'undefined') {
         for (const element of Array.from(processedImages.keys())) removeBadge(element);
         processedImages.clear();
@@ -1330,6 +1342,24 @@ function startSpaUrlTracking() {
     window.addEventListener('popstate', () => spaUrlTracker.schedule());
     window.addEventListener('hashchange', () => spaUrlTracker.schedule());
     spaUrlTracker.start();
+}
+
+/**
+ * ページのライフサイクル（bfcache 復活を含む）でキューの健全性を確かめる。
+ * bfcache から戻ると content script は同じインスタンスのまま復活するため、
+ * 詰まった running／pending やペーシングタイマーも一緒に戻ってくる。
+ */
+let queueLifecycleRegistered = false;
+function startQueueLifecycleWatch() {
+    if (queueLifecycleRegistered || typeof window.addEventListener !== 'function') return;
+    queueLifecycleRegistered = true;
+    window.addEventListener('pageshow', () => {
+        viewportAnalysisQueue.healthCheck('pageshow');
+    });
+    document.addEventListener('visibilitychange', () => {
+        if (document.visibilityState !== 'visible') return;
+        viewportAnalysisQueue.healthCheck('visible');
+    });
 }
 
 /**
@@ -1471,6 +1501,19 @@ const MAX_PENDING_ANALYSIS_QUEUE = 32;
 const MAX_INFLIGHT_VIEWPORT_ANALYSES = 4;
 
 /**
+ * 実行中の解析を「見切る」上限。応答が返らない要求が枠を握り続けると、
+ * 以降の画像が待機列に入っても開始できない（Analyzing すら出ない）ため、
+ * 枠を強制的に解放する。背景の打ち切り（3 分）より後にして、通常は
+ * background 側の失敗応答で settle させる。
+ *
+ * 根拠: 1 回の Range 取得は 10 秒（background の RANGE_REQUEST_TIMEOUT_MS）、
+ * PNG の stream 停滞は 15 秒（PNG_STREAM_STALL_TIMEOUT_MS）で打ち切られる。
+ * 1 枚の解析は数回の取得と解析で終わるため、正当な最長処理でも 1 分程度。
+ * 4 分は通常の遅延では発火しない値。
+ */
+const RUNNING_ANALYSIS_TIMEOUT_MS = 4 * 60 * 1000;
+
+/**
  * 待機列からあふれて捨てた画像を、少し後に交差判定へ戻すまでの待ち時間。
  * 画面内に留まったままの要素は IntersectionObserver が再発火しないため、
  * 何もしないと「解析が一度も走らない」ままになる。
@@ -1512,8 +1555,8 @@ function siteRequestIntervalMs() {
 const viewportAnalysisQueue = {
     /** @type {Map<HTMLImageElement, {sequence: number}>} */
     pending: new Map(),
-    /** @type {Set<HTMLImageElement>} */
-    running: new Set(),
+    /** @type {Map<HTMLImageElement, {startedAt: number, timer: any, guard: {abandoned: boolean}}>} */
+    running: new Map(),
     sequence: 0,
     observer: null,
     drainScheduled: false,
@@ -1719,20 +1762,150 @@ const viewportAnalysisQueue = {
     },
 
     /**
+     * 実行中の解析を「見切る」。枠を解放し、要素は未確定のまま再監視へ戻す。
+     *
+     * - processed にはしない（次回また解析できる）。
+     * - Analyzing バッジは外す。
+     * - 遅延して届いた応答が表示を巻き戻さないよう、解析側の guard を立てる。
+     * @param {HTMLImageElement} img
+     * @param {string} reason
+     * @returns {boolean} 見切った場合 true
+     */
+    abandon(img, reason = 'stalled') {
+        const entry = this.running.get(img);
+        if (!entry) return false;
+        if (entry.timer != null) clearTimeout(entry.timer);
+        entry.guard.abandoned = true;
+        this.running.delete(img);
+        logImageDiagnostic('queue-skip', img, {
+            reason: `abandoned:${reason}`,
+            processed: processedImages.has(img),
+            running: false,
+        });
+        debugLog('[AI Meta Viewer] Analysis abandoned:', {
+            src: (img.currentSrc || img.src || '').substring(0, 80),
+            reason,
+        });
+        processedImages.delete(img);
+        imageAnalyzedSources.delete(img);
+        clearImageAnalyzingBadge(img);
+        // 背景側の取得も打ち切る（枠と回線を解放する）。
+        cancelActiveAnalysis(img, reason === 'stalled' ? 'stalled' : reason);
+        // 解析中に届いた「終わったらもう一度」要求は、ここで実行する
+        // （見切ったまま取りこぼすと、その要求が永久に失われる）。
+        const afterRun = this.afterRunCallbacks.get(img);
+        if (afterRun) {
+            this.afterRunCallbacks.delete(img);
+            for (const callback of afterRun) {
+                try { callback(); } catch (error) { /* ignore */ }
+            }
+        }
+        // 画面内に残っている要素は、明示的に交差判定へ戻して再開の機会を作る。
+        if (this.observer && img.isConnected) {
+            try {
+                this.observer.unobserve(img);
+                this.observer.observe(img);
+            } catch (error) {
+                // 再監視の失敗は機会を失うだけで、他へ影響させない。
+            }
+        }
+        this.drain();
+        return true;
+    },
+
+    /**
+     * キューの健全性チェック（bfcache 復活・SPA 遷移・可視化の契機で呼ぶ）。
+     *
+     * - ペーシングタイマーを解除して、詰まった待ちを解く
+     * - running／pending を棚卸し（DOM から外れた要素の解放、古すぎる running の見切り）
+     * - 解析対象の画像を再監視して、交差判定の機会を作り直す
+     * @param {string} reason
+     */
+    healthCheck(reason = 'lifecycle') {
+        if (this.pacingTimer !== null) {
+            clearTimeout(this.pacingTimer);
+            this.pacingTimer = null;
+        }
+        this.lastStartAt = 0;
+        for (const [img, entry] of Array.from(this.running.entries())) {
+            if (!img.isConnected) {
+                this.abandon(img, 'dom-removed');
+                continue;
+            }
+            if (Date.now() - entry.startedAt >= RUNNING_ANALYSIS_TIMEOUT_MS) {
+                this.abandon(img, `stale:${reason}`);
+            }
+        }
+        for (const img of Array.from(this.pending.keys())) {
+            if (!img.isConnected) this.pending.delete(img);
+        }
+        // 画面内の画像をもう一度交差判定へ戻す（observer は遷移を再通知しない）。
+        if (this.observer && document.querySelectorAll) {
+            document.querySelectorAll('img').forEach(img => {
+                if (processedImages.has(img) || this.running.has(img) || this.pending.has(img)) return;
+                try {
+                    this.observer.unobserve(img);
+                    this.observer.observe(img);
+                } catch (error) {
+                    // 個々の失敗は無視する。
+                }
+            });
+        }
+        this.drain();
+        debugLog('[AI Meta Viewer] Queue health check:', {
+            reason,
+            running: this.running.size,
+            pending: this.pending.size,
+            processed: processedImages.size,
+        });
+        return true;
+    },
+
+    /**
+     * ナビゲーション（SPA の URL 変化）でキューを畳む。
+     * processedImages を消す側と状態を揃え、running／pending／待ちコールバックを
+     * 残さない（残すと新しいページで枠が埋まったままになる）。
+     * @param {string} reason
+     */
+    resetForNavigation(reason = 'spa-navigation') {
+        if (this.pacingTimer !== null) {
+            clearTimeout(this.pacingTimer);
+            this.pacingTimer = null;
+        }
+        this.lastStartAt = 0;
+        for (const img of Array.from(this.running.keys())) {
+            const entry = this.running.get(img);
+            if (entry && entry.timer != null) clearTimeout(entry.timer);
+            if (entry) entry.guard.abandoned = true;
+            this.running.delete(img);
+            clearImageAnalyzingBadge(img);
+            cancelActiveAnalysis(img, reason);
+        }
+        this.pending.clear();
+        this.afterRunCallbacks.clear();
+        this.sequence = 0;
+        return true;
+    },
+
+    /**
      * 解析を開始する。完了して確定したときだけ監視を解除する。
      * @param {HTMLImageElement} img - 対象画像
      * @param {Object} entry - 待機エントリ
      */
     start(img, entry) {
-        this.running.add(img);
+        const guard = { abandoned: false };
+        const timer = setTimeout(() => this.abandon(img, 'stalled'), RUNNING_ANALYSIS_TIMEOUT_MS);
+        this.running.set(img, { startedAt: Date.now(), timer, guard });
         const action = entry && entry.hover
             ? 'fetchImageMetadataForHover'
             : 'fetchImageMetadataForViewport';
-        checkImageMetadata(img, { action })
+        checkImageMetadata(img, { action, guard })
             .catch((error) => {
                 debugLog('[AI Meta Viewer] Viewport analysis failed:', error?.message);
             })
             .finally(() => {
+                const runningEntry = this.running.get(img);
+                if (runningEntry && runningEntry.timer != null) clearTimeout(runningEntry.timer);
                 this.running.delete(img);
                 const sourceChangedDuringAnalysis = imageSourceRechecks.has(img);
                 imageSourceRechecks.delete(img);

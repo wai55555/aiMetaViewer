@@ -31,6 +31,9 @@ function loadRequestImageMetadata({ handler }) {
         ANALYSIS_ORDER_FIFO: 'fifo',
         ANALYSIS_ORDER_LIFO: 'lifo',
         metadataHeadGate: { acquire: async () => () => {} },
+        // 実行時間の上限はこのテストの対象外（別テストで挙動を固定する）。
+        ANALYSIS_REQUEST_TIMEOUT_MS: 180000,
+        createAnalysisTimeout: () => ({ timedOut: () => false, clear: () => {}, result: () => ({}) }),
         isDebugDetectionEnabled: () => false,
         debugLog: () => {},
         applyMetadataDisplayGate: value => value,
