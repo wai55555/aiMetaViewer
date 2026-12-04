@@ -265,3 +265,94 @@ test('a ComfyUI graph carried only by stealth is not dumped twice', () => {
     const rawOther = comfyWithParameters.find(section => section.id === 'other');
     assert.ok(rawOther && rawOther.text.includes('"parameters"'), 'an existing parameters value is kept');
 });
+
+/* ------------------- REQ-S4: チャンク集合（値が文字列だけの JSON）の展開 */
+
+const STEALTH_CHUNK_SET = (values) => JSON.stringify(values);
+
+test('a chunk-set payload is expanded and interpreted like real text chunks', () => {
+    const ui = loadUi();
+    const novelAiSet = STEALTH_CHUNK_SET({
+        Description: 'a cat on a windowsill',
+        Software: 'NovelAI',
+        Source: 'NovelAI Diffusion V5',
+        'Generation time': '2024-01-01',
+        Comment: NOVELAI,
+    });
+    const throughChunk = ui.buildSections({
+        Software: 'ezgif.com',
+        Comment: 'edited with an online tool',
+        'Stealth PNG Info (Alpha)': novelAiSet,
+    });
+    // 通常の NovelAI チャンク（Comment 担体）と同じセクションになる。
+    const throughComment = ui.buildSections({ Comment: NOVELAI, Description: 'a cat on a windowsill' });
+    assert.deepEqual(
+        Array.from(throughChunk, section => section.id),
+        Array.from(throughComment, section => section.id),
+    );
+    assert.equal(ui.detectGenerator({ 'Stealth PNG Info (Alpha)': novelAiSet }), 'NovelAI V5');
+    // 本文も通常の NovelAI チャンク（Comment 担体）と一致する。
+    const positive = throughChunk.find(section => section.id === 'positive');
+    const expected = throughComment.find(section => section.id === 'positive');
+    assert.equal(positive.text, expected.text);
+    assert.equal(positive.text.length > 0, true);
+});
+
+test('a chunk-set payload carrying parameters is read as the A1111 carrier', () => {
+    const ui = loadUi();
+    const parametersSet = STEALTH_CHUNK_SET({
+        parameters: A1111,
+        Software: 'ezgif.com',
+        Source: 'edited',
+    });
+    const throughChunk = ui.buildSections({ 'Stealth PNG Info (Alpha)': parametersSet });
+    const throughCarrier = ui.buildSections({ parameters: A1111 });
+    assert.deepEqual(
+        Array.from(throughChunk, section => section.id),
+        Array.from(throughCarrier, section => section.id),
+    );
+    assert.equal(ui.detectGenerator({ 'Stealth PNG Info (Alpha)': parametersSet }), 'Stable Diffusion WebUI');
+});
+
+test('a provenance-only chunk set does not establish a display', () => {
+    const metadata = {
+        Software: 'ezgif.com',
+        'Stealth PNG Info (Alpha)': STEALTH_CHUNK_SET({
+            Software: 'ezgif.com',
+            Source: 'ezgif',
+            Comment: 'edited with an online tool',
+        }),
+    };
+    assert.equal(MetadataClassifier.hasDisplaySignal(metadata), false);
+    assert.equal(badgeLabel(metadata), 'DEBUG');
+    const ui = loadUi();
+    assert.equal(ui.detectGenerator(metadata), '');
+    // 従来どおり、生テキストのセクションだけ。
+    assert.deepEqual(Array.from(ui.buildSections(metadata), section => section.id), ['other']);
+});
+
+test('a Level 2 scan of the chunk-set shape produces a View Metadata badge', () => {
+    const chunkSet = STEALTH_CHUNK_SET({
+        Description: 'a cat',
+        Software: 'NovelAI',
+        Comment: NOVELAI,
+    });
+    const { context, png } = stealthImage({ payload: chunkSet });
+    const metadata = context.scanPngMetadataBuffer(exactArrayBuffer(png), {
+        debugAllDetections: true,
+        salvage: true,
+    }).metadata || {};
+    assert.equal(Object.keys(metadata).some(key => key.startsWith('Stealth PNG Info')), true);
+    assert.equal(MetadataClassifier.hasDisplaySignal(metadata), true);
+    assert.equal(badgeLabel(metadata), 'View Metadata');
+});
+
+test('other JSON shapes are left to their existing paths', () => {
+    // グラフ（値がオブジェクト）はチャンク集合ではない。
+    assert.equal(MetadataClassifier.hasDisplaySignal({ 'Stealth PNG Info (Alpha)': COMFY }), true);
+    const ui = loadUi();
+    assert.equal(ui.detectGenerator({ 'Stealth PNG Info (Alpha)': COMFY }), 'ComfyUI');
+    // 展開は 1 段まで（集合の中にもう 1 段あっても追わない）。
+    const nested = STEALTH_CHUNK_SET({ Comment: STEALTH_CHUNK_SET({ Comment: NOVELAI }) });
+    assert.equal(MetadataClassifier.hasDisplaySignal({ 'Stealth PNG Info (Alpha)': nested }), false);
+});

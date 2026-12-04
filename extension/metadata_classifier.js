@@ -326,6 +326,22 @@
     }
 
     /**
+     * テキストチャンク集合の形か（値がすべて文字列の JSON オブジェクト）。
+     * NovelAI の PNG はチャンク集合をまとめて JSON にした形で Stealth に埋まる
+     * ことがある。中身の解釈は 1 段だけ展開して既存の規則に任せる。
+     * @param {*} value
+     * @returns {Object|null}
+     */
+    function chunkSetOf(value) {
+        const parsed = parseStructured(value);
+        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
+        const entries = Object.entries(parsed);
+        if (entries.length === 0) return null;
+        if (!entries.every(entry => typeof entry[1] === 'string')) return null;
+        return parsed;
+    }
+
+    /**
      * 散文が生成記録の様式に一致するか（REQ-G5 / D3）。
      * 言語や文面のブラックリストは作らない。既知の生成様式に当たるかだけを見る。
      * @param {*} value
@@ -417,9 +433,13 @@
             if (/·\s*(?:partial|undecodable)\b/i.test(rawKey)) {
                 return entry(CATEGORY.PROVENANCE, 'stealth-payload-unreadable');
             }
-            return hasGenerationText(value)
-                ? entry(CATEGORY.GENERATION, 'stealth-payload')
-                : entry(CATEGORY.PROVENANCE, 'stealth-payload-uninterpreted');
+            if (hasGenerationText(value)) return entry(CATEGORY.GENERATION, 'stealth-payload');
+            // テキストチャンク集合の形なら、1 段展開した中身で判定する。
+            const chunkSet = chunkSetOf(value);
+            if (chunkSet && Object.values(chunkSet).some(text => hasGenerationText(text))) {
+                return entry(CATEGORY.GENERATION, 'stealth-payload-chunk-set');
+            }
+            return entry(CATEGORY.PROVENANCE, 'stealth-payload-uninterpreted');
         }
 
         // REQ-G3: Software is provenance, never a generation signal.

@@ -189,6 +189,46 @@ function stealthPayloadText(metadata) {
 }
 
 /**
+ * Stealth ペイロードがテキストチャンク集合（値がすべて文字列の JSON
+ * オブジェクト）なら、1 段だけ展開して返す。
+ *
+ * NovelAI の PNG はチャンク集合をまとめて JSON にした形で Stealth に埋まる
+ * ことがある。展開後は各値が通常のテキストチャンクと同じ解釈経路へ流れる。
+ * @param {Object|null} metadata
+ * @returns {Object|null} 展開した集合。形が違えば null
+ */
+function stealthChunkSet(metadata) {
+    if (!metadata || typeof metadata !== 'object') return null;
+    const payload = stealthPayloadText(metadata);
+    if (!payload) return null;
+    let parsed;
+    try {
+        parsed = JSON.parse(payload);
+    } catch (error) {
+        return null;
+    }
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
+    const entries = Object.entries(parsed);
+    if (entries.length === 0) return null;
+    // 値がすべて文字列のときだけ「テキストチャンク集合」とみなす
+    // （グラフや記録そのものの JSON は従来どおり別の経路で解釈する）。
+    if (!entries.every(entry => typeof entry[1] === 'string')) return null;
+    // 展開して生成記録が得られる場合だけ解釈する。来歴だけの集合は
+    // 従来どおり解釈不能（生テキスト）として扱う。
+    const classifier = metadataClassifier();
+    const isRecord = typeof classifier?.hasGenerationText === 'function'
+        ? entries.some(entry => {
+            try {
+                return classifier.hasGenerationText(entry[1]) === true;
+            } catch (error) {
+                return false;
+            }
+        })
+        : false;
+    return isRecord ? parsed : null;
+}
+
+/**
  * Stealth の完全な記録を `parameters` と同じ担体として見せる。
  *
  * 画素 LSB の Stealth は他の担体と同じ生成記録なので、A1111 形式の本文も、
@@ -228,7 +268,10 @@ function isInterpretableStealthPayload(text) {
     return /^[{[]/.test(value);
 }
 
-function detectGenerator(metadata) {
+function detectGenerator(metadata, allowChunkSet = true) {
+    // チャンク集合の形なら、展開した集合を通常のテキストチャンクとして読む。
+    const chunkSet = allowChunkSet ? stealthChunkSet(metadata) : null;
+    if (chunkSet) return detectGenerator(chunkSet, false);
     const source = withStealthCarrier(metadata);
 
     if (source.generator === 'ComfyUI') return 'ComfyUI';
@@ -974,7 +1017,10 @@ function metadataRoute(source, generatorName) {
  * @param {Object|null} metadata - 生のメタデータ
  * @returns {Array<Object>} - 表示セクション
  */
-function buildSectionsInternal(metadata) {
+function buildSectionsInternal(metadata, allowChunkSet = true) {
+    // チャンク集合の形なら、1 段だけ展開して各値を通常の担体として解釈する。
+    const chunkSet = allowChunkSet ? stealthChunkSet(metadata) : null;
+    if (chunkSet) return buildSectionsInternal(chunkSet, false);
     // 完全復号できた Stealth は `parameters` と同じ担体として解釈する。
     const base = metadata && typeof metadata === 'object' ? metadata : {};
     const originalParameters = typeof base.parameters === 'string' ? base.parameters.trim() : '';
