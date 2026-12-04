@@ -269,3 +269,86 @@ test('a refreshed badge reuses the same element instead of being replaced', asyn
     assert.equal(firstBadge._metadata.parameters, 'second');
     assert.equal(firstBadge._listenerCount, listenersBefore, 'listeners are not duplicated');
 });
+
+/* --------------------------------------- クリックを奪わない・失敗を黙らせない */
+
+test('the analyzing badge never swallows a click meant for the result badge', () => {
+    const css = fs.readFileSync(path.join(extensionDir, 'styles.css'), 'utf8');
+    // 解析中バッジは情報表示だけ。pointer-events を切らないと、同じ位置に
+    // 重なった「View Metadata」のクリックを奪ってしまう。
+    assert.match(css, /\.ai-meta-badge\.ai-meta-badge-analyzing \{\s*pointer-events: none;\s*\}/);
+});
+
+test('applying a result badge clears the analyzing badge for that element', () => {
+    assert.match(badgeSource, /if \(typeof clearImageAnalyzingBadge === 'function'\) clearImageAnalyzingBadge\(el\);/);
+    // 画像経路と要素経路の両方で片付ける。
+    const calls = badgeSource.match(/clearImageAnalyzingBadge\(el\)/g) || [];
+    assert.equal(calls.length >= 2, true, 'both badge paths clear it');
+});
+
+test('a failed click reports the error instead of doing nothing visible', () => {
+    const context = {
+        console,
+        setTimeout,
+        clearTimeout,
+        Map,
+        Set,
+        WeakMap,
+        Promise,
+        JSON,
+        Object,
+        Array,
+        String,
+        Number,
+        Boolean,
+        RegExp,
+        Error,
+        Date,
+        MutationObserver: class { observe() {} disconnect() {} takeRecords() { return []; } },
+        IntersectionObserver: class { observe() {} disconnect() {} },
+        ResizeObserver: class { observe() {} unobserve() {} disconnect() {} },
+        chrome: {
+            runtime: { onMessage: { addListener: () => {} }, sendMessage: () => {}, lastError: null },
+            storage: { local: { get: () => {}, set: () => {} }, sync: { get: () => {}, set: () => {} }, onChanged: { addListener: () => {} } },
+        },
+        document: {
+            body: { appendChild() {}, removeChild() {} },
+            addEventListener: () => {},
+            removeEventListener: () => {},
+            createElement: () => ({ classList: { add() {}, remove() {}, toggle() {}, contains: () => false }, style: {}, dataset: {}, setAttribute() {}, addEventListener() {}, appendChild() {} }),
+            documentElement: { style: {} },
+        },
+        navigator: { userAgent: 'node' },
+        location: { hostname: 'example.test', href: 'https://example.test/' },
+    };
+    context.window = context;
+    vm.createContext(context);
+    vm.runInContext(badgeSource, context, { filename: 'badge_controller.js' });
+
+    context.ensureLazyUiModule = async () => ({ success: true });
+    context.createModal = async () => { throw new Error('section build failed'); };
+    const notifications = [];
+    context.showErrorNotification = message => notifications.push(message);
+
+    const listeners = {};
+    const badge = {
+        _metadata: { parameters: 'steps: 20' },
+        _originalUrl: 'https://example.test/a.png',
+        _mediaType: 'image',
+        _postId: '',
+        addEventListener: (type, handler) => { listeners[type] = handler; },
+    };
+    context.attachBadgeClickHandler(badge);
+    return listeners.click({ preventDefault() {}, stopPropagation() {} })
+        .then(() => new Promise(resolve => setTimeout(resolve, 10)))
+        .then(() => {
+            assert.equal(notifications.length, 1, 'the user is told the window could not open');
+            assert.equal(badge._modalCreationInFlight, false, 'the guard is released');
+        });
+});
+
+test('the modal still opens when a section cannot be built', () => {
+    assert.match(uiSource, /let sectionModel = \[\];\s*try \{\s*sectionModel = buildSections\(metadata\);\s*\} catch \(error\) \{\s*sectionModel = \[\];\s*\}/);
+    assert.match(uiSource, /let gridRows = \[\];\s*try \{\s*gridRows = buildGrid\(metadata\);\s*\} catch \(error\) \{\s*gridRows = \[\];\s*\}/);
+    assert.match(uiSource, /let generatorName = '';\s*try \{\s*generatorName = attributionLabel\(metadata \|\| \{\}\);\s*\} catch \(error\) \{\s*generatorName = '';\s*\}/);
+});

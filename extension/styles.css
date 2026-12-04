@@ -25,6 +25,14 @@
   opacity: 1;
 }
 
+/*
+ * 解析中バッジは情報表示だけ。クリックを奪うと、同じ位置に出ている
+ * 「View Metadata」を押せなくなるため、ポインタを素通しさせる。
+ */
+.ai-meta-badge.ai-meta-badge-analyzing {
+  pointer-events: none;
+}
+
 @keyframes fadeIn {
   from {
     opacity: 0;

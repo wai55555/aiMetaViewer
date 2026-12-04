@@ -2533,9 +2533,25 @@ async function createModal(metadata, imageUrl = null, options = {}) {
         loadedSectionStates = {};
     }
 
-    const sectionModel = buildSections(metadata);
-    const gridRows = buildGrid(metadata);
-    const generatorName = attributionLabel(metadata || {});
+    // 記録の形が想定外でも、モーダル自体は必ず開く（ボタンが無反応になるのを防ぐ）。
+    let sectionModel = [];
+    try {
+        sectionModel = buildSections(metadata);
+    } catch (error) {
+        sectionModel = [];
+    }
+    let gridRows = [];
+    try {
+        gridRows = buildGrid(metadata);
+    } catch (error) {
+        gridRows = [];
+    }
+    let generatorName = '';
+    try {
+        generatorName = attributionLabel(metadata || {});
+    } catch (error) {
+        generatorName = '';
+    }
     const modalSettings = window.settings && typeof window.settings === 'object'
         ? window.settings
         : {};

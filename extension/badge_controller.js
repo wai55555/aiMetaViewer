@@ -461,8 +461,15 @@ function attachBadgeClickHandler(badge) {
             }); // ui.js
             if (document.body) document.body.appendChild(modal);
         } catch (error) {
+            // 何も起きないと原因が分からないので、詳細を残して短く知らせる。
             if (typeof debugLog === 'function') {
-                debugLog('[AI Meta Viewer] Failed to create metadata modal.');
+                debugLog('[AI Meta Viewer] Failed to create metadata modal.', {
+                    name: typeof error?.name === 'string' ? error.name : 'Error',
+                    message: typeof error?.message === 'string' ? error.message.slice(0, 200) : '',
+                });
+            }
+            if (typeof window.showErrorNotification === 'function') {
+                try { window.showErrorNotification('Could not open the metadata window.'); } catch (_) { /* ignore */ }
             }
         } finally {
             clearTimeout(creationWatchdog);
@@ -750,9 +757,13 @@ function applyMetadataResultToBadge(el, response, options = {}) {
         const metadata = response && response.metadata;
         if (options?.kind === 'image') {
             addBadgeToImage(el, metadata, originalUrl, { fullFetch });
+            if (typeof clearImageAnalyzingBadge === 'function') clearImageAnalyzingBadge(el);
             return { state, added: true, fullFetch };
         }
         const added = addBadgeToElement(el, metadata, originalUrl, { mediaType, fullFetch }) === true;
+        // 結果のバッジを出したら、同じ位置に残っている解析中バッジは片付ける
+        // （残すとクリックを奪い、押しても何も起きないように見える）。
+        if (typeof clearImageAnalyzingBadge === 'function') clearImageAnalyzingBadge(el);
         return { state, added, fullFetch };
     }
     if (state === 'confirmed-empty') {
