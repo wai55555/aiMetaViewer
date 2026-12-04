@@ -215,7 +215,29 @@ function stealthInterpretedKey(metadata) {
     if (existing) return '';
     const entry = stealthPayloadEntry(source);
     if (!entry) return '';
-    return isInterpretableStealthPayload(entry.text) ? entry.key : '';
+    return isStealthDisplaySource(source, entry.text) ? entry.key : '';
+}
+
+/**
+ * 表示されるセクションが Stealth の本文から組まれるか。
+ *
+ * 担体の優先順を実際の経路に合わせて判定する。A1111 本文（非 JSON）は
+ * `parameters` 担体として最初に読まれ、グラフは ComfyUI 経路へ回るので
+ * Stealth 由来になる。一方、記録形の JSON は NovelAI／記述の経路に入り、
+ * そこでは `Comment` が `parameters` より、正文が `Description` より優先される
+ * ため、それらがある画像では表示はテキストチャンク由来になる。
+ * @param {Object} source
+ * @param {string} payload
+ * @returns {boolean}
+ */
+function isStealthDisplaySource(source, payload) {
+    if (!isInterpretableStealthPayload(payload)) return false;
+    const structured = /^[{[]/.test(String(payload).trim());
+    if (!structured) return true;
+    if (looksLikeGraphPayload(payload)) return true;
+    const hasChunkCarrier = (typeof source.Comment === 'string' && source.Comment.trim() !== '') ||
+        (typeof source.Description === 'string' && source.Description.trim() !== '');
+    return !hasChunkCarrier;
 }
 
 /**
@@ -1396,7 +1418,7 @@ function buildSections(metadata) {
             'settings',
             false,
             `The metadata above was decoded from the PNG pixel LSBs (${stealthKey}). `
-            + 'The text chunks do not carry this record.',
+            + 'It is not taken from the text chunks of the image.',
             { editable: false, highlight: true }
         ));
     }

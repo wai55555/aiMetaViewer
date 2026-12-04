@@ -390,3 +390,24 @@ test('the modal header carries a stealth marker only for stealth records', () =>
     const css = fs.readFileSync(path.join(REPO, 'extension/ui.css'), 'utf8');
     assert.match(css, /\.ai-meta-stealth-chip \{/);
 });
+
+test('the stealth marker follows the source the modal actually displays', () => {
+    const ui = loadUi();
+    const marked = metadata => ui.buildSections(metadata).some(section => section.id === 'stealthOrigin');
+    // 見出しのチップも同じ判定を使う（同じ担体名で出る）。
+    assert.match(uiSource, /const stealthKeyForTitle = stealthInterpretedKey\(metadata\);/);
+
+    // 記録形の JSON でも、Comment／Description が表示に使われるなら Stealth 由来ではない。
+    assert.equal(marked({ Comment: NOVELAI, 'Stealth PNG Info (Alpha)': NOVELAI }), false);
+    assert.equal(marked({ Description: 'desc text', 'Stealth PNG Info (Alpha)': NOVELAI }), false);
+
+    // Stealth だけで記録を組む場合は従来どおり。
+    assert.equal(marked({ 'Stealth PNG Info (Alpha)': NOVELAI }), true);
+
+    // A1111 本文は parameters 担体として最初に読まれるので Stealth 由来。
+    assert.equal(marked({ Comment: 'edited online', 'Stealth PNG Info (Alpha)': A1111 }), true);
+    // グラフは ComfyUI 経路へ回るので Stealth 由来。
+    assert.equal(marked({ Comment: 'edited online', 'Stealth PNG Info (Alpha)': COMFY }), true);
+    // チャンク集合の表示は変わらない。
+    assert.equal(marked({ 'Stealth PNG Info (Alpha)': STEALTH_CHUNK_SET({ Comment: NOVELAI }) }), true);
+});
