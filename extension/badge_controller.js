@@ -175,8 +175,51 @@ function applyFullFetchBadgeMark(badge) {
     }
 }
 
+/**
+ * 通常の表示ゲートでも出るメタデータか（生成／workflow シグナルがあるか）。
+ * @param {Object} metadata
+ * @returns {boolean}
+ */
+function hasNormalDisplaySignal(metadata) {
+    if (!metadata || typeof metadata !== 'object') return false;
+    // デバッグ時だけ付く検出の生ログは「通常の表示根拠」ではない。これを
+    // 数えると分類器が常に真を返し、抑止される結果まで通常表示になる。
+    const probe = { ...metadata };
+    delete probe.__debugDetection;
+    const classifier = typeof MetadataClassifier !== 'undefined'
+        ? MetadataClassifier
+        : window.MetadataClassifier;
+    if (classifier && typeof classifier.hasDisplaySignal === 'function') {
+        try {
+            return classifier.hasDisplaySignal(probe) === true;
+        } catch (error) {
+            return false;
+        }
+    }
+    return Object.keys(probe).length > 0;
+}
+
+/**
+ * デバッグモードのバッジ表示。
+ *
+ * Level 2（強制フル取得）では取得方法が変わるだけで、表示の可否は通常と同じ
+ * 判定にしたいので、通常のゲートでも出る結果は「View Metadata」のままにする
+ * （強制取得したことは背景色で分かる）。通常なら抑止される結果だけ DEBUG に
+ * する。Level 1（全検知）は従来どおりすべて DEBUG。
+ * @param {HTMLElement} badge
+ */
 function applyDebugBadgeLabel(badge) {
-    if (window.settings?.debugAllDetections !== true && window.settings?.debugForceFullFetch !== true) return;
+    const debugAllDetections = window.settings?.debugAllDetections === true;
+    const fullFetchMode = window.settings?.debugForceFullFetch === true;
+    if (!debugAllDetections && !fullFetchMode) return;
+    const fullFetch = badge && badge._fullFetch === true;
+    if (fullFetchMode && !debugAllDetections && fullFetch && hasNormalDisplaySignal(badge._metadata)) {
+        badge.textContent = 'View Metadata';
+        badge.title = 'Click to view image metadata';
+        if (badge.dataset && typeof badge.dataset === 'object') delete badge.dataset.debug;
+        else if (typeof badge.removeAttribute === 'function') badge.removeAttribute('data-debug');
+        return;
+    }
     badge.textContent = 'DEBUG';
     badge.title = 'Debug: all detections';
     badge.dataset.debug = 'true';

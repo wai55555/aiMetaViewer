@@ -23,7 +23,9 @@ Level 2 は「取得の仕方を変える」だけでなく、**通常より明�
 有効にしないこと。
 
 - **毎回フル取得**: Range を使わないため、形式ごとの head budget（JPEG / AVIF / WebP / Safetensors）
-  ではなく本体を取得する。ただし無制限ではなく `FULL_FETCH_SIZE_LIMIT`（2MiB）で打ち切り、
+  ではなく本体を取得する。PNG は本体を stream のまま scanner へ渡すので 2MiB の上限は無い
+  （同時実行の予算 64MiB・展開上限 512MiB の範囲で、5MB 程度の PNG はそのまま解析できる）。
+  PNG 以外で形式が分からない応答は `FULL_FETCH_SIZE_LIMIT`（2MiB）で打ち切り、
   WebP の深走査にも上限がある。ページ内の画像枚数 × 取得量の通信が発生する。
 - **キャッシュを使わない**: `debugAllDetections` と同じく永続キャッシュを bypass するため、
   同じ画像を再訪しても再取得・再走査になる（`PersistentLRUCache.get/set` が debug 中は無効）。

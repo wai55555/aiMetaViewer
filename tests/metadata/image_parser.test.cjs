@@ -538,3 +538,36 @@ test('the WebP stream scanner decides at the VP8X animation flag', () => {
     assert.equal(stillSnapshot.webpAnimated, false);
     assert.equal(stillSnapshot.bytesRead, stillWebp.length, 'the still image is read to the end');
 });
+
+test('a PNG larger than 2MiB is scanned instead of being size-rejected', () => {
+    const context = parserContext();
+    const helpers = require('./phase3_helpers.cjs');
+    // 圧縮が効きにくい決定的な擬似乱数で、2MiB を超える PNG を作る。
+    const width = 1024;
+    const height = 1280; // RGBA で約 5.2MiB
+    const rowBytes = width * 4;
+    const raw = Buffer.alloc(height * (rowBytes + 1));
+    let seed = 987654321;
+    for (let y = 0; y < height; y += 1) {
+        raw[y * (rowBytes + 1)] = 0;
+        for (let index = 0; index < rowBytes; index += 1) {
+            seed = (seed * 1103515245 + 12345) & 0x7fffffff;
+            raw[y * (rowBytes + 1) + 1 + index] = seed >>> 16;
+        }
+    }
+    const png = helpers.makePng(context, {
+        width,
+        height,
+        colorType: 6,
+        // 無圧縮（stored）で 5MiB 超の IDAT を作る（圧縮率に左右されない）。
+        idat: zlib.deflateSync(raw, { level: 0 }),
+        beforeIdat: [helpers.textChunk(context, 'parameters', 'a prompt\nSteps: 20, Sampler: Euler a')],
+    });
+    assert.ok(png.length > 2 * 1024 * 1024, `fixture is ${png.length} bytes`);
+
+    // 2MiB は「形式が分からない応答」の上限。PNG は stream のまま scanner へ渡す
+    // ので、この大きさでも通常どおり解析できる。
+    const result = context.scanPngMetadataBuffer(helpers.exactArrayBuffer(png), {});
+    assert.equal(result.status, 'normal');
+    assert.equal(String(result.metadata.parameters).includes('Steps: 20'), true);
+});

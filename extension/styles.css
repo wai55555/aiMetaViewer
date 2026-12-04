@@ -48,6 +48,17 @@
   background-color: rgba(109, 40, 217, 0.95);
 }
 
+/* デバッグでしか出ない検知（通常なら抑止される結果）。Level 2 のフル取得
+ * （紫）とは別の色にして、「通常の表示対象か」がひと目で分かるようにする。 */
+.ai-meta-badge[data-debug="true"] {
+  background-color: rgba(234, 88, 12, 0.85);
+  color: #fff;
+}
+
+.ai-meta-badge[data-debug="true"]:hover {
+  background-color: rgba(194, 65, 12, 0.95);
+}
+
 .ai-meta-badge:hover {
   background-color: rgba(0, 0, 0, 0.9);
   transform: scale(1.05);

@@ -19,6 +19,7 @@ const vm = require('node:vm');
 
 const REPO = path.resolve(__dirname, '../..');
 const badgeSource = fs.readFileSync(path.join(REPO, 'extension/badge_controller.js'), 'utf8');
+const MetadataClassifier = require('../../extension/metadata_classifier.js');
 const uiSource = fs.readFileSync(path.join(REPO, 'extension/ui.js'), 'utf8');
 
 function fakeClassList() {
@@ -82,6 +83,7 @@ function loadBadgeController() {
             }),
             documentElement: { style: {} },
         },
+        MetadataClassifier,
         navigator: { userAgent: 'node' },
         location: { hostname: 'example.test' },
     };
@@ -229,4 +231,54 @@ test('a Level 2 badge is marked so its colour differs from a normal detection', 
     // 色は CSS 側で当てる（Level 2 のバッジだけ背景色を変える）。
     const styles = fs.readFileSync(path.join(REPO, 'extension/styles.css'), 'utf8');
     assert.match(styles, /\.ai-meta-badge\[data-full-fetch="true"\]\s*\{[^}]*background-color:/);
+});
+
+test('Level 2 keeps the normal badge label for results the gate would show', () => {
+    const { context } = loadBadgeController();
+    const debugInfo = { enabled: true, carriers: [] };
+    // Level 2（全検知は無効）で、通常なら表示されるメタデータ。
+    context.settings = { debugAllDetections: false, debugForceFullFetch: true };
+    const displayable = context.createBadgeElement(
+        { parameters: 'a prompt\nSteps: 20, Sampler: Euler a', __debugDetection: debugInfo },
+        'https://example.test/a.png',
+        'image',
+        '',
+        true
+    );
+    assert.equal(displayable.textContent, 'View Metadata', 'a normally displayable result keeps the normal label');
+    assert.equal(displayable.dataset.debug, undefined);
+    assert.equal(displayable.dataset.fullFetch, 'true', 'the full fetch is still marked by colour');
+
+    // 通常なら抑止される結果（表示シグナルなし）は DEBUG のまま。
+    // デバッグ時は __debugDetection が付くが、それは表示の根拠に数えない。
+    const suppressed = context.createBadgeElement(
+        { Software: 'GIMP', __debugDetection: debugInfo },
+        'https://example.test/b.png',
+        'image',
+        '',
+        true
+    );
+    assert.equal(suppressed.textContent, 'DEBUG');
+    assert.equal(suppressed.dataset.debug, 'true');
+
+    // Level 1（全検知）は従来どおりすべて DEBUG。
+    context.settings = { debugAllDetections: true, debugForceFullFetch: false };
+    const level1 = context.createBadgeElement(
+        { parameters: 'a prompt\nSteps: 20', __debugDetection: debugInfo },
+        'https://example.test/c.png',
+        'image',
+        '',
+        false
+    );
+    assert.equal(level1.textContent, 'DEBUG');
+
+    // 通常モードでは何も変えない。
+    context.settings = { debugAllDetections: false, debugForceFullFetch: false };
+    const normal = context.createBadgeElement({ parameters: 'a prompt\nSteps: 20' }, 'https://example.test/d.png');
+    assert.equal(normal.textContent, 'View Metadata');
+    assert.equal(normal.dataset.debug, undefined);
+
+    // デバッグ専用のバッジは色でも区別する。
+    const styles = fs.readFileSync(path.join(REPO, 'extension/styles.css'), 'utf8');
+    assert.match(styles, /\.ai-meta-badge\[data-debug="true"\]\s*\{[^}]*background-color:/);
 });
