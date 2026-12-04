@@ -254,7 +254,10 @@ test('the extension exposes and wires the re-analysis hook', () => {
     assert.match(contentSource, /function reanalyzeElement\(element\)/);
     assert.match(contentSource, /window\.__aiMetaViewerReanalyze = reanalyzeElement;/);
     assert.match(contentSource, /viewportAnalysisQueue\.enqueue\(element\);/);
-    assert.match(contentSource, /window\.observeVideoCandidate\(element\)/);
+    // 動画候補の引き渡しは継ぎ目を通る（ui.js 未読込でも空振りしない）。
+    assert.match(contentSource, /videoCandidateSeam\.request\(element\)/);
+    assert.match(contentSource, /videoCandidateSeam\.markStarted\(\)/);
+    assert.match(contentSource, /observeCandidate: element => \{\n\s*const observe = window\.observeVideoCandidate;/);
     // 解析中に原本が確定したケースを取りこぼさない（already-running で捨てられる）。
     assert.match(contentSource, /afterRunCallbacks: new Map\(\)/);
     assert.match(contentSource, /viewportAnalysisQueue\.afterRunCallbacks\.set\(element, \[run\]\)/);
