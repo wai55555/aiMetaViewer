@@ -21,6 +21,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
 const zlib = require('node:zlib');
+const vm = require('node:vm');
 
 const {
     loadScannerContext,
@@ -269,4 +270,103 @@ test('the salvage path leaves the IDAT row validation running', () => {
     const salvageBranch = scannerSource.slice(startIndex, endIndex);
     // 打ち切ると finishIdat の行数検証が「IHDR と一致しない」で落ちる。
     assert.doesNotMatch(salvageBranch, /rowAssembler\.stopped\s*=\s*true/, 'row validation continues after salvage');
+});
+
+test('salvage stops inflating once the output limit is reached', () => {
+    const context = loadScannerContext();
+    // 圧縮後 30KiB が 32MiB に膨らむペイロード。宣言長は画素に収まる長さにする。
+    const bomb = zlib.gzipSync(Buffer.alloc(32 * 1024 * 1024, 0x41), { level: 9 });
+    const png = stealthPng(context, {
+        payload: bomb.subarray(0, 30000),
+        signature: 'stealth_pngcomp',
+        width: 512,
+        height: 512,
+    });
+    const perInflate = [];
+    const pako = context.pako;
+    const OriginalInflate = pako.Inflate;
+    pako.Inflate = function PatchedInflate(options) {
+        const inflator = new OriginalInflate(options);
+        // 実装は構築後に onData を差し替えるため、代入時に包む。
+        let handler = null;
+        let inflated = 0;
+        perInflate.push(() => inflated);
+        Object.defineProperty(inflator, 'onData', {
+            configurable: true,
+            get: () => handler,
+            set: (fn) => {
+                handler = function counted(chunk) {
+                    inflated += chunk.length;
+                    return fn.call(this, chunk);
+                };
+            },
+        });
+        return inflator;
+    };
+    let result;
+    try {
+        result = context.scanPngMetadataBuffer(exactArrayBuffer(png), { forceStealth: true, salvage: true });
+    } finally {
+        pako.Inflate = OriginalInflate;
+    }
+    assert.equal(result.status, 'resource-limit');
+    const inflated = perInflate.map(read => read());
+    assert.equal(inflated.length > 0, true, 'the payload was inflated');
+    // 上限（8MiB）に達した時点で止まる。止めないと 1 回の展開で 32MiB になる。
+    const limit = 8 * 1024 * 1024;
+    assert.equal(
+        Math.max(...inflated) <= limit + 128 * 1024,
+        true,
+        `inflated bytes per attempt: ${inflated.join(', ')}`
+    );
+});
+
+test('the cache keeps the normal metadata when a forced scan only salvages', () => {
+    // 強制走査（Check Stealth）で部分復号・復号不能になっても、既存の
+    // parameters / workflow を空で上書きしない。
+    const start = backgroundSource.indexOf('function preservedSalvageMetadata(');
+    assert.ok(start > 0, 'the helper is present');
+    let depth = 0;
+    let end = -1;
+    for (let index = backgroundSource.indexOf('{', start); index < backgroundSource.length; index += 1) {
+        if (backgroundSource[index] === '{') depth += 1;
+        else if (backgroundSource[index] === '}') {
+            depth -= 1;
+            if (depth === 0) { end = index + 1; break; }
+        }
+    }
+    assert.ok(end > start, 'the helper is closed');
+    const context = { Object };
+    vm.createContext(context);
+    vm.runInContext(
+        `${backgroundSource.slice(start, end)}\nglobalThis.__preserve = preservedSalvageMetadata;`,
+        context
+    );
+    const cached = { parameters: 'a prompt\nSteps: 20', Software: 'NovelAI' };
+    assert.deepEqual({ ...context.__preserve(cached, {}) }, cached);
+    // キャッシュが空なら、今回の走査で読めた通常メタデータを残す。
+    assert.deepEqual({ ...context.__preserve(undefined, { parameters: 'from scan' }) }, { parameters: 'from scan' });
+    assert.deepEqual({ ...context.__preserve(null, null) }, {});
+    // 走査結果の stealth キーを既存メタデータへ混ぜない。
+    const scanned = { 'Stealth PNG Info (Alpha)': 'x' };
+    assert.deepEqual({ ...context.__preserve(cached, scanned) }, cached);
+});
+
+test('a split-IDAT scan returns both the normal metadata and the salvaged state', () => {
+    const context = loadScannerContext();
+    const png = salvagePngWithSplitIdat(context);
+    // parameters を持つ正常な PNG に、壊れたペイロードを載せた形にする。
+    const withParameters = Buffer.concat([
+        png.subarray(0, png.length - 12), // IEND を落とす
+        pngChunk(context, 'tEXt', Buffer.concat([
+            Buffer.from('parameters', 'latin1'),
+            Buffer.from([0]),
+            Buffer.from('a fox\nSteps: 20, Sampler: Euler a', 'latin1'),
+        ])),
+        pngChunk(context, 'IEND', Buffer.alloc(0)),
+    ]);
+    const result = context.scanPngMetadataBuffer(exactArrayBuffer(withParameters), { forceStealth: true, salvage: true });
+    assert.notEqual(result.status, 'invalid', 'the scan is not a structural error');
+    assert.equal(String(result.metadata.parameters).includes('Steps: 20'), true, 'the normal metadata survives');
+    assert.equal(result.stealth.state, 'undecodable');
 });

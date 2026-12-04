@@ -188,6 +188,42 @@ test('a non-PNG body larger than 2MiB fits inside the Level 2 fetch cap', () => 
     assert.ok(padded.length > budgets.fullFetchSizeLimit(false));
 });
 
+test('every acquisition budget call passes the Level 2 flag through', () => {
+    // 上限の値を比べるだけでは、呼び出し側がフラグを落として 2MiB で打ち切る
+    // 回帰を見逃す。取得経路の呼び出しがフラグを渡していることを固定する。
+    const callSites = (name) => {
+        const sites = [];
+        let index = backgroundSource.indexOf(`${name}(`);
+        while (index >= 0) {
+            const slice = backgroundSource.slice(index, index + 240);
+            const end = slice.indexOf(')');
+            sites.push(slice.slice(0, end + 1));
+            index = backgroundSource.indexOf(`${name}(`, index + name.length + 1);
+        }
+        return sites.filter(site => !/options = \{\}|function /.test(site));
+    };
+    const headBudget = callSites('getMetadataHeadBudget');
+    assert.equal(headBudget.length > 0, true, 'head budget calls exist');
+    for (const call of headBudget) {
+        assert.match(call, /fullFetch/, `flag missing: ${call.replace(/\s+/g, ' ')}`);
+    }
+    const sizeLimit = callSites('fullFetchSizeLimit');
+    assert.equal(sizeLimit.length > 0, true, 'size limit calls exist');
+    for (const call of sizeLimit) {
+        assert.match(call, /fullFetchSizeLimit\((?:debugForceFullFetch|true|fullFetch)\)/, `flag missing: ${call}`);
+    }
+});
+
+test('the Level 2 request path gates the non-PNG full body it keeps', () => {
+    // Level 2 の非 PNG は本体を丸ごと保持するため、同時保持量を予算内に収める。
+    assert.match(backgroundSource, /const MAX_CONCURRENT_FULL_FETCH_BODIES = 1;/);
+    assert.match(backgroundSource, /const FULL_FETCH_BODY_INFLIGHT_BUDGET_BYTES = 64 \* 1024 \* 1024;/);
+    assert.match(backgroundSource, /const fullFetchBodyGate = new ConcurrencyGate\(\{[\s\S]*?budgetBytes: FULL_FETCH_BODY_INFLIGHT_BUDGET_BYTES,/);
+    assert.match(backgroundSource, /if \(entry\.debugForceFullFetch === true && !looksLikePngUrl\(imageUrl\)\) \{/);
+    assert.match(backgroundSource, /charge: fullFetchSizeLimit\(true\),/);
+    assert.match(backgroundSource, /if \(releaseFullFetchBody\) releaseFullFetchBody\(\);/);
+});
+
 /* ---------------------------------------- REQ-3: PNG trailing window */
 
 function pngWithTrailingText({ fillerBytes = 0 } = {}) {
@@ -317,4 +353,30 @@ test('the widened ranges are wired to Level 2 at every scan site', () => {
         4,
         'the fetch budgets are asked with the Level 2 flag'
     );
+});
+
+test('a declared eXIf length far beyond the input is a resource limit, not a crash', () => {
+    const context = loadScannerContext();
+    const base = makePng(context, {
+        width: 8,
+        height: 8,
+        colorType: 6,
+        idat: zlib.deflateSync(Buffer.alloc(8 * (8 * 4 + 1))),
+    });
+    // 4GiB を宣言する eXIf チャンク（実データはごく小さい）。
+    const declared = 0xfffffff0;
+    const header = Buffer.alloc(8);
+    header.writeUInt32BE(declared, 0);
+    header.write('eXIf', 4, 'latin1');
+    const bogus = Buffer.concat([header, Buffer.alloc(64, 0)]);
+    const png = Buffer.concat([base.subarray(0, base.length - 12), bogus, pngChunk(context, 'IEND', Buffer.alloc(0))]);
+
+    let result;
+    assert.doesNotThrow(() => {
+        result = context.scanPngMetadataBuffer(exactArrayBuffer(png), {
+            maxExifChunkBytes: Number.MAX_SAFE_INTEGER,
+        });
+    });
+    assert.equal(result.status, 'resource-limit');
+    assert.match(String(result.limit || ''), /MAX_EXIF_CAPTURE_BYTES/);
 });

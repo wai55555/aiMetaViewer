@@ -25,6 +25,10 @@
     const MAX_STEALTH_METADATA_BYTES = 8 * 1024 * 1024;
     const MAX_TEXT_CHUNK_BYTES = 8 * 1024 * 1024;
     const MAX_EXIF_CHUNK_PREFIX_BYTES = 64 * 1024;
+    // eXIf の取り込みバッファに確保してよい絶対上限。宣言長をそのまま確保すると、
+    // 巨大な宣言長を持つ細工 PNG で確保に失敗する。これを超える宣言は resource
+    // limit として扱い、先頭の取り込みもしない。
+    const MAX_EXIF_CAPTURE_BYTES = 16 * 1024 * 1024;
     // 走査を打ち切った上限を、結果の debug.limited で区別できる名前へ対応づける。
     const LIMIT_REASON_NAMES = Object.freeze({
         MAX_TEXT_CHUNK_BYTES: 'png-text-chunk-limit',
@@ -619,12 +623,15 @@
         let overflow = false;
         const outputParts = [];
         const inflator = new globalObject.pako.Inflate({ chunkSize });
+        // 上限を超えた時点で展開を止める。onData の例外は pako の展開ループを
+        // 抜けるので、爆弾のように出力が伸び続ける入力でもコストを払い切らない。
+        const limitError = new PngResourceLimitError('MAX_STEALTH_METADATA_BYTES', 0, offset);
         inflator.onData = (chunk) => {
             const part = chunk instanceof Uint8Array ? chunk : new Uint8Array(chunk);
             outputSize += part.length;
             if (outputSize > MAX_STEALTH_METADATA_BYTES) {
                 overflow = true;
-                return;
+                throw limitError;
             }
             outputParts.push(part.slice());
         };
@@ -632,9 +639,15 @@
             this.err = status;
             this.msg = this.strm && this.strm.msg ? this.strm.msg : '';
         };
-        const pushed = inflator.push(bytes, true);
+        let pushed = false;
+        try {
+            pushed = inflator.push(bytes, true);
+        } catch (error) {
+            if (!overflow) throw error;
+        }
         if (overflow) {
-            throw new PngResourceLimitError('MAX_STEALTH_METADATA_BYTES', outputSize, offset);
+            limitError.observed = outputSize;
+            throw limitError;
         }
         const completed = Boolean(pushed && inflator.err === 0 && inflator.ended);
         const output = new Uint8Array(outputSize);
@@ -1740,6 +1753,10 @@
                     keyword: null,
                 };
             } else if (this.currentType === CHUNK_EXIF) {
+                if (this.currentLength > MAX_EXIF_CAPTURE_BYTES) {
+                    // 確保量は宣言長ではなく上限で決める。
+                    throw new PngResourceLimitError('MAX_EXIF_CAPTURE_BYTES', this.currentLength, this.currentChunkOffset);
+                }
                 const captureBytes = Math.min(this.currentLength, this.maxExifChunkBytes);
                 if (this.currentLength > captureBytes) this.noteLimit('png-exif-prefix-limit');
                 this.currentData = new Uint8Array(captureBytes);
