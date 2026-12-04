@@ -994,6 +994,11 @@ const PNG_FULL_STREAM_INFLIGHT_BUDGET_BYTES = 64 * 1024 * 1024;
 // Content-Range の total が不明なときに仮計上するサイズ。
 const PNG_FULL_STREAM_UNKNOWN_SIZE_CHARGE_BYTES = 32 * 1024 * 1024;
 
+// Level 2 の非 PNG 全取得は本体を丸ごと保持するため、PNG の stream gate と
+// 同じ考え方で同時保持量を予算内に収める（1 本ぶんを上限として直列化する）。
+const MAX_CONCURRENT_FULL_FETCH_BODIES = 1;
+const FULL_FETCH_BODY_INFLIGHT_BUDGET_BYTES = 64 * 1024 * 1024;
+
 // 全body stream の停滞タイムアウト。
 // 経過時間ではなく read pending 時間に適用する。40MB を 5MB/s で引くと
 // 8秒かかるため、総時間タイムアウトでは正常な大容量取得を殺してしまう。
@@ -1557,6 +1562,14 @@ const metadataHeadGate = new ConcurrencyGate({
     maxConcurrent: MAX_CONCURRENT_METADATA_HEAD_FETCHES,
 });
 
+// Level 2 の非 PNG 全取得のゲート。本体を丸ごと保持するので、保持量が
+// 予算を超えないよう本数を絞る。
+const fullFetchBodyGate = new ConcurrencyGate({
+    name: 'full-fetch-body',
+    maxConcurrent: MAX_CONCURRENT_FULL_FETCH_BODIES,
+    budgetBytes: FULL_FETCH_BODY_INFLIGHT_BUDGET_BYTES,
+});
+
 // 全body stream のゲート。本数と in-flight byte 予算の両方を適用する。
 const pngFullStreamGate = new ConcurrencyGate({
     name: 'png-full-stream',
@@ -1788,6 +1801,7 @@ function requestImageMetadata(imageUrl, { tabId = null, priority = ANALYSIS_PRIO
     inFlightAnalyses.set(imageUrl, entry);
     entry.promise = (async () => {
         let release = null;
+        let releaseFullFetchBody = null;
         try {
             release = await metadataHeadGate.acquire({
                 priority: () => entry.priority,
@@ -1795,6 +1809,17 @@ function requestImageMetadata(imageUrl, { tabId = null, priority = ANALYSIS_PRIO
                 order: entry.order,
                 signal: entry.signal,
             });
+            // Level 2 の非 PNG 全取得は本体を丸ごと保持する。合計の保持量が
+            // 予算を超えないよう、この経路だけ直列化する。
+            if (entry.debugForceFullFetch === true && !looksLikePngUrl(imageUrl)) {
+                releaseFullFetchBody = await fullFetchBodyGate.acquire({
+                    priority: () => entry.priority,
+                    tabId: entry.tabId,
+                    order: entry.order,
+                    signal: entry.signal,
+                    charge: fullFetchSizeLimit(true),
+                });
+            }
             const gatedResult = applyMetadataDisplayGate(await handleFetchImageMetadata(imageUrl));
             // Level 2（強制フル取得）で解析した結果は、通常の検知と区別できるよう
             // 印を付ける（バッジの色分けに使う）。Level 2 はキャッシュを使わない
@@ -1811,6 +1836,7 @@ function requestImageMetadata(imageUrl, { tabId = null, priority = ANALYSIS_PRIO
             });
             return { success: false, error: error.message, aborted: error.name === 'AbortError' };
         } finally {
+            if (releaseFullFetchBody) releaseFullFetchBody();
             if (release) release();
             entry.settled = true;
             entry.activeRefs = 0;
@@ -1822,6 +1848,20 @@ function requestImageMetadata(imageUrl, { tabId = null, priority = ANALYSIS_PRIO
         }
     })();
     return entry.promise;
+}
+
+/**
+ * URL から PNG と分かるか。分からない場合もゲート対象側に倒す（安全側）。
+ * @param {string} imageUrl
+ * @returns {boolean}
+ */
+function looksLikePngUrl(imageUrl) {
+    try {
+        const pathname = new URL(imageUrl).pathname || '';
+        return /\.png$/i.test(pathname);
+    } catch (_) {
+        return /\.png(?:[?#]|$)/i.test(String(imageUrl || ''));
+    }
 }
 
 function requestVideoMetadata(videoUrl, { tabId = null, fullFetch = false } = {}) {
@@ -2058,6 +2098,25 @@ function applyMetadataDisplayGate(result) {
  *   cachedStateBeforeScan:(string|undefined), cache:(Object|null)}} options
  * @returns {Promise<boolean>} 書いたら true
  */
+/**
+ * 強制 stealth 走査で partial / undecodable だったときに、キャッシュへ残す
+ * メタデータを選ぶ。状態だけを覚えたい場面でも、既存の実メタデータ
+ * （parameters / workflow）を空で上書きしない。
+ * @param {Object|null} cachedBeforeScan - 走査前のキャッシュ内容
+ * @param {Object|null} scanMetadata - 今回の走査で読めた通常メタデータ
+ * @returns {Object}
+ */
+function preservedSalvageMetadata(cachedBeforeScan, scanMetadata) {
+    const fromCache = cachedBeforeScan && typeof cachedBeforeScan === 'object'
+        ? Object.entries(cachedBeforeScan)
+        : [];
+    if (fromCache.length > 0) return Object.fromEntries(fromCache);
+    const fromScan = scanMetadata && typeof scanMetadata === 'object'
+        ? Object.entries(scanMetadata)
+        : [];
+    return Object.fromEntries(fromScan);
+}
+
 async function cachePngNotFoundState(imageUrl, options = {}) {
     const { forcedStealthScan, stealthCandidate, cachedStateBeforeScan } = options;
     const cache = options.cache === undefined ? metadataCache : options.cache;
@@ -5436,7 +5495,11 @@ async function handleFetchImageMetadata(imageUrl) {
                 ? scanResult.stealth.state
                 : null;
             if (forcedStealthScan && (salvagedState === 'partial' || salvagedState === 'undecodable')) {
-                await metadataCache.set(imageUrl, {}, {
+                // 状態だけを覚えたいが、空のメタデータで上書きはしない。強制走査
+                // でも通常のメタデータ（parameters / workflow）はそのまま残し、
+                // 次回のモーダルで消えないようにする。
+                const preserved = preservedSalvageMetadata(cachedBeforeScan, scanResult.metadata);
+                await metadataCache.set(imageUrl, preserved, {
                     scannerVersion: PNG_SCANNER_CACHE_VERSION,
                     parserState: STEALTH_CANDIDATE_STATE,
                     stealthState: salvagedState,

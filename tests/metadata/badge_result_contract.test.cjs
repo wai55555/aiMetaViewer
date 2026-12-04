@@ -162,6 +162,15 @@ test('Level 2 keeps the camera paths identical (fullFetch flag is not the condit
     assert.equal(marked.textContent, 'View Metadata');
 });
 
+test('Level 2 keeps a workflow-signal-only result at View Metadata', () => {
+    const context = loadBadgeController({ debugForceFullFetch: true });
+    // 生成記録（プロンプト）ではなく workflow だけを持つ結果。
+    const badge = makeBadge({ workflow: { nodes: [{ id: 1, type: 'KSampler', widgets_values: [1, 20] }], links: [] } });
+    context.applyDebugBadgeLabel(badge);
+    assert.equal(badge.textContent, 'View Metadata');
+    assert.equal(badge.dataset.debug, undefined);
+});
+
 test('Level 2 keeps a result without a display signal at DEBUG', () => {
     const context = loadBadgeController({ debugForceFullFetch: true });
     const noSignal = makeBadge({ Software: 'some encoder' }, { fullFetch: true });
@@ -244,6 +253,11 @@ test('the shared helper removes the badge for a confirmed-empty result', () => {
     });
     assert.equal(applied.state, 'confirmed-empty');
     assert.equal(applied.added, false);
+    // 除去そのものを確認する（戻り値だけでは呼び忘れを検出できない）。
+    assert.equal(context.processedImages.get(element), undefined, 'the badge is removed from the registry');
+    const remaining = context.document.body.children.filter(node =>
+        String(node.className || '').includes('ai-meta-badge'));
+    assert.deepEqual(remaining.length, 0, 'no badge element is left on the page');
 });
 
 test('all four badge paths go through the shared helper', () => {
@@ -453,7 +467,9 @@ test('the forced MP4 path keeps the encoder-only comment', () => {
     assert.equal(normal.parserState, 'empty-confirmed');
     const forced = videoParser.extractMp4VideoMetadata(bytes, { inputComplete: true, debugAllDetections: true });
     assert.equal(forced.parserState, 'resolved');
-    assert.ok(Object.keys(forced).length > 0);
+    // 値まで固定する（欠落・切り詰め・別キーへの移動を検出できるように）。
+    assert.equal(forced.Description, 'Lavf58.45.100');
+    assert.deepEqual(Object.keys(forced), ['Description']);
 });
 
 test('the widened caps are honoured and stay opt-in', async () => {
@@ -467,12 +483,15 @@ test('the widened caps are honoured and stay opt-in', async () => {
     // 通常の上限（8MiB）を超えるサイズは、Level 2 の上限を渡したときだけ読める。
     const big = Buffer.concat([bytes, Buffer.alloc(9 * 1024 * 1024)]);
     assert.equal(videoParser.extractWebmVideoMetadata(big, { inputComplete: true }).parserState, 'resource-limit');
-    assert.notEqual(
+    // Level 2 の上限を渡すと予算では止まらない（末尾の詰め物は EBML として
+    // 不正なので unresolved になる）。state まで固定して、パースが壊れて
+    // 別の状態になる回帰も検出する。
+    assert.equal(
         videoParser.extractWebmVideoMetadata(big, {
             inputComplete: true,
             maxBytesCap: 64 * 1024 * 1024,
         }).parserState,
-        'resource-limit'
+        'unresolved'
     );
     // タグ単体の上限も同じ（未指定なら従来の 4MiB）。
     const tags = webmTags('ENCODER', 'Lavf58.45.100');
@@ -495,4 +514,38 @@ test('the background video request carries the Level 2 setting and marks the res
     // 取り消しも同じモードのキーを先に見る（同じ URL でも別エントリ）。
     assert.match(backgroundSource, /cancelVideoMetadata\(request\.videoUrl, \{\s*fullFetch: settings\?\.debugForceFullFetch === true,/);
     assert.match(backgroundSource, /if \(entry\.fullFetch === true && result && typeof result === 'object'\) \{\s*result\.fullFetch = true;/);
+});
+
+test('cancelling a Level 2 video fetch does not touch the normal entry', () => {
+    // 開始時と同じキーで対象を探す（同じ URL でも Level 2 は別エントリ）。
+    const cacheUrlSource = backgroundSource.slice(
+        backgroundSource.indexOf('function videoMetadataCacheUrl('),
+        backgroundSource.indexOf('function cancelVideoMetadata(')
+    );
+    const cancelStart = backgroundSource.indexOf('function cancelVideoMetadata(');
+    const cancelSource = backgroundSource.slice(cancelStart, backgroundSource.indexOf('\n}\n', cancelStart) + 3);
+    assert.match(cancelSource, /videoMetadataCacheUrl\(videoUrl, fullFetch\)/);
+
+    const makeEntry = () => ({
+        activeRefs: 1,
+        settled: false,
+        controller: { signal: { aborted: false }, abort() { this.signal.aborted = true; } },
+    });
+    const normal = makeEntry();
+    const level2 = makeEntry();
+    const inFlightVideoAnalyses = new Map([
+        ['video-metadata-v2:https://example.test/a.mp4', normal],
+        ['video-metadata-v2:full:https://example.test/a.mp4', level2],
+    ]);
+    const context = { console, Map, Object, String, Boolean, inFlightVideoAnalyses };
+    vm.createContext(context);
+    vm.runInContext(
+        `${cacheUrlSource}\n${cancelSource}\nglobalThis.__cancel = cancelVideoMetadata;`,
+        context
+    );
+    assert.equal(context.__cancel('https://example.test/a.mp4', { fullFetch: true }), true);
+    assert.equal(normal.activeRefs, 1, 'the normal entry is untouched');
+    assert.equal(normal.controller.signal.aborted, false, 'the normal request keeps running');
+    assert.equal(level2.activeRefs, 0);
+    assert.equal(level2.controller.signal.aborted, true);
 });
