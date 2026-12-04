@@ -5,8 +5,10 @@
 オプション画面の Debug セクションで **Force Full Fetch (Level 2)** を有効にする。
 設定キーは `debugForceFullFetch`（既定 `false`）。
 
-Level 2 は Level 1（`debugAllDetections`）を含む。Level 2 を有効にすると、
-Level 1 の論理抑制解除・`DEBUG` バッジ・キャッシュ bypass も同時に有効になる。
+Level 2 は取得経路の切り替えと論理抑制の解除を行い、キャッシュも bypass する。
+バッジのラベルは Level 1 とは別で、Level 2 だけの設定では「通常の表示ゲートでも
+出る結果」を `View Metadata` のままにする（強制取得したことは背景色で分かる）。
+Level 1 を併用したときだけ全件 `DEBUG` になる。
 
 ## 挙動
 
@@ -14,6 +16,8 @@ Level 1 の論理抑制解除・`DEBUG` バッジ・キャッシュ bypass も�
 - PNG は byte 0 からの full stream として scanner に渡す。
 - WebP は deep scan の上限まで構造を走査する。
 - その他の形式は既存の full-fetch リーダーを使う。
+- 動画（MP4 / WebM）も Range 走査の上限を広げ、エンコーダタグだけの動画を
+  抑止せずに返す（通常時は従来どおり「メタデータなし」に落とす）。
 - full-body 応答が既に得られている場合は追加取得しない。
 - 通常モードの Range 取得、検出優先順位、キャッシュ版数は変更しない。
 
@@ -57,6 +61,11 @@ Level 2 は「通常経路で出ない結果」が「データが無い」のか
 | PNG trailing（IEND 後） | 1MiB | 入力の終端まで | `scanPngMetadataBuffer/Stream` の `maxTrailingBytes` |
 | PNG eXIf チャンク | 先頭 64KiB | チャンク全体 | 同 `maxExifChunkBytes` |
 | WebP 深走査 | 2MiB | RIFF 上限（256MiB） | `maxWebpScanBytes`（従来どおり） |
+| 動画の合計取得量 | 8MiB | 64MiB | `videoMetadataLimits(true).maxBytes` |
+| 動画の head | 256KiB | 2MiB | 同 `headBytes` |
+| 動画の Range 読み出し回数 | 64 | 256 | 同 `maxReads` |
+| WebM タグ 1 本 | 4MiB | 32MiB | 同 `maxTagBytes`（`maxTagBytesCap`） |
+| MP4 の箱走査 | 64 個 | 256 個 | 同 `maxBoxes`（`maxBoxesCap`） |
 
 - JPEG のパーサ仕様は変えない（SOS 到達で走査終了。SOS 以降のスキャンデータ内に
   埋め込まれた情報は対象外）。
@@ -92,7 +101,16 @@ Level 2 は「通常経路で出ない結果」が「データが無い」のか
 
 ## デバッグ表示
 
-- バッジ: `DEBUG`
+Level 2 のみ:
+
+- バッジ: 通常の表示シグナルがある結果は `View Metadata`（背景色は Level 2 の色）、
+  無い結果だけ `DEBUG`
+- 判定は結果そのもの（`__debugDetection` を除いた表示シグナル）で行い、取得経路が
+  `fullFetch` を渡したかどうかには依存しない（画像・動画・リンク・アダプターで共通）
+
+Level 1 併用:
+
+- バッジ: 全件 `DEBUG`
 - モーダル: `Debug Detections` セクション
 - Level 2 で full-body 取得を行った場合:
   `debug.forcedFullFetch = true`
@@ -100,7 +118,8 @@ Level 2 は「通常経路で出ない結果」が「データが無い」のか
 ## 確認例
 
 `01_furina_1.png`（Software + Stealth）で Level 2 を有効にすると、
-Range を使わず full-body 取得し、`DEBUG` バッジ、`Debug Detections`、
+Range を使わず full-body 取得し、バッジは背景色が Level 2 の色になる
+（表示シグナルが無いのでラベルは `DEBUG`）、`Debug Detections`、
 `forcedFullFetch: true`、Stealth / Software の担体が表示される。
 
 テストはヘッドレス Chromium 151 で CDP の
@@ -116,4 +135,4 @@ Range を使わず full-body 取得し、`DEBUG` バッジ、`Debug Detections`�
 - ローカルHTTPサーバの観測: 画像取得に Range ヘッダなし（full-body GET）
 - UI: `DEBUG` バッジ、`Debug Detections`、`"forcedFullFetch": true`、
   Stealth / Software の担体を確認
-- 自動テスト: `node --test tests/metadata/*.test.cjs` 166 pass / 0 fail
+- 自動テスト: `node --test tests/metadata/*.test.cjs` 636 pass / 0 fail
