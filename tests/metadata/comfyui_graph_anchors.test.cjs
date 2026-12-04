@@ -1,0 +1,304 @@
+/*
+ * Graph shapes beyond the plain KSampler graph.
+ *
+ *  - sampler-role nodes that are not named KSampler (UltimateSDUpscale,
+ *    FaceDetailer) still own the prompt and the grid values,
+ *  - the classifier can use "a sampler plus extracted parameters" as a
+ *    generation signal even when the graph carries no prompt text,
+ *  - post-processing graphs get a small set of facts instead of an empty
+ *    summary,
+ *  - prompt compositors show their field texts (or the recorded preview),
+ *  - a Director/Guide chain keeps its prompt attributed, and an unregistered
+ *    relay is reported as connected-but-unattributed,
+ *  - a NovelAI record carried by `parameters` is interpreted like a Comment.
+ */
+'use strict';
+
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const vm = require('node:vm');
+
+const ComfyUIParser = require('../../extension/comfyui_parser.js');
+const MetadataClassifier = require('../../extension/metadata_classifier.js');
+
+const REPO = path.resolve(__dirname, '../..');
+const uiSource = fs.readFileSync(path.join(REPO, 'extension/ui.js'), 'utf8');
+
+function loadUi() {
+    const context = { window: { ComfyUIParser, MetadataClassifier }, console };
+    vm.runInNewContext(uiSource, context);
+    return context.window;
+}
+
+const summarize = ComfyUIParser.summarize;
+
+function texts(entries) {
+    return Array.from(entries || [], entry => entry.text);
+}
+
+/* ------------------------------------------------------------ REQ-R2-1 */
+
+function anchorGraph(type, { seed = 777, steps = 22, cfg = 5.5 } = {}) {
+    return {
+        '1': { class_type: 'CLIPTextEncode', inputs: { text: 'anchor positive' } },
+        '2': { class_type: 'CLIPTextEncode', inputs: { text: 'anchor negative' } },
+        '3': {
+            class_type: type,
+            inputs: {
+                positive: ['1', 0],
+                negative: ['2', 0],
+                seed,
+                steps,
+                cfg,
+            },
+        },
+        '4': { class_type: 'SaveImage', inputs: { images: ['3', 0] } },
+    };
+}
+
+test('a sampler-role node without the KSampler name still owns prompts and grid values', () => {
+    for (const type of ['UltimateSDUpscale', 'FaceDetailer']) {
+        const result = summarize({ prompt: anchorGraph(type) });
+        assert.deepEqual(texts(result.positive), ['anchor positive'], type);
+        assert.deepEqual(texts(result.negative), ['anchor negative'], type);
+        assert.deepEqual(result.unconnected, [], `${type} prompts are not unconnected`);
+        const rows = Object.fromEntries(result.grid.map(row => [row.key, row.value]));
+        assert.equal(rows.Seed, '777', type);
+        assert.equal(rows.Steps, '22', type);
+        assert.equal(rows.CFG, '5.5', type);
+    }
+});
+
+test('a named sampler keeps its priority for the grid', () => {
+    const graph = anchorGraph('UltimateSDUpscale', { seed: 999, steps: 44 });
+    graph['5'] = {
+        class_type: 'KSampler',
+        inputs: { seed: 111, steps: 20, cfg: 7, positive: ['1', 0], negative: ['2', 0] },
+    };
+    graph['6'] = { class_type: 'SaveImage', inputs: { images: ['5', 0] } };
+    const result = summarize({ prompt: graph });
+    const rows = Object.fromEntries(result.grid.map(row => [row.key, row.value]));
+    assert.equal(rows.Seed, '111', 'the named sampler wins');
+    assert.equal(rows.Steps, '20');
+});
+
+test('a plain KSampler graph keeps its existing behaviour', () => {
+    const graph = {
+        '1': { class_type: 'CLIPTextEncode', inputs: { text: 'plain positive' } },
+        '2': { class_type: 'CLIPTextEncode', inputs: { text: 'plain negative' } },
+        '3': {
+            class_type: 'KSampler',
+            inputs: { seed: 5, steps: 20, cfg: 8, sampler_name: 'euler', positive: ['1', 0], negative: ['2', 0] },
+        },
+        '4': { class_type: 'SaveImage', inputs: { images: ['3', 0] } },
+    };
+    const result = summarize({ prompt: graph });
+    assert.deepEqual(texts(result.positive), ['plain positive']);
+    assert.deepEqual(texts(result.negative), ['plain negative']);
+    const rows = Object.fromEntries(result.grid.map(row => [row.key, row.value]));
+    assert.equal(rows.Seed, '5');
+    assert.equal(rows.Steps, '20');
+    assert.equal(rows.CFG, '8');
+});
+
+/* ------------------------------------------------------------ REQ-R2-2 */
+
+test('a sampler with parameters is a generation signal even without prompt text', () => {
+    const generationGraph = {
+        '1': { class_type: 'SeedVR2Conditioning', inputs: { seed: 42 } },
+        '2': { class_type: 'KSampler', inputs: { seed: 42, steps: 20, positive: ['1', 0] } },
+        '3': { class_type: 'SaveImage', inputs: { images: ['2', 0] } },
+    };
+    assert.equal(MetadataClassifier.hasGraphGenerationSignal({ nodes: Object.values(generationGraph) }), true);
+    const classified = MetadataClassifier.classifyMetadata({ workflow: generationGraph });
+    assert.equal(classified.hasGeneration, true);
+    assert.equal(classified.entries[0].reason, 'graph-generation-signal');
+
+    // 後処理グラフは workflow シグナルのまま（生成記録にはしない）。
+    const postProcess = {
+        '1': { class_type: 'LoadImage', inputs: { image: 'in.png' } },
+        '2': { class_type: 'ImageScale', inputs: { image: ['1', 0], upscale_method: 'lanczos', width: 2048 } },
+        '3': { class_type: 'SaveImage', inputs: { images: ['2', 0] } },
+    };
+    assert.equal(MetadataClassifier.hasGraphGenerationSignal(postProcess), false);
+    const postClassified = MetadataClassifier.classifyMetadata({ workflow: postProcess });
+    assert.equal(postClassified.hasGeneration, false);
+    assert.equal(postClassified.hasWorkflow, true);
+    assert.equal(postClassified.hasDisplaySignal, true);
+});
+
+/* ------------------------------------------------------------ REQ-R2-3 */
+
+test('a post-processing graph reports its facts instead of an empty summary', () => {
+    const postProcess = {
+        '1': { class_type: 'LoadImage', inputs: { image: 'source.png' } },
+        '2': { class_type: 'UltralyticsDetectorProvider', inputs: { model_name: 'bbox/face_yolov8m.pt' } },
+        '3': { class_type: 'UpscaleModelLoader', inputs: { model_name: '4x-UltraSharp.pth' } },
+        '4': {
+            class_type: 'ImageUpscaleWithModel',
+            inputs: { upscale_model: ['3', 0], image: ['1', 0] },
+        },
+        '5': { class_type: 'SaveImage', inputs: { images: ['4', 0], filename_prefix: 'upscaled/output' } },
+    };
+    const summary = summarize({ prompt: postProcess });
+    const facts = Object.fromEntries(summary.facts.map(fact => [fact.key, fact.value]));
+    assert.equal(facts.Detector, 'bbox/face_yolov8m.pt');
+    assert.equal(facts['Upscale model'], '4x-UltraSharp.pth');
+    assert.equal(facts['Input file'], 'source.png');
+    assert.equal(facts['Output file'], 'upscaled/output');
+    // 全ノードの列挙はしない（プロンプトも Unconnected も無い）。
+    assert.deepEqual(summary.positive, []);
+    assert.deepEqual(summary.unconnected, []);
+    assert.equal(summary.facts.length <= 5, true);
+
+    const ui = loadUi();
+    const sections = ui.buildSections({ prompt: postProcess });
+    const factsSection = sections.find(section => section.id === 'comfySummaryFacts');
+    assert.ok(factsSection, 'the facts are rendered as a section');
+    assert.equal(factsSection.children.some(child => child.text === 'bbox/face_yolov8m.pt'), true);
+});
+
+test('a generation graph does not get post-processing facts', () => {
+    const summary = summarize({ prompt: anchorGraph('UltimateSDUpscale') });
+    assert.deepEqual(summary.facts, []);
+});
+
+/* ------------------------------------------------------------ REQ-R2-4 */
+
+function danbooruGraph({ preview = '' } = {}) {
+    return {
+        '1': {
+            class_type: 'DanbooruPositivePromptEncode',
+            title: 'Danbooru Positive',
+            inputs: {
+                quality_and_style: 'best quality, absurdres',
+                danbooru_tags: '1girl, solo, cat ears',
+                ...(preview ? { converted_prompt_preview: preview } : {}),
+            },
+        },
+        '2': { class_type: 'KSampler', inputs: { seed: 1, positive: ['1', 0] } },
+        '3': { class_type: 'SaveImage', inputs: { images: ['2', 0] } },
+    };
+}
+
+test('a prompt compositor shows its field texts under the node label', () => {
+    const result = summarize({ prompt: danbooruGraph() });
+    assert.equal(result.positive.length, 1);
+    assert.equal(result.positive[0].label, 'Danbooru Positive');
+    assert.match(result.positive[0].text, /best quality, absurdres/);
+    assert.match(result.positive[0].text, /1girl, solo, cat ears/);
+});
+
+test('a recorded preview wins over the field texts', () => {
+    const result = summarize({ prompt: danbooruGraph({ preview: 'converted: 1girl, solo, cat ears' }) });
+    assert.deepEqual(texts(result.positive), ['converted: 1girl, solo, cat ears']);
+});
+
+/* ------------------------------------------------------------ REQ-R2-5 */
+
+test('a Director/Guide chain keeps its prompt attributed', () => {
+    const graph = {
+        '1': { class_type: 'MiniMaxH3Director', inputs: { prompt: 'director prompt' } },
+        '2': { class_type: 'MiniMaxH3DirectorGuide', inputs: { conditioning: ['1', 0] } },
+        '3': { class_type: 'BasicGuider', inputs: { conditioning: ['2', 0], model: ['4', 0] } },
+        '4': { class_type: 'UNETLoader', inputs: { unet_name: 'model.safetensors' } },
+        '5': {
+            class_type: 'SamplerCustomAdvanced',
+            inputs: { noise: ['6', 0], guider: ['3', 0], sampler: ['7', 0], sigmas: ['8', 0], latent_image: ['9', 0] },
+        },
+        '6': { class_type: 'RandomNoise', inputs: { noise_seed: 1 } },
+        '7': { class_type: 'KSamplerSelect', inputs: { sampler_name: 'euler' } },
+        '8': { class_type: 'BasicScheduler', inputs: { steps: 20 } },
+        '9': { class_type: 'EmptyLatentImage', inputs: { width: 1024, height: 1024 } },
+        '10': { class_type: 'SaveImage', inputs: { images: ['5', 0] } },
+    };
+    const result = summarize({ prompt: graph });
+    assert.deepEqual(texts(result.positive), ['director prompt']);
+    assert.deepEqual(result.unconnected, []);
+    assert.deepEqual(result.unattributed, []);
+});
+
+test('an unregistered relay on the guider chain is reported as unattributed', () => {
+    const graph = {
+        '1': { class_type: 'CLIPTextEncode', inputs: { text: 'relay positive' } },
+        '2': { class_type: 'CLIPTextEncode', inputs: { text: 'relay negative' } },
+        '3': {
+            class_type: 'Some Conditioning Pair Node',
+            inputs: { conditioning_1: ['1', 0], conditioning_2: ['2', 0] },
+        },
+        '4': { class_type: 'BasicGuider', inputs: { conditioning: ['3', 0] } },
+        '5': { class_type: 'SamplerCustomAdvanced', inputs: { guider: ['4', 0] } },
+        '6': { class_type: 'SaveImage', inputs: { images: ['5', 0] } },
+    };
+    const result = summarize({ prompt: graph });
+    assert.deepEqual(result.positive, [], 'the side is not guessed');
+    assert.deepEqual(result.negative, []);
+    assert.deepEqual(result.unconnected, [], 'connected prompts are not drafts');
+    assert.deepEqual(
+        new Set(texts(result.unattributed)),
+        new Set(['relay positive', 'relay negative'])
+    );
+
+    const ui = loadUi();
+    const sections = ui.buildSections({ prompt: graph });
+    assert.ok(sections.some(section => section.id === 'comfySummaryUnattributed'));
+});
+
+/* ------------------------------------------------------------ REQ-R2-7 */
+
+function novelAiRecord(extra = {}) {
+    return {
+        model_name: 'NovelAI Diffusion V5',
+        signed_hash: 'ngqCWNg1sZTAqv5Dyrrb0udDy/zErfXFedMRmLJPqMjmvL/vv2P3cSrHHjz0GTDsoH0N4tQuLjWvFjUZqMtTBg==',
+        prompt: 'template positive',
+        uc: 'template negative',
+        steps: 28,
+        seed: 1340544725,
+        scale: 6,
+        v4_prompt: { caption: { base_caption: 'v4 positive', char_captions: [] } },
+        v4_negative_prompt: { caption: { base_caption: 'v4 negative' } },
+        ...extra,
+    };
+}
+
+test('a NovelAI record carried by parameters is interpreted like a Comment', () => {
+    const record = novelAiRecord();
+    const fromComment = loadUi().buildSections({ Comment: JSON.stringify(record), Description: 'v4 positive' });
+    const fromParameters = loadUi().buildSections({
+        parameters: JSON.stringify(record),
+        Description: 'v4 positive',
+    });
+    const ids = sections => Array.from(sections, section => section.id);
+    assert.deepEqual(ids(fromParameters), ids(fromComment), 'same sections as the Comment carrier');
+    assert.equal(ids(fromParameters).includes('positive'), true);
+    assert.equal(ids(fromParameters).includes('negative'), true);
+    assert.equal(ids(fromParameters).includes('novelaiParams'), true);
+
+    const ui = loadUi();
+    assert.match(ui.detectGenerator({ parameters: JSON.stringify(record) }), /^NovelAI/);
+
+    // 書き戻し先は parameters 側を指す。
+    const positive = fromParameters.find(section => section.id === 'positive');
+    assert.equal(positive.dataFields.every(field => field.startsWith('parameters.') || field === 'description'), true);
+    const negative = fromParameters.find(section => section.id === 'negative');
+    assert.equal(negative.dataFields.some(field => field.startsWith('parameters.')), true);
+});
+
+test('actual_prompts wins over the template prompts', () => {
+    const record = novelAiRecord({
+        actual_prompts: { positive: 'actual positive', negative: 'actual negative' },
+    });
+    const sections = loadUi().buildSections({ parameters: JSON.stringify(record) });
+    const positive = sections.find(section => section.id === 'positive');
+    const negative = sections.find(section => section.id === 'negative');
+    assert.equal(positive.text, 'actual positive');
+    assert.equal(negative.text, 'actual negative');
+    assert.deepEqual(Array.from(positive.dataFields), ['parameters.actual_prompts']);
+    assert.deepEqual(Array.from(negative.dataFields), ['parameters.actual_prompts']);
+});
+
+test('a NovelAI record in parameters is not read as a platform record', () => {
+    assert.equal(ComfyUIParser.parsePlatformRecord(novelAiRecord()), null);
+});

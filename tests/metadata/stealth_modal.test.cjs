@@ -330,13 +330,13 @@ test('a failed PNG header probe is reported and can be retried', async () => {
     await flush();
 
     assertOrder(content, [block.section, positive], 'the reason is shown at the top');
-    assert.match(block.section.textContent, /Could not read the PNG header/);
+    assert.match(block.section.textContent, /The PNG header could not be read \(the request failed or timed out\)/);
     const retry = footer.children[0];
     assert.equal(retry.textContent, 'Retry header check');
 
     retry.click();
     await flush();
-    assert.doesNotMatch(block.section.textContent, /Could not read the PNG header/);
+    assert.doesNotMatch(block.section.textContent, /The PNG header could not be read/);
     assert.match(footer.children[0].textContent, /Check stealth metadata/);
     assert.equal(dispatch.filter(call => call.action === 'probePngInfo').length, 2);
     assert.equal(dispatch.some(call => call.action === 'scanStealthMetadata'), false);
@@ -531,4 +531,23 @@ test('a probe candidate shows that a stealth signature was detected', async () =
     const text = block.section.textContent;
     assert.match(text, /A stealth_pnginfo signature was detected/);
     assert.match(text, /last scan recovered only a prefix/);
+});
+
+test('a refused header request is reported differently from a failed one', async () => {
+    const refused = loadUi({
+        probePngInfo: () => ({ success: false, status: 403 }),
+    });
+    const refusedBlock = mountStealth(refused.context, refused.body, 'https://example.com/denied.png', {}).block;
+    await flush();
+    assert.match(refusedBlock.section.textContent, /The server refused to serve the image/);
+    assert.equal(/took too long|failed or timed out/.test(refusedBlock.section.textContent), false);
+
+    const timedOut = loadUi({
+        probePngInfo: () => ({ success: false, errorType: 'timeout' }),
+    });
+    const timedOutBlock = mountStealth(timedOut.context, timedOut.body, 'https://example.com/slow.png', {}).block;
+    await flush();
+    assert.match(timedOutBlock.section.textContent, /the request failed or timed out/);
+    // ステータスコードは既定では出さない（Debug 表示側だけ）。
+    assert.equal(/HTTP \d{3}/.test(refusedBlock.section.textContent), false);
 });
