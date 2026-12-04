@@ -178,14 +178,44 @@ function isNovelAiComment(parsed) {
  * @returns {string}
  */
 function stealthPayloadText(metadata) {
-    if (!metadata || typeof metadata !== 'object') return '';
+    const entry = stealthPayloadEntry(metadata);
+    return entry ? entry.text : '';
+}
+
+/**
+ * 完全復号した Stealth ペイロードの担体名と本文。
+ * @param {Object|null} metadata
+ * @returns {{key: string, text: string}|null}
+ */
+function stealthPayloadEntry(metadata) {
+    if (!metadata || typeof metadata !== 'object') return null;
     for (const [key, value] of Object.entries(metadata)) {
         if (!/^stealth\s*png\s*info/i.test(key)) continue;
         if (/·\s*(?:partial|undecodable)\b/i.test(key)) continue;
         const text = toDisplayText(value).trim();
-        if (text) return text;
+        if (text) return { key, text };
     }
-    return '';
+    return null;
+}
+
+/**
+ * 表示中のセクションが Stealth の本文から組まれた場合、その担体名を返す。
+ * 解釈できない本文（生テキスト表示）や、`parameters` が本物の記録を持つ場合は
+ * 空を返す（表示の出所が Stealth ではないため）。
+ * @param {Object|null} metadata
+ * @returns {string}
+ */
+function stealthInterpretedKey(metadata) {
+    if (stealthChunkSet(metadata)) {
+        const entry = stealthPayloadEntry(metadata);
+        return entry ? entry.key : '';
+    }
+    const source = metadata && typeof metadata === 'object' ? metadata : {};
+    const existing = typeof source.parameters === 'string' ? source.parameters.trim() : '';
+    if (existing) return '';
+    const entry = stealthPayloadEntry(source);
+    if (!entry) return '';
+    return isInterpretableStealthPayload(entry.text) ? entry.key : '';
 }
 
 /**
@@ -1356,6 +1386,21 @@ function buildSections(metadata) {
             sections = [];
         }
     }
+    // Stealth の本文から組んだ場合は、その出所を本文の末尾に明記する
+    // （テキストチャンクと同じ見た目になるため、出所が分からないと混乱する）。
+    const stealthKey = stealthInterpretedKey(metadata);
+    if (stealthKey && Array.isArray(sections) && !sections.some(section => section.id === 'stealthOrigin')) {
+        sections.push(createSectionModel(
+            'stealthOrigin',
+            'Stealth Metadata',
+            'settings',
+            false,
+            `The metadata above was decoded from the PNG pixel LSBs (${stealthKey}). `
+            + 'The text chunks do not carry this record.',
+            { editable: false, highlight: true }
+        ));
+    }
+
     const debug = metadata && typeof metadata === 'object' ? metadata.__debugDetection : null;
     if (debug && Array.isArray(sections)) {
         try {
@@ -2736,6 +2781,17 @@ async function createModal(metadata, imageUrl = null, options = {}) {
     // 帰属は根拠がある場合だけ名乗る（REQ-G5）。空なら種別だけを出す。
     const titleSuffix = generatorName ? ` - ${generatorName}` : '';
     title.textContent = `${mediaType === 'video' ? 'Video' : 'Image'} Metadata${titleSuffix}`;
+    // Stealth（画素 LSB）から復号した記録は、テキストチャンクの記録と同じ見た目に
+    // なるため、見出しの隣に出所を示す小さな印を付ける。
+    const stealthKeyForTitle = stealthInterpretedKey(metadata);
+    if (stealthKeyForTitle) {
+        const chip = document.createElement('span');
+        chip.className = 'ai-meta-stealth-chip';
+        chip.textContent = 'Stealth';
+        chip.title = `Decoded from the PNG pixel LSBs (${stealthKeyForTitle})`;
+        chip.setAttribute('data-stealth-key', stealthKeyForTitle);
+        title.appendChild(chip);
+    }
     const closeBtn = document.createElement('button');
     closeBtn.className = 'ai-meta-close-btn';
     closeBtn.textContent = '×';

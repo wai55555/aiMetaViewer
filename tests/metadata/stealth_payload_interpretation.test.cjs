@@ -51,6 +51,11 @@ const COMFY = JSON.stringify({
     '3': { class_type: 'SaveImage', inputs: { images: ['2', 0] } },
 });
 
+/** セクション ID の並び。出所の注記は比較から外す（担体ごとの内容を見る）。 */
+function sectionIds(sections) {
+    return Array.from(sections, section => section.id).filter(id => id !== 'stealthOrigin');
+}
+
 function loadUi() {
     const context = { window: { ComfyUIParser, MetadataClassifier }, console };
     vm.runInNewContext(uiSource, context);
@@ -115,8 +120,8 @@ test('a fully decoded stealth payload is read like any other carrier', () => {
         [NOVELAI, 'NovelAI V5'],
         [COMFY, 'ComfyUI'],
     ]) {
-        const viaCarrier = ui.buildSections({ parameters: payload }).map(section => section.id);
-        const viaStealth = ui.buildSections({ 'Stealth PNG Info (Alpha)': payload }).map(section => section.id);
+        const viaCarrier = sectionIds(ui.buildSections({ parameters: payload }));
+        const viaStealth = sectionIds(ui.buildSections({ 'Stealth PNG Info (Alpha)': payload }));
         assert.deepEqual(viaStealth, viaCarrier, `${generator}: same sections as the parameters carrier`);
         assert.equal(ui.detectGenerator({ 'Stealth PNG Info (Alpha)': payload }), generator);
     }
@@ -286,10 +291,7 @@ test('a chunk-set payload is expanded and interpreted like real text chunks', ()
     });
     // 通常の NovelAI チャンク（Comment 担体）と同じセクションになる。
     const throughComment = ui.buildSections({ Comment: NOVELAI, Description: 'a cat on a windowsill' });
-    assert.deepEqual(
-        Array.from(throughChunk, section => section.id),
-        Array.from(throughComment, section => section.id),
-    );
+    assert.deepEqual(sectionIds(throughChunk), sectionIds(throughComment));
     assert.equal(ui.detectGenerator({ 'Stealth PNG Info (Alpha)': novelAiSet }), 'NovelAI V5');
     // 本文も通常の NovelAI チャンク（Comment 担体）と一致する。
     const positive = throughChunk.find(section => section.id === 'positive');
@@ -307,10 +309,7 @@ test('a chunk-set payload carrying parameters is read as the A1111 carrier', () 
     });
     const throughChunk = ui.buildSections({ 'Stealth PNG Info (Alpha)': parametersSet });
     const throughCarrier = ui.buildSections({ parameters: A1111 });
-    assert.deepEqual(
-        Array.from(throughChunk, section => section.id),
-        Array.from(throughCarrier, section => section.id),
-    );
+    assert.deepEqual(sectionIds(throughChunk), sectionIds(throughCarrier));
     assert.equal(ui.detectGenerator({ 'Stealth PNG Info (Alpha)': parametersSet }), 'Stable Diffusion WebUI');
 });
 
@@ -328,7 +327,7 @@ test('a provenance-only chunk set does not establish a display', () => {
     const ui = loadUi();
     assert.equal(ui.detectGenerator(metadata), '');
     // 従来どおり、生テキストのセクションだけ。
-    assert.deepEqual(Array.from(ui.buildSections(metadata), section => section.id), ['other']);
+    assert.deepEqual(sectionIds(ui.buildSections(metadata)), ['other']);
 });
 
 test('a Level 2 scan of the chunk-set shape produces a View Metadata badge', () => {
@@ -355,4 +354,39 @@ test('other JSON shapes are left to their existing paths', () => {
     // 展開は 1 段まで（集合の中にもう 1 段あっても追わない）。
     const nested = STEALTH_CHUNK_SET({ Comment: STEALTH_CHUNK_SET({ Comment: NOVELAI }) });
     assert.equal(MetadataClassifier.hasDisplaySignal({ 'Stealth PNG Info (Alpha)': nested }), false);
+});
+
+/* --------------------------- Stealth 由来であることが分かる表示 */
+
+test('a record decoded from stealth is marked as such in the modal', () => {
+    const ui = loadUi();
+    // A1111 本文・NovelAI JSON・チャンク集合のいずれでも、出所の注記が付く。
+    for (const payload of [A1111, NOVELAI, STEALTH_CHUNK_SET({ Comment: NOVELAI })]) {
+        const sections = ui.buildSections({ 'Stealth PNG Info (Alpha)': payload });
+        const note = sections.find(section => section.id === 'stealthOrigin');
+        assert.ok(note, 'the origin note is present');
+        assert.match(note.text, /Stealth PNG Info \(Alpha\)/);
+        assert.equal(note.editable, false);
+    }
+
+    // 通常の担体（テキストチャンク）から組んだ場合は付かない。
+    for (const metadata of [
+        { parameters: A1111 },
+        { Comment: NOVELAI },
+        // parameters が本物の記録を持つ画像では、表示の出所は Stealth ではない。
+        { parameters: A1111, 'Stealth PNG Info (Alpha)': A1111 },
+        // 解釈できない本文は生テキストのまま（注記を付けない）。
+        { 'Stealth PNG Info (Alpha)': 'not a record at all' },
+    ]) {
+        const sections = ui.buildSections(metadata);
+        assert.equal(sections.some(section => section.id === 'stealthOrigin'), false, JSON.stringify(Object.keys(metadata)));
+    }
+});
+
+test('the modal header carries a stealth marker only for stealth records', () => {
+    assert.match(uiSource, /class="?ai-meta-stealth-chip"?|className = 'ai-meta-stealth-chip'/);
+    assert.match(uiSource, /const stealthKeyForTitle = stealthInterpretedKey\(metadata\);/);
+    assert.match(uiSource, /chip\.title = `Decoded from the PNG pixel LSBs \(\$\{stealthKeyForTitle\}\)`;/);
+    const css = fs.readFileSync(path.join(REPO, 'extension/ui.css'), 'utf8');
+    assert.match(css, /\.ai-meta-stealth-chip \{/);
 });

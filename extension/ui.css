@@ -476,3 +476,20 @@
   overflow-wrap: anywhere;
   user-select: text;
 }
+/*
+ * Stealth（画素 LSB）から復号した記録であることを示す見出しの印。
+ * テキストチャンクの記録と見た目が同じになるため、出所を明示する。
+ */
+.ai-meta-stealth-chip {
+  display: inline-block;
+  margin-left: 8px;
+  padding: 1px 6px;
+  border-radius: 8px;
+  font-size: 10px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  vertical-align: middle;
+  background-color: rgba(124, 58, 237, 0.85);
+  color: #fff;
+  cursor: help;
+}

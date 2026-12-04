@@ -27,6 +27,7 @@ Stealth 側が通常表示に出ない。フル展開は 1024² で 70ms 級、4
 
 - 解釈はモーダルのセクション構築だけでなく生成元の判定にも効かせる（A1111 本文 → Stable Diffusion WebUI、NovelAI／ComfyUI の JSON → それぞれの帰属）。
 - 担体名は `Stealth PNG Info (Alpha)` 等のまま。既に `parameters` がある画像ではそちらを優先する（優先順は変えない）。
+- Stealth の本文からセクションを組んだ場合は、モーダル見出しに `Stealth` の印（紫色のチップ、ツールチップに担体名）を出し、本文の末尾に「画素 LSB から復号した」旨の注記セクションを置く。テキストチャンクから組んだ場合と区別できるようにするため。
 - 全文復号の結果は、Level 2 の走査ではスキャナが metadata に `Stealth PNG Info ...` として載せる（バッジの表示可否・セクションはこのキーを見る）。オンデマンド判定の結果はモーダルの Stealth セクションに表示し、バッジの判定材料には加えない。部分復号・復号不能も表示の根拠にしない。
 
 ## 2. UI 仕様
@@ -142,7 +143,7 @@ Stealth 側が通常表示に出ない。フル展開は 1024² で 70ms 級、4
   - ペイロード描画後にボタンを残さない
   - 抽出側が読めないレイアウトの PNG は対象外としてセクションを出さない
 
-`node --test tests/metadata/*.test.cjs` → **711 pass / 0 fail**。
+`node --test tests/metadata/*.test.cjs` → **713 pass / 0 fail**。
 
 - `stealth_modal.test.cjs` は「ヘッダ取得に失敗したときは黙って消さず、理由と
   `Retry header check` を出す」ことも固定している（`file://` の取得制限を可視化するため）。
