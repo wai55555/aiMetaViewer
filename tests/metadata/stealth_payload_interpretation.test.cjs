@@ -51,9 +51,10 @@ const COMFY = JSON.stringify({
     '3': { class_type: 'SaveImage', inputs: { images: ['2', 0] } },
 });
 
-/** セクション ID の並び。出所の注記は比較から外す（担体ごとの内容を見る）。 */
+/** セクション ID の並び。出所の注記と実チャンクの生ダンプは比較から外す。 */
 function sectionIds(sections) {
-    return Array.from(sections, section => section.id).filter(id => id !== 'stealthOrigin');
+    return Array.from(sections, section => section.id)
+        .filter(id => id !== 'stealthOrigin' && id !== 'textChunks');
 }
 
 function loadUi() {
@@ -410,4 +411,46 @@ test('the stealth marker follows the source the modal actually displays', () => 
     assert.equal(marked({ Comment: 'edited online', 'Stealth PNG Info (Alpha)': COMFY }), true);
     // チャンク集合の表示は変わらない。
     assert.equal(marked({ 'Stealth PNG Info (Alpha)': STEALTH_CHUNK_SET({ Comment: NOVELAI }) }), true);
+});
+
+test('expanding a chunk set keeps the real text chunks visible', () => {
+    const ui = loadUi();
+    const set = STEALTH_CHUNK_SET({
+        Description: 'a cat',
+        Software: 'NovelAI',
+        Source: 'NovelAI Diffusion V5',
+        Comment: NOVELAI,
+    });
+    const metadata = {
+        Software: 'ezgif.com',
+        Comment: 'edited with an online tool',
+        parameters: 'legacy text',
+        'Stealth PNG Info (Alpha)': set,
+    };
+    const sections = ui.buildSections(metadata);
+    // 展開した集合の記録は通常どおり組まれる。
+    assert.equal(sectionIds(sections).includes('positive'), true);
+    assert.equal(ui.detectGenerator(metadata), 'NovelAI V5');
+    // 実チャンクは生の内容として残る。
+    const chunks = sections.find(section => section.id === 'textChunks');
+    assert.ok(chunks, 'the real chunks are kept');
+    assert.match(chunks.text, /ezgif\.com/);
+    assert.match(chunks.text, /edited with an online tool/);
+    assert.match(chunks.text, /legacy text/);
+    // Stealth の鍵そのものは生ダンプに混ぜない。
+    assert.equal(chunks.text.includes('Stealth PNG Info'), false);
+
+    // 集合に無い実チャンクも解釈に参加する（グラフがあれば ComfyUI 経路）。
+    const withGraph = { prompt: COMFY, 'Stealth PNG Info (Alpha)': set };
+    assert.equal(ui.buildSections(withGraph).some(section => section.id === 'comfySummaryPositive'), true);
+    assert.equal(ui.detectGenerator(withGraph), 'ComfyUI');
+
+    // 実チャンクが無い画像は表示が変わらない。
+    assert.equal(
+        ui.buildSections({ 'Stealth PNG Info (Alpha)': set }).some(section => section.id === 'textChunks'),
+        false
+    );
+    // 実チャンクと集合が同じ内容なら、重複するセクションは出さない。
+    const same = { Software: 'NovelAI', 'Stealth PNG Info (Alpha)': set };
+    assert.equal(ui.buildSections(same).some(section => section.id === 'textChunks'), false);
 });

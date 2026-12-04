@@ -20,7 +20,7 @@ Stealth 側が通常表示に出ない。フル展開は 1024² で 70ms 級、4
 | 復号状態 | 分類 | バッジ（Level 2） | モーダル |
 | --- | --- | --- | --- |
 | full（中身が A1111 本文／NovelAI JSON／ComfyUI グラフ） | 生成シグナル | `View Metadata` | その担体と同じセクション（Positive／Negative／Other Settings、NovelAI の各セクション、ComfyUI の要約） |
-| full（中身がテキストチャンク集合 JSON。値がすべて文字列） | 展開して判定（1 段） | 展開結果が生成記録なら `View Metadata` | 展開した値を通常のチャンクとして解釈（`Comment` の NovelAI、`parameters` の A1111 など）。来歴キーだけの集合は従来どおり生テキスト |
+| full（中身がテキストチャンク集合 JSON。値がすべて文字列） | 展開して判定（1 段） | 展開結果が生成記録なら `View Metadata` | 展開した値を通常のチャンクとして解釈（`Comment` の NovelAI、`parameters` の A1111 など）。実チャンクは `Other Settings (text chunks)` に生のまま残す。来歴キーだけの集合は従来どおり生テキスト |
 | full（上記のどれでもない） | 来歴 | `DEBUG` | 生テキストのセクションのみ |
 | partial／undecodable | 来歴 | `DEBUG` | 署名種別と回収結果（§2 の表） |
 | 署名のみ（候補） | 来歴 | `DEBUG` | — |
@@ -144,7 +144,7 @@ Stealth 側が通常表示に出ない。フル展開は 1024² で 70ms 級、4
   - ペイロード描画後にボタンを残さない
   - 抽出側が読めないレイアウトの PNG は対象外としてセクションを出さない
 
-`node --test tests/metadata/*.test.cjs` → **723 pass / 0 fail**。
+`node --test tests/metadata/*.test.cjs` → **724 pass / 0 fail**。
 
 - `stealth_modal.test.cjs` は「ヘッダ取得に失敗したときは黙って消さず、理由と
   `Retry header check` を出す」ことも固定している（`file://` の取得制限を可視化するため）。

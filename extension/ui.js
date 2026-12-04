@@ -281,6 +281,26 @@ function stealthChunkSet(metadata) {
 }
 
 /**
+ * 展開した集合で置き換わる「実チャンク」を取り出す。
+ * Stealth の鍵と、集合と同じ値のキーは残す意味が無いので除く。
+ * @param {Object} original - 元のメタデータ
+ * @param {Object} chunkSet - 展開した集合
+ * @returns {Object} 生ダンプに残す実チャンク（無ければ空）
+ */
+function stealthChunkSetRemainder(original, chunkSet) {
+    const remainder = {};
+    if (!original || typeof original !== 'object' || !chunkSet) return remainder;
+    for (const [key, value] of Object.entries(original)) {
+        if (/^stealth\s*png\s*info/i.test(key)) continue;
+        // 集合と同じ内容なら、展開した側に既に出ている。
+        if (Object.prototype.hasOwnProperty.call(chunkSet, key) &&
+            String(chunkSet[key]) === String(value)) continue;
+        remainder[key] = value;
+    }
+    return remainder;
+}
+
+/**
  * Stealth の完全な記録を `parameters` と同じ担体として見せる。
  *
  * 画素 LSB の Stealth は他の担体と同じ生成記録なので、A1111 形式の本文も、
@@ -322,8 +342,11 @@ function isInterpretableStealthPayload(text) {
 
 function detectGenerator(metadata, allowChunkSet = true) {
     // チャンク集合の形なら、展開した集合を通常のテキストチャンクとして読む。
+    // 集合に無いキーは実チャンクのまま残す（Software 等の来歴を落とさない）。
     const chunkSet = allowChunkSet ? stealthChunkSet(metadata) : null;
-    if (chunkSet) return detectGenerator(chunkSet, false);
+    if (chunkSet) {
+        return detectGenerator({ ...(metadata || {}), ...chunkSet }, false);
+    }
     const source = withStealthCarrier(metadata);
 
     if (source.generator === 'ComfyUI') return 'ComfyUI';
@@ -1071,8 +1094,28 @@ function metadataRoute(source, generatorName) {
  */
 function buildSectionsInternal(metadata, allowChunkSet = true) {
     // チャンク集合の形なら、1 段だけ展開して各値を通常の担体として解釈する。
-    const chunkSet = allowChunkSet ? stealthChunkSet(metadata) : null;
-    if (chunkSet) return buildSectionsInternal(chunkSet, false);
+    if (allowChunkSet) {
+        const chunkSet = stealthChunkSet(metadata);
+        if (chunkSet) {
+            // 解釈は復号した集合（Stealth の記録）を優先し、集合に無いキーは
+            // 実チャンクのまま残す。
+            const sections = buildSectionsInternal({ ...(metadata || {}), ...chunkSet }, false);
+            // 集合で置き換わる実チャンクは、生の内容として併記する
+            // （Other Settings が展開後の集合だけにならないようにする）。
+            const remainder = stealthChunkSetRemainder(metadata, chunkSet);
+            if (Object.keys(remainder).length > 0 && Array.isArray(sections)) {
+                sections.push(createSectionModel(
+                    'textChunks',
+                    'Other Settings (text chunks)',
+                    'raw',
+                    false,
+                    JSON.stringify(remainder, null, 2),
+                    { dataFields: ['other'], rawText: true, editable: false }
+                ));
+            }
+            return sections;
+        }
+    }
     // 完全復号できた Stealth は `parameters` と同じ担体として解釈する。
     const base = metadata && typeof metadata === 'object' ? metadata : {};
     const originalParameters = typeof base.parameters === 'string' ? base.parameters.trim() : '';
