@@ -122,8 +122,8 @@
         { type: 'CLIPTextEncode (NSP)', fields: ['text'] },
 
         // --- plain STRING holders -----------------------------------------
-        { type: 'PrimitiveString', fields: ['value'] },
-        { type: 'PrimitiveStringMultiline', fields: ['value'] },
+        { type: 'PrimitiveString', fields: ['value'], widgets: ['value'] },
+        { type: 'PrimitiveStringMultiline', fields: ['value'], widgets: ['value'] },
         { type: 'Text Prompt (JPS)', fields: ['text'] },
         { type: 'Text Multiline', fields: ['text'] },
         { type: 'StringConstant', fields: ['string'] },
@@ -320,7 +320,7 @@
         else if (/KSamplerAdvanced/i.test(type)) names = ['add_noise', 'noise_seed', 'control_after_generate', 'steps', 'cfg', 'sampler_name', 'scheduler', 'start_at_step', 'end_at_step', 'return_with_leftover_noise'];
         else if (/KSampler/i.test(type)) names = ['seed', 'control_after_generate', 'steps', 'cfg', 'sampler_name', 'scheduler', 'denoise'];
         else if (/CLIPTextEncodeSDXL/i.test(type)) names = ['width', 'height', 'crop_w', 'crop_h', 'target_width', 'target_height', 'text_g', 'text_l'];
-        else if (TEXT_TYPE.test(type)) names = ['text'];
+        else if (TEXT_TYPE.test(type) && !LOADER_TYPE.test(type)) names = ['text'];
         else if (/VHS_VideoCombine|VideoCombine/i.test(type)) names = ['frame_rate', 'loop_count', 'filename_prefix', 'format', 'pingpong', 'save_output'];
         const result = {};
         names.forEach((name, index) => {
@@ -615,8 +615,15 @@
     // those names only; anything else stays unresolved.
     const LEGACY_ENCODER_FIELDS = ['text', 'prompt', 'text_g', 'clip_g', 'text_l', 'clip_l', 't5xxl'];
 
+    // Loader 系（text_encoder の読み込み等）は名前が TextEncode を含んでも
+    // プロンプト担体ではない。互換読み取りの対象から外す。
+    const LOADER_TYPE = /Loader/i;
+    // モデルファイル名をプロンプトとして採用しない（互換読み取り側のガード）。
+    const MODEL_FILE_VALUE = /^[^\n]+\.(?:safetensors|ckpt|pt|pth|bin|gguf|onnx|sft)$/i;
+
     function legacyEncoderFields(node) {
-        return TEXT_TYPE.test(node.type) ? LEGACY_ENCODER_FIELDS : null;
+        if (!TEXT_TYPE.test(node.type) || LOADER_TYPE.test(node.type)) return null;
+        return LEGACY_ENCODER_FIELDS;
     }
 
     function isTextCarrier(node) {
@@ -775,7 +782,7 @@
             const raw = inputs[key];
             if (raw == null || Array.isArray(raw)) continue;
             const value = display(raw);
-            if (value && !NON_TEXT_VALUE.test(value)) return value;
+            if (value && !NON_TEXT_VALUE.test(value) && !MODEL_FILE_VALUE.test(value)) return value;
         }
         return '';
     }
@@ -888,10 +895,14 @@
             }
             const values = [];
             let hasLinkedValue = false;
+            // 互換読み取り（名前に TextEncode を含むだけの型）では、モデルの
+            // ファイル名をプロンプトとして扱わない。
+            const shimRead = !resolver;
             for (const field of (resolver ? resolver.fields : fields)) {
                 const raw = node.inputs?.[field];
                 const value = resolveLinkedField(graph, node, field, ctx);
                 if (!value || values.includes(value)) continue;
+                if (shimRead && MODEL_FILE_VALUE.test(value)) continue;
                 values.push(value);
                 if (Array.isArray(raw) && raw.length >= 1) hasLinkedValue = true;
             }
@@ -970,6 +981,10 @@
         ['easy fullLoader', ['other', 'other', 'other', 'other', 'positive', 'negative', 'other']],
         // CONDITIONING (positive), CONDITIONING (negative)
         ['ControlNetApplyAdvanced', ['positive', 'negative']],
+        // CONDITIONING (positive), CONDITIONING (negative)
+        ['LTXVConditioning', ['positive', 'negative']],
+        // CONDITIONING (positive), CONDITIONING (negative), LATENT
+        ['LTXVCropGuides', ['positive', 'negative', 'other']],
     ];
     BUILTIN_OUTPUT_SLOTS.forEach(([type, slots]) => registerOutputSlots(type, slots));
 
@@ -1921,8 +1936,29 @@
             appendEntries(summary.loras, entrySeen.loras, item.summary.loras);
         }
         // Unconnected / 帰属不明 はグラフの表示補助。アンカーの無いグラフは空を返す。
+        // いずれかのグラフで正／負として解決済みの本文は、未接続として
+        // 繰り返さない。同じ本文が複数件出る場合も表示補助として 1 件に畳む。
+        const resolvedPromptTexts = new Set(
+            [...summary.positive, ...summary.negative]
+                .map(entry => (entry && typeof entry.text === 'string' ? entry.text : ''))
+                .filter(Boolean)
+        );
+        const appendUnconnected = items => {
+            for (const item of items || []) {
+                const text = item && typeof item.text === 'string' ? item.text : '';
+                if (!text) continue;
+                // ゼロ化された分岐は「有効なプロンプトではない」ことを示す別項目
+                // なので、本文の重複畳み込みから外す。
+                const zeroed = typeof item.label === 'string' && /ConditioningZeroOut/.test(item.label);
+                if (!zeroed) {
+                    if (resolvedPromptTexts.has(text)) continue;
+                    resolvedPromptTexts.add(text);
+                }
+                appendEntries(summary.unconnected, entrySeen.unconnected, [item]);
+            }
+        };
         for (const item of graphs) {
-            appendEntries(summary.unconnected, entrySeen.unconnected, item.summary.unconnected);
+            appendUnconnected(item.summary.unconnected);
             appendEntries(summary.unattributed, entrySeen.unattributed, item.summary.unattributed);
         }
         // 後処理グラフの事実は、プロンプトの出所とは独立して集める。
