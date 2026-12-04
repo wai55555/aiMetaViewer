@@ -429,7 +429,7 @@ test('the graph JSON export carries the full source text', () => {
 // 3.4: raw セクションの折り返し
 // ---------------------------------------------------------------------------
 
-test('raw sections render without wrapping, summary sections keep their wrapping', async () => {
+test('raw sections keep their line breaks but wrap long lines', async () => {
     const { context, document } = loadUi();
     const overlay = await openModal(context, document, hugeMetadata());
     const content = overlay.querySelector('.ai-meta-modal-content');
@@ -440,9 +440,13 @@ test('raw sections render without wrapping, summary sections keep their wrapping
     const summaryArea = sectionNode(content, 'comfySummaryPositive').querySelector('.ai-meta-text-area');
     assert.equal(summaryArea.classList.contains('ai-meta-text-area-raw'), false);
 
-    // 折り返しは CSS 側で固定する（pre-wrap / break-all を raw に当てない）。
-    assert.match(uiCss, /\.ai-meta-text-area\.ai-meta-text-area-raw\s*\{[^}]*white-space:\s*pre;/);
-    assert.match(uiCss, /\.ai-meta-text-area\.ai-meta-text-area-raw\s*\{[^}]*overflow-x:\s*auto;/);
+    // 折り返しは CSS 側で固定する。改行・インデントは保ち（pre-wrap）、
+    // 長い行は画面幅で折り、空白のない巨大トークンだけ必要に応じて折る。
+    assert.match(uiCss, /\.ai-meta-text-area\.ai-meta-text-area-raw\s*\{[^}]*white-space:\s*pre-wrap;/);
+    assert.match(uiCss, /\.ai-meta-text-area\.ai-meta-text-area-raw\s*\{[^}]*overflow-wrap:\s*anywhere;/);
+    assert.match(uiCss, /\.ai-meta-text-area\.ai-meta-text-area-raw\s*\{[^}]*word-break:\s*normal;/);
+    // 横スクロールは残さない（折り返して読む）。
+    assert.equal(/\.ai-meta-text-area\.ai-meta-text-area-raw\s*\{[^}]*overflow-x:\s*auto/.test(uiCss), false);
     assert.equal(/\.ai-meta-text-area\.ai-meta-text-area-raw\s*\{[^}]*break-all/.test(uiCss), false);
 });
 
