@@ -490,6 +490,9 @@ test('the background video request carries the Level 2 setting and marks the res
     assert.match(backgroundSource, /maxBytesCap: limits\.maxBytes,/);
     assert.match(backgroundSource, /debugAllDetections: limits\.debugAllDetections,/);
     assert.match(backgroundSource, /fullFetch: settings\?\.debugForceFullFetch === true,/);
-    assert.match(backgroundSource, /const cacheUrl = `video-metadata-v2:\$\{fullFetch === true \? 'full:' : ''\}\$\{videoUrl\}`;/);
+    assert.match(backgroundSource, /const cacheUrl = videoMetadataCacheUrl\(videoUrl, fullFetch\);/);
+    assert.match(backgroundSource, /return `video-metadata-v2:\$\{fullFetch === true \? 'full:' : ''\}\$\{videoUrl\}`;/);
+    // 取り消しも同じモードのキーを先に見る（同じ URL でも別エントリ）。
+    assert.match(backgroundSource, /cancelVideoMetadata\(request\.videoUrl, \{\s*fullFetch: settings\?\.debugForceFullFetch === true,/);
     assert.match(backgroundSource, /if \(entry\.fullFetch === true && result && typeof result === 'object'\) \{\s*result\.fullFetch = true;/);
 });

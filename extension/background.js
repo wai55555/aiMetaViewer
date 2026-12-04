@@ -1825,8 +1825,7 @@ function requestImageMetadata(imageUrl, { tabId = null, priority = ANALYSIS_PRIO
 }
 
 function requestVideoMetadata(videoUrl, { tabId = null, fullFetch = false } = {}) {
-    // Level 2 の結果は取得範囲も抑制の有無も違うため、通常取得と共有しない。
-    const cacheUrl = `video-metadata-v2:${fullFetch === true ? 'full:' : ''}${videoUrl}`;
+    const cacheUrl = videoMetadataCacheUrl(videoUrl, fullFetch);
     const existing = inFlightVideoAnalyses.get(cacheUrl);
     if (existing && !existing.settled && !existing.signal?.aborted) {
         existing.activeRefs += 1;
@@ -1884,9 +1883,16 @@ function requestVideoMetadata(videoUrl, { tabId = null, fullFetch = false } = {}
     return entry.promise;
 }
 
-function cancelVideoMetadata(videoUrl) {
-    const entry = inFlightVideoAnalyses.get(`video-metadata-v2:${videoUrl}`) ||
-        inFlightVideoAnalyses.get(`video-metadata-v2:full:${videoUrl}`);
+function videoMetadataCacheUrl(videoUrl, fullFetch) {
+    // Level 2 の結果は取得範囲も抑制の有無も違うため、通常取得と共有しない。
+    return `video-metadata-v2:${fullFetch === true ? 'full:' : ''}${videoUrl}`;
+}
+
+function cancelVideoMetadata(videoUrl, { fullFetch = false } = {}) {
+    // 開始時と同じモードのキーを先に見る（同じ URL でも Level 2 は別エントリ）。
+    const entry = inFlightVideoAnalyses.get(videoMetadataCacheUrl(videoUrl, fullFetch)) ||
+        inFlightVideoAnalyses.get(videoMetadataCacheUrl(videoUrl, false)) ||
+        inFlightVideoAnalyses.get(videoMetadataCacheUrl(videoUrl, true));
     if (!entry || entry.settled || entry.activeRefs <= 0) return false;
     entry.activeRefs -= 1;
     if (entry.activeRefs > 0 || !entry.controller) return false;
@@ -2838,7 +2844,9 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
     }
 
     if (request.action === 'cancelVideoMetadata') {
-        const cancelled = cancelVideoMetadata(request.videoUrl);
+        const cancelled = cancelVideoMetadata(request.videoUrl, {
+            fullFetch: settings?.debugForceFullFetch === true,
+        });
         debugLog({
             category: 'cancelled',
             phase: 'background',
