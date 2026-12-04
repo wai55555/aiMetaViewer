@@ -1824,8 +1824,9 @@ function requestImageMetadata(imageUrl, { tabId = null, priority = ANALYSIS_PRIO
     return entry.promise;
 }
 
-function requestVideoMetadata(videoUrl, { tabId = null } = {}) {
-    const cacheUrl = `video-metadata-v2:${videoUrl}`;
+function requestVideoMetadata(videoUrl, { tabId = null, fullFetch = false } = {}) {
+    // Level 2 の結果は取得範囲も抑制の有無も違うため、通常取得と共有しない。
+    const cacheUrl = `video-metadata-v2:${fullFetch === true ? 'full:' : ''}${videoUrl}`;
     const existing = inFlightVideoAnalyses.get(cacheUrl);
     if (existing && !existing.settled && !existing.signal?.aborted) {
         existing.activeRefs += 1;
@@ -1839,6 +1840,7 @@ function requestVideoMetadata(videoUrl, { tabId = null } = {}) {
         activeRefs: 1,
         settled: false,
         tabId,
+        fullFetch: fullFetch === true,
         promise: null,
     };
     inFlightVideoAnalyses.set(cacheUrl, entry);
@@ -1851,7 +1853,14 @@ function requestVideoMetadata(videoUrl, { tabId = null } = {}) {
                 order: ANALYSIS_ORDER_LIFO,
                 signal: entry.signal,
             });
-            return await handleFetchVideoMetadata(videoUrl, entry.signal, cacheUrl);
+            const result = await handleFetchVideoMetadata(videoUrl, entry.signal, cacheUrl, {
+                fullFetch: entry.fullFetch === true,
+            });
+            // 強制フル取得で得た結果であることを、画像経路と同じ印で示す。
+            if (entry.fullFetch === true && result && typeof result === 'object') {
+                result.fullFetch = true;
+            }
+            return result;
         } catch (error) {
             return {
                 success: false,
@@ -1876,7 +1885,8 @@ function requestVideoMetadata(videoUrl, { tabId = null } = {}) {
 }
 
 function cancelVideoMetadata(videoUrl) {
-    const entry = inFlightVideoAnalyses.get(`video-metadata-v2:${videoUrl}`);
+    const entry = inFlightVideoAnalyses.get(`video-metadata-v2:${videoUrl}`) ||
+        inFlightVideoAnalyses.get(`video-metadata-v2:full:${videoUrl}`);
     if (!entry || entry.settled || entry.activeRefs <= 0) return false;
     entry.activeRefs -= 1;
     if (entry.activeRefs > 0 || !entry.controller) return false;
@@ -2163,6 +2173,34 @@ function mergeWebpStreamMetadata(metadata, result) {
  * @param {boolean} fullFetch - Level 2（強制フル取得）か
  * @returns {number}
  */
+/**
+ * 動画メタデータ取得の範囲。Level 2（強制フル取得）のときだけ広げる。
+ * 通常時は従来の上限をそのまま返す（ベースライン不変）。
+ * @param {boolean} fullFetch
+ * @returns {{maxBytes:number, headBytes:number, maxReads:number,
+ *   maxTagBytes:number, maxBoxes:number, debugAllDetections:boolean}}
+ */
+function videoMetadataLimits(fullFetch) {
+    if (fullFetch !== true) {
+        return {
+            maxBytes: VIDEO_METADATA_MAX_BYTES,
+            headBytes: VIDEO_METADATA_HEAD_BYTES,
+            maxReads: WEBM_MAX_RANGE_READS,
+            maxTagBytes: WEBM_MAX_TAG_BYTES,
+            maxBoxes: 64,
+            debugAllDetections: false,
+        };
+    }
+    return {
+        maxBytes: VIDEO_METADATA_LEVEL2_MAX_BYTES,
+        headBytes: VIDEO_METADATA_LEVEL2_HEAD_BYTES,
+        maxReads: WEBM_LEVEL2_MAX_RANGE_READS,
+        maxTagBytes: WEBM_LEVEL2_MAX_TAG_BYTES,
+        maxBoxes: VIDEO_LEVEL2_MAX_BOXES,
+        debugAllDetections: true,
+    };
+}
+
 function fullFetchSizeLimit(fullFetch) {
     return fullFetch === true ? FULL_FETCH_LEVEL2_SIZE_LIMIT : FULL_FETCH_SIZE_LIMIT;
 }
@@ -2741,7 +2779,10 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
             sendResponse({ success: false, analysisState: 'failure', diagnostics: { category: 'message', phase: 'background', errorType: 'invalid-response' } });
             return false;
         }
-        requestVideoMetadata(request.videoUrl, { tabId: sender?.tab?.id ?? null })
+        requestVideoMetadata(request.videoUrl, {
+            tabId: sender?.tab?.id ?? null,
+            fullFetch: settings?.debugForceFullFetch === true,
+        })
             .then(sendResponse)
             .catch(() => sendResponse({
                 success: false,
@@ -3257,7 +3298,7 @@ async function handleCivitaiZipDownload(images, context) {
  * @param {AbortSignal|null} signal
  * @param {string} cacheUrl
  */
-async function handleFetchVideoMetadata(videoUrl, signal, cacheUrl) {
+async function handleFetchVideoMetadata(videoUrl, signal, cacheUrl, options = {}) {
     if (typeof initializationState !== 'undefined' &&
         typeof INITIALIZATION_STATES !== 'undefined' &&
         initializationState === INITIALIZATION_STATES.FATAL) {
@@ -3285,6 +3326,14 @@ async function handleFetchVideoMetadata(videoUrl, signal, cacheUrl) {
     }
 
     debugLog({ category: 'acquisition', phase: 'background', event: 'request-start', urlId });
+    // Level 2 では画像経路と同じく取得範囲を広げ、検知抑制を外す。
+    const limits = videoMetadataLimits(options.fullFetch === true);
+    const parserOptions = extra => ({
+        maxBytesCap: limits.maxBytes,
+        maxTagBytesCap: limits.maxTagBytes,
+        debugAllDetections: limits.debugAllDetections,
+        ...extra,
+    });
     const isFile = parsedUrl.protocol === 'file:';
     let totalSize = null;
     let totalFetched = 0;
@@ -3306,7 +3355,7 @@ async function handleFetchVideoMetadata(videoUrl, signal, cacheUrl) {
     const fetchBytes = async (offset, length) => {
         if (aborted()) throw createAnalysisAbortError();
         if (!Number.isSafeInteger(offset) || !Number.isSafeInteger(length) || offset < 0 || length < 1) return null;
-        if (length > VIDEO_METADATA_MAX_BYTES) {
+        if (length > limits.maxBytes) {
             fetchBudgetBlocked = true;
             return null;
         }
@@ -3324,7 +3373,7 @@ async function handleFetchVideoMetadata(videoUrl, signal, cacheUrl) {
             // バリデータが無い CDN でも取得を続ける（total の不一致で改変は検出できる）。
             rangeIdentityUnavailable = true;
         }
-        if (totalFetched + length > VIDEO_METADATA_MAX_BYTES) {
+        if (totalFetched + length > limits.maxBytes) {
             fetchBudgetBlocked = true;
             return null;
         }
@@ -3414,7 +3463,7 @@ async function handleFetchVideoMetadata(videoUrl, signal, cacheUrl) {
             }
             // A server can ignore a later Range request after earlier 206 responses.
             // Count that full-body fallback against the bytes already fetched.
-            const remainingBytes = VIDEO_METADATA_MAX_BYTES - totalFetched;
+            const remainingBytes = limits.maxBytes - totalFetched;
             const body = await readVideoResponsePrefix(response, remainingBytes, controller.signal);
             if (controller.signal.aborted) throw createAnalysisAbortError();
             rangeIgnoredBody = body.bytes;
@@ -3492,16 +3541,16 @@ async function handleFetchVideoMetadata(videoUrl, signal, cacheUrl) {
             return { success: false, analysisState: 'failure', diagnostics: { category: 'parser', phase: 'background', errorType: 'import' } };
         }
 
-        const head = await fetchBytes(0, VIDEO_METADATA_HEAD_BYTES);
+        const head = await fetchBytes(0, limits.headBytes);
         const wholeResourceAvailable = rangeIgnoredComplete ||
             (!rangeIgnoredOverLimit && head && Number.isSafeInteger(totalSize) && head.length >= totalSize);
         if (!head || head.length < 4) {
             if (rangeIgnoredComplete && rangeIgnoredBody) {
                 const fullFormat = detectVideoContainer(rangeIgnoredBody);
-                return buildResult(extractVideoMetadata(rangeIgnoredBody, { format: fullFormat || undefined, inputComplete: true, totalSize }));
+                return buildResult(extractVideoMetadata(rangeIgnoredBody, parserOptions({ format: fullFormat || undefined, inputComplete: true, totalSize })));
             }
             if (wholeResourceAvailable && head) {
-                return buildResult(extractVideoMetadata(head, { inputComplete: true, totalSize }));
+                return buildResult(extractVideoMetadata(head, parserOptions({ inputComplete: true, totalSize })));
             }
             return buildResult({ parserState: rangeIgnoredOverLimit ? 'resource-limit' : 'unresolved', reason: 'head-unavailable' });
         }
@@ -3509,41 +3558,45 @@ async function handleFetchVideoMetadata(videoUrl, signal, cacheUrl) {
         if (!format) return buildResult({ parserState: wholeResourceAvailable ? 'unsupported-format' : 'unresolved', format: 'unknown' });
 
         if (rangeIgnoredComplete && rangeIgnoredBody) {
-            return buildResult(extractVideoMetadata(rangeIgnoredBody, {
+            return buildResult(extractVideoMetadata(rangeIgnoredBody, parserOptions({
                 format,
                 inputComplete: true,
                 totalSize: rangeIgnoredBody.length,
-            }));
+            })));
         }
 
         if (format === 'webm') {
             const result = await scanWebmVideoMetadata(fetchBytes, totalSize, {
-                maxBytes: VIDEO_METADATA_MAX_BYTES,
-                maxReads: WEBM_MAX_RANGE_READS,
-                maxTagBytes: WEBM_MAX_TAG_BYTES,
+                maxBytes: limits.maxBytes,
+                maxReads: limits.maxReads,
+                maxTagBytes: limits.maxTagBytes,
+                maxBytesCap: limits.maxBytes,
+                maxReadsCap: limits.maxReads,
+                maxTagBytesCap: limits.maxTagBytes,
+                debugAllDetections: limits.debugAllDetections,
             });
             return buildResult(result);
         }
 
         const headComplete = totalSize !== null && head.length >= totalSize;
-        let result = extractVideoMetadata(head, { format, inputComplete: headComplete, totalSize });
+        let result = extractVideoMetadata(head, parserOptions({ format, inputComplete: headComplete, totalSize }));
         if (result.parserState === 'resolved') return buildResult(result);
         if (headComplete && result.parserState === 'empty-confirmed') return buildResult(result);
 
         // If a moov atom begins in the head but exceeds it, fetch that atom exactly.
-        if (result.moovStart !== undefined && result.moovSize > 0 && result.moovSize > VIDEO_METADATA_MAX_BYTES - totalFetched) {
+        if (result.moovStart !== undefined && result.moovSize > 0 && result.moovSize > limits.maxBytes - totalFetched) {
             return buildResult({ parserState: 'resource-limit', reason: 'moov-byte-budget' });
         }
         if (result.moovStart !== undefined && result.moovSize > 0) {
             const moovBytes = await fetchBytes(result.moovStart, result.moovSize);
             if (moovBytes) {
-                const moovResult = extractVideoMetadata(moovBytes, {
+                const moovResult = extractVideoMetadata(moovBytes, parserOptions({
                     format,
                     startOffset: result.moovStart,
                     inputComplete: true,
                     totalSize,
                     atBoxBoundary: true,
-                });
+                }));
                 if (['resolved', 'empty-confirmed', 'resource-limit'].includes(moovResult.parserState)) return buildResult(moovResult);
                 result = moovResult;
             }
@@ -3551,7 +3604,7 @@ async function handleFetchVideoMetadata(videoUrl, signal, cacheUrl) {
 
         if (rangeIgnoredBody) {
             if (rangeIgnoredComplete) {
-                return buildResult(extractVideoMetadata(rangeIgnoredBody, { format, inputComplete: true, totalSize }));
+                return buildResult(extractVideoMetadata(rangeIgnoredBody, parserOptions({ format, inputComplete: true, totalSize })));
             }
             return buildResult({ parserState: 'unresolved', reason: rangeIgnoredOverLimit ? 'resource-limit' : 'head-incomplete' });
         }
@@ -3559,8 +3612,11 @@ async function handleFetchVideoMetadata(videoUrl, signal, cacheUrl) {
         if (Number.isSafeInteger(totalSize) && totalSize > 0 && Number.isSafeInteger(result.nextBoxOffset)) {
             const scanResult = await scanMp4VideoMetadata(fetchBytes, totalSize, {
                 startOffset: result.nextBoxOffset,
-                maxBytes: Math.max(0, VIDEO_METADATA_MAX_BYTES - totalFetched),
-                maxBoxes: 64,
+                maxBytes: Math.max(0, limits.maxBytes - totalFetched),
+                maxBoxes: limits.maxBoxes,
+                maxBytesCap: limits.maxBytes,
+                maxBoxesCap: limits.maxBoxes,
+                debugAllDetections: limits.debugAllDetections,
             });
             if (['resolved', 'empty-confirmed', 'resource-limit'].includes(scanResult.parserState)) return buildResult(scanResult);
             result = scanResult;

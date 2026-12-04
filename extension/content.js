@@ -764,37 +764,10 @@ async function checkImageMetadata(img, requestOptions = {}) {
     let failureResponse = null;
     // Level 2（強制フル取得）の応答か。バッジの色分けに使う。
     let fullFetchResult = false;
-    const classifyResponse = (response) => {
-        const explicitState = response?.analysisState;
-        if (['resolved', 'confirmed-empty', 'unresolved', 'failure'].includes(explicitState)) {
-            if (explicitState === 'resolved') {
-                const hasMetadata = response?.success === true && response.metadata &&
-                    typeof response.metadata === 'object' && Object.keys(response.metadata).length > 0;
-                if (response?.metadataPartial === true || response?.metadata?.metadataPartial === true) {
-                    return 'unresolved';
-                }
-                // 追補5 A': 画素 LSB の署名だけを確認できた PNG は、通常メタデータが
-                // 無くてもバッジを出す（全文抽出はモーダルでオンデマンド）。
-                if (response?.stealthCandidate === true) return 'resolved';
-                return hasMetadata ? 'resolved' : 'failure';
-            }
-            if (explicitState === 'confirmed-empty') {
-                const hasUnexpectedMetadata = response?.metadata &&
-                    typeof response.metadata === 'object' && Object.keys(response.metadata).length > 0;
-                return response?.success === true && !hasUnexpectedMetadata
-                    ? 'confirmed-empty'
-                    : 'failure';
-            }
-            return response?.success === false ? explicitState : 'failure';
-        }
-        // analysisState をまだ返さない既存 HTTP 応答との後方互換分類。
-        if (response?.success === true && response.metadata && typeof response.metadata === 'object') {
-            if (response.metadataPartial === true || response.metadata.metadataPartial === true) return 'unresolved';
-            if (response.stealthCandidate === true) return 'resolved';
-            return Object.keys(response.metadata).length > 0 ? 'resolved' : 'confirmed-empty';
-        }
-        return 'failure';
-    };
+    // バッジ化は応答そのものを共通ヘルパーへ渡す。
+    let resolvedResponse = null;
+    // 応答の分類はバッジ側の共通規則を使う（経路ごとに複製しない）。
+    const classifyResponse = classifyMetadataResponse;
 
     try {
         // targetUrl が配列の場合（Pixivのサムネイルなど）、順次試行
@@ -874,6 +847,7 @@ async function checkImageMetadata(img, requestOptions = {}) {
                 });
                 if (responseState === 'resolved') {
                     metadata = response.metadata;
+                    resolvedResponse = response;
                     fullFetchResult = response.fullFetch === true;
                     if (debugAllDetections && response.debug && metadata && typeof metadata === 'object' &&
                         metadata.__debugDetection === undefined) {
@@ -1023,7 +997,15 @@ async function checkImageMetadata(img, requestOptions = {}) {
             }
 
             // バッジを追加（Level 2 のフル取得はバッジの色を変えて区別する）。
-            addBadgeToImage(img, metadata, successUrl || src, { fullFetch: fullFetchResult });
+            if (resolvedResponse) {
+                applyMetadataResultToBadge(img, { ...resolvedResponse, metadata }, {
+                    kind: 'image',
+                    originalUrl: successUrl || src,
+                });
+            } else {
+                // 応答を控えていない経路（再解析の再利用）は従来どおり直接付ける。
+                addBadgeToImage(img, metadata, successUrl || src, { fullFetch: fullFetchResult });
+            }
         } else {
             // confirmed-emptyだけを通常のメタデータなし経路へ渡す。
             debugLog('[AI Meta Viewer] No metadata found, removing badge if exists:', {

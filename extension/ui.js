@@ -3683,50 +3683,18 @@ async function checkMetadataForElement(el) {
     // 処理済みフラグを一時的に立てる
     processedImages.set(el, { processing: true });
 
-    const classifyResponse = (response) => {
-        const explicitState = response?.analysisState;
-        if (['resolved', 'confirmed-empty', 'unresolved', 'failure'].includes(explicitState)) {
-            if (explicitState === 'resolved') {
-                const hasMetadata = response?.success === true && response.metadata &&
-                    typeof response.metadata === 'object' && Object.keys(response.metadata).length > 0;
-                if (response?.metadataPartial === true || response?.metadata?.metadataPartial === true) {
-                    return 'unresolved';
-                }
-                // 追補5 A': 画素 LSB の署名だけを確認できた PNG は、通常メタデータが
-                // 無くてもバッジを出す（全文抽出はモーダルでオンデマンド）。
-                if (response?.stealthCandidate === true) return 'resolved';
-                return hasMetadata ? 'resolved' : 'failure';
-            }
-            if (explicitState === 'confirmed-empty') {
-                const hasUnexpectedMetadata = response?.metadata &&
-                    typeof response.metadata === 'object' && Object.keys(response.metadata).length > 0;
-                return response?.success === true && !hasUnexpectedMetadata
-                    ? 'confirmed-empty'
-                    : 'failure';
-            }
-            return response?.success === false ? explicitState : 'failure';
-        }
-        if (response?.success === true && response.metadata && typeof response.metadata === 'object') {
-            if (response.metadataPartial === true || response.metadata.metadataPartial === true) return 'unresolved';
-            if (response.stealthCandidate === true) return 'resolved';
-            return Object.keys(response.metadata).length > 0 ? 'resolved' : 'confirmed-empty';
-        }
-        return 'failure';
-    };
-
     try {
         const response = await sendMessageToBrave({
             action: 'fetchImageMetadata',
             imageUrl: url
         });
 
-        const responseState = classifyResponse(response);
-        if (responseState === 'resolved') {
-            addBadgeToElement(el, response.metadata, url);
-        } else if (responseState === 'confirmed-empty') {
-            // confirmed-emptyは既存のリンク解析契約どおりバッジを除去する。
-            removeBadge(el);
-        } else {
+        // 分類・バッジ化はバッジ側の共通規則に任せる（応答の fullFetch も
+        // そのまま渡る）。
+        const applied = applyMetadataResultToBadge(el, response, { originalUrl: url });
+        const responseState = applied.state;
+        // resolved はバッジ付与、confirmed-empty は除去までヘルパーが済ませる。
+        if (responseState !== 'resolved' && responseState !== 'confirmed-empty') {
             // failure/unresolvedはempty処理へ降格させず、再解析可能にする。
             logContentAnalysisFailure(response && typeof response === 'object'
                 ? { ...response, success: false, analysisState: responseState }
@@ -3954,11 +3922,17 @@ async function runVideoAnalysis(element, url) {
                 return;
             }
 
-            const hasMetadata = response?.success === true && response.metadata &&
-                typeof response.metadata === 'object' && Object.keys(response.metadata).length > 0;
-            if (response?.analysisState === 'resolved' && hasMetadata) {
-                videoDebug('analysis resolved', { keys: Object.keys(response.metadata).length });
-                if (addBadgeToElement(element, response.metadata, candidate, { mediaType: 'video' })) {
+            const responseState = classifyMetadataResponse(response);
+            if (responseState === 'resolved') {
+                videoDebug('analysis resolved', {
+                    keys: Object.keys(response.metadata || {}).length,
+                    fullFetch: response?.fullFetch === true,
+                });
+                const applied = applyMetadataResultToBadge(element, response, {
+                    originalUrl: candidate,
+                    mediaType: 'video',
+                });
+                if (applied.added === true) {
                     videoAnalyzedSources.set(element, videoSourceKey(url));
                 }
                 return;

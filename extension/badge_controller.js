@@ -206,14 +206,16 @@ function hasNormalDisplaySignal(metadata) {
  * 判定にしたいので、通常のゲートでも出る結果は「View Metadata」のままにする
  * （強制取得したことは背景色で分かる）。通常なら抑止される結果だけ DEBUG に
  * する。Level 1（全検知）は従来どおりすべて DEBUG。
+ *
+ * 復帰の可否は、設定（Level 2 のみ）と結果そのもの（通常の表示シグナルの有無）
+ * だけで決める。取得経路がどうフラグを立てたかには依存しない。
  * @param {HTMLElement} badge
  */
 function applyDebugBadgeLabel(badge) {
     const debugAllDetections = window.settings?.debugAllDetections === true;
     const fullFetchMode = window.settings?.debugForceFullFetch === true;
     if (!debugAllDetections && !fullFetchMode) return;
-    const fullFetch = badge && badge._fullFetch === true;
-    if (fullFetchMode && !debugAllDetections && fullFetch && hasNormalDisplaySignal(badge._metadata)) {
+    if (fullFetchMode && !debugAllDetections && hasNormalDisplaySignal(badge && badge._metadata)) {
         badge.textContent = 'View Metadata';
         badge.title = 'Click to view image metadata';
         if (badge.dataset && typeof badge.dataset === 'object') delete badge.dataset.debug;
@@ -688,6 +690,76 @@ function attachBadgeToWebPage(img, badge) {
     });
 
     debugLog('[AI Meta Viewer] Badge registered for image, total badges:', processedImages.size);
+}
+
+/**
+ * 解析応答を分類する。取得経路（画像・動画・リンク・アダプター）に依らず
+ * 同じ規則で判定する。
+ * @param {Object} response - background の解析応答
+ * @returns {'resolved'|'confirmed-empty'|'unresolved'|'failure'}
+ */
+function classifyMetadataResponse(response) {
+    const explicitState = response?.analysisState;
+    if (['resolved', 'confirmed-empty', 'unresolved', 'failure'].includes(explicitState)) {
+        if (explicitState === 'resolved') {
+            const hasMetadata = response?.success === true && response.metadata &&
+                typeof response.metadata === 'object' && Object.keys(response.metadata).length > 0;
+            if (response?.metadataPartial === true || response?.metadata?.metadataPartial === true) {
+                return 'unresolved';
+            }
+            // 画素 LSB の署名だけを確認できた PNG は、通常メタデータが無くても
+            // バッジを出す（全文抽出はモーダルでオンデマンド）。
+            if (response?.stealthCandidate === true) return 'resolved';
+            return hasMetadata ? 'resolved' : 'failure';
+        }
+        if (explicitState === 'confirmed-empty') {
+            const hasUnexpectedMetadata = response?.metadata &&
+                typeof response.metadata === 'object' && Object.keys(response.metadata).length > 0;
+            return response?.success === true && !hasUnexpectedMetadata
+                ? 'confirmed-empty'
+                : 'failure';
+        }
+        return response?.success === false ? explicitState : 'failure';
+    }
+    // analysisState をまだ返さない既存 HTTP 応答との後方互換分類。
+    if (response?.success === true && response.metadata && typeof response.metadata === 'object') {
+        if (response.metadataPartial === true || response.metadata.metadataPartial === true) return 'unresolved';
+        if (response.stealthCandidate === true) return 'resolved';
+        return Object.keys(response.metadata).length > 0 ? 'resolved' : 'confirmed-empty';
+    }
+    return 'failure';
+}
+
+/**
+ * 解析応答をバッジへ反映する（4 経路の共通入口）。
+ *
+ * 分類・バッジの付与/除去・Level 2 の印はここだけで決める。呼び出し側は
+ * 取得エンジンと、その結果を渡すことだけを担う。
+ * @param {Element} el - バッジ対象（img / video / a）
+ * @param {Object} response - background の解析応答
+ * @param {{originalUrl?: string, mediaType?: string, kind?: 'element'|'image'}} [options]
+ * @returns {{state: string, added: boolean, fullFetch: boolean}}
+ */
+function applyMetadataResultToBadge(el, response, options = {}) {
+    const state = classifyMetadataResponse(response);
+    const fullFetch = response?.fullFetch === true;
+    const mediaType = options?.mediaType === 'video' ? 'video' : 'image';
+    const originalUrl = options?.originalUrl ||
+        (el && (el.currentSrc || el.src || el.href)) || '';
+    if (state === 'resolved') {
+        const metadata = response && response.metadata;
+        if (options?.kind === 'image') {
+            addBadgeToImage(el, metadata, originalUrl, { fullFetch });
+            return { state, added: true, fullFetch };
+        }
+        const added = addBadgeToElement(el, metadata, originalUrl, { mediaType, fullFetch }) === true;
+        return { state, added, fullFetch };
+    }
+    if (state === 'confirmed-empty') {
+        removeBadge(el);
+        return { state, added: false, fullFetch };
+    }
+    return { state, added: false, fullFetch };
 }
 
 /**
