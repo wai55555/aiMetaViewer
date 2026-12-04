@@ -67,6 +67,7 @@
                 "settings_loader.js",
                 "content_runtime.js",
                 "badge_controller.js",
+                "video_observation_seam.js",
                 "content.js"
             ],
             "css": [
