@@ -347,8 +347,46 @@ test('a failed click reports the error instead of doing nothing visible', () => 
         });
 });
 
-test('the modal still opens when a section cannot be built', () => {
-    assert.match(uiSource, /let sectionModel = \[\];\s*try \{\s*sectionModel = buildSections\(metadata\);\s*\} catch \(error\) \{\s*sectionModel = \[\];\s*\}/);
-    assert.match(uiSource, /let gridRows = \[\];\s*try \{\s*gridRows = buildGrid\(metadata\);\s*\} catch \(error\) \{\s*gridRows = \[\];\s*\}/);
-    assert.match(uiSource, /let generatorName = '';\s*try \{\s*generatorName = attributionLabel\(metadata \|\| \{\}\);\s*\} catch \(error\) \{\s*generatorName = '';\s*\}/);
+test('the modal still opens when a section cannot be built, and the reason is kept', () => {
+    // 構築は個別に隔離し、失敗した内容はログと通知に残す（空のモーダルだけにしない）。
+    const start = uiSource.indexOf('function buildModalModel(metadata, notify)');
+    assert.ok(start > 0, 'buildModalModel is present');
+    let depth = 0;
+    let end = -1;
+    for (let index = uiSource.indexOf('{', start); index < uiSource.length; index += 1) {
+        if (uiSource[index] === '{') depth += 1;
+        else if (uiSource[index] === '}') {
+            depth -= 1;
+            if (depth === 0) { end = index + 1; break; }
+        }
+    }
+    assert.ok(end > start, 'buildModalModel is closed');
+    const logs = [];
+    const notices = [];
+    const context = {
+        console,
+        Object,
+        Array,
+        String,
+        Error,
+        buildSections: () => { throw new Error('bad record shape'); },
+        buildGrid: () => [{ key: 'Seed', value: '1' }],
+        attributionLabel: () => 'ComfyUI',
+        debugLog: (...args) => logs.push(args),
+    };
+    vm.createContext(context);
+    vm.runInContext(
+        `${uiSource.slice(start, end)}\nglobalThis.__build = buildModalModel;`,
+        context,
+        { filename: 'build-modal-model.js' }
+    );
+    const result = context.__build({ bad: true }, (message, type) => notices.push([message, type]));
+    assert.deepEqual(Array.from(result.sectionModel), [], 'the failed part falls back to empty');
+    assert.deepEqual(Array.from(result.gridRows), [{ key: 'Seed', value: '1' }], 'other parts still work');
+    assert.equal(result.generatorName, 'ComfyUI');
+    assert.equal(result.buildFailures.length, 1);
+    assert.equal(result.buildFailures[0].label, 'sections');
+    assert.equal(result.buildFailures[0].message, 'bad record shape');
+    assert.equal(logs.length, 1, 'the failure is logged');
+    assert.equal(notices.length, 1, 'the user is told');
 });

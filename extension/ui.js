@@ -2524,6 +2524,43 @@ function buildSectionDisplayText(text, cap = SECTION_TEXT_RENDER_LIMIT) {
     return notes.length > 0 ? `${limited.text}\n\n${notes.join('\n')}` : limited.text;
 }
 
+/**
+ * モーダルの表示内容を組み立てる。記録の形が想定外でもモーダルは開けるよう、
+ * 各構築を個別に隔離し、失敗したら空の内容で続行する。失敗の理由はログと
+ * 短い通知に残す（空のモーダルだけが出て原因が消えるのを防ぐ）。
+ * @param {Object} metadata
+ * @param {(message: string, type?: string) => void} [notify]
+ * @returns {{sectionModel: Array, gridRows: Array, generatorName: string,
+ *   buildFailures: Array<{label: string, name: string, message: string}>}}
+ */
+function buildModalModel(metadata, notify) {
+    const buildFailures = [];
+    const attempt = (label, build, fallback) => {
+        try {
+            return build();
+        } catch (error) {
+            buildFailures.push({
+                label,
+                name: typeof error?.name === 'string' ? error.name : 'Error',
+                message: typeof error?.message === 'string' ? error.message.slice(0, 200) : '',
+            });
+            return fallback;
+        }
+    };
+    const sectionModel = attempt('sections', () => buildSections(metadata), []);
+    const gridRows = attempt('grid', () => buildGrid(metadata), []);
+    const generatorName = attempt('generator', () => attributionLabel(metadata || {}), '');
+    if (buildFailures.length > 0) {
+        if (typeof debugLog === 'function') {
+            debugLog('[AI Meta Viewer] Failed to build modal content.', buildFailures);
+        }
+        if (typeof notify === 'function') {
+            notify('Some metadata sections could not be rendered.', 'error');
+        }
+    }
+    return { sectionModel, gridRows, generatorName, buildFailures };
+}
+
 async function createModal(metadata, imageUrl = null, options = {}) {
     const mediaType = options?.mediaType === 'video' ? 'video' : 'image';
     let loadedSectionStates = {};
@@ -2534,24 +2571,7 @@ async function createModal(metadata, imageUrl = null, options = {}) {
     }
 
     // 記録の形が想定外でも、モーダル自体は必ず開く（ボタンが無反応になるのを防ぐ）。
-    let sectionModel = [];
-    try {
-        sectionModel = buildSections(metadata);
-    } catch (error) {
-        sectionModel = [];
-    }
-    let gridRows = [];
-    try {
-        gridRows = buildGrid(metadata);
-    } catch (error) {
-        gridRows = [];
-    }
-    let generatorName = '';
-    try {
-        generatorName = attributionLabel(metadata || {});
-    } catch (error) {
-        generatorName = '';
-    }
+    const { sectionModel, gridRows, generatorName, buildFailures } = buildModalModel(metadata, showNotification);
     const modalSettings = window.settings && typeof window.settings === 'object'
         ? window.settings
         : {};

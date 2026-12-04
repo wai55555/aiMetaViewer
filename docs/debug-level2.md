@@ -136,4 +136,4 @@ Range を使わず full-body 取得し、バッジは背景色が Level 2 の色
 - ローカルHTTPサーバの観測: 画像取得に Range ヘッダなし（full-body GET）
 - UI: `DEBUG` バッジ、`Debug Detections`、`"forcedFullFetch": true`、
   Stealth / Software の担体を確認
-- 自動テスト: `node --test tests/metadata/*.test.cjs` 691 pass / 0 fail
+- 自動テスト: `node --test tests/metadata/*.test.cjs` 694 pass / 0 fail

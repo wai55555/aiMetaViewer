@@ -1284,3 +1284,80 @@ test('a video analysis shows an analyzing badge until it finishes', () => {
     assert.match(uiSource, /if \(analyzingBadge\) \{\s*try \{ removeAnalyzingBadge\(analyzingBadge\); \} catch \(error\) \{ \/\* ignore \*\/ \}\s*\}/);
     assert.match(uiSource, /if \(window\.settings && window\.settings\.showAnalyzingBadge === false\) return null;/);
 });
+
+/* ------------------------------------- 引き継いだ Analyzing を必ず片付ける */
+
+function loadContentHelper(name, endMarker) {
+    const start = contentSource.indexOf(`function ${name}(`);
+    assert.ok(start > 0, `${name} is present`);
+    // 終端マーカー（`\n}\n`）は閉じ括弧を含めて切り出す。
+    const end = contentSource.indexOf(endMarker, start);
+    assert.ok(end > start, `${name} end marker`);
+    const sliceEnd = endMarker === '\n}\n' ? end + 2 : end;
+    const context = vm.createContext({ Object, Array, String, Boolean, WeakMap, Map });
+    vm.runInContext(
+        `${contentSource.slice(start, sliceEnd)}\nglobalThis.__helper = ${name};`,
+        context,
+        { filename: `${name}.js` }
+    );
+    return { helper: context.__helper, context };
+}
+
+test('an adopted analyzing badge is registered so the run can clear it', () => {
+    const { helper } = loadContentHelper('createAnalyzingBadgeStateForRun', '\n}\n');
+    const registered = new Map();
+    const register = (img, state) => registered.set(img, state);
+    const img = { id: 'img' };
+    const badge = { id: 'badge' };
+
+    const adopted = helper(img, 7, badge, register);
+    assert.equal(adopted.badge, badge);
+    assert.equal(adopted.runId, 7);
+    assert.equal(registered.get(img), adopted, 'the run owns the adopted badge');
+
+    // 引き継ぎが無い場合は登録しない（既存の解析中バッジを消さない）。
+    registered.clear();
+    const fresh = helper(img, 8, null, register);
+    assert.equal(fresh.badge, null);
+    assert.equal(registered.size, 0);
+});
+
+test('the analysis clears the adopted badge when it finishes', () => {
+    // 引き継いだ状態は runId 付きで登録され、finally の clearImageAnalyzingBadge(img, runId)
+    // と一致する（一致しないとバッジが残る）。
+    assert.match(contentSource, /const analyzingBadgeState = createAnalyzingBadgeStateForRun\(\s*img,\s*runId,\s*takePendingAnalyzingBadge\(img\),\s*\(target, state\) => imageAnalyzingBadgeStates\.set\(target, state\),\s*\);/);
+    assert.match(contentSource, /clearImageAnalyzingBadge\(img, runId\);/);
+});
+
+test('a broken adapter does not stop the pending check for the others', () => {
+    const start = contentSource.indexOf('function adapterAnalysisPending(img)');
+    const end = contentSource.indexOf('\n}\n', start) + 3;
+    assert.ok(start > 0 && end > start, 'adapterAnalysisPending is present');
+    const context = vm.createContext({ Array, String, Boolean });
+    vm.runInContext(
+        `${contentSource.slice(start, end)}\nglobalThis.__pending = adapterAnalysisPending;`,
+        context,
+        { filename: 'adapter-pending.js' }
+    );
+    const img = {};
+    const throwingAdapter = {
+        match: () => { throw new Error('broken adapter'); },
+        isAnalysisPending: () => true,
+    };
+    const pendingAdapter = {
+        match: () => true,
+        isAnalysisPending: () => true,
+    };
+    // 先頭のアダプターが例外を投げても、後続が保留中なら true。
+    context.window = { SiteAdapters: [throwingAdapter, pendingAdapter] };
+    assert.equal(context.__pending(img), true);
+
+    // isAnalysisPending が投げる場合も後続を見る。
+    const throwingPending = { match: () => true, isAnalysisPending: () => { throw new Error('boom'); } };
+    context.window.SiteAdapters = [throwingPending, pendingAdapter];
+    assert.equal(context.__pending(img), true);
+
+    // どのアダプターも保留でなければ false。
+    context.window.SiteAdapters = [throwingAdapter, { match: () => false, isAnalysisPending: () => true }];
+    assert.equal(context.__pending(img), false);
+});

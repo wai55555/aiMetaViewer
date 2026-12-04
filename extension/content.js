@@ -516,7 +516,25 @@ function takePendingAnalyzingBadge(img) {
 }
 
 /**
+ * 解析へ引き継ぐ「解析中」バッジの状態を作る。
+ *
+ * 引き継いだバッジは、この解析の状態として登録しないと完了時の片付け
+ * （clearImageAnalyzingBadge）が見つけられず、画面に残ってしまう。
+ * @param {HTMLImageElement} img
+ * @param {number} runId
+ * @param {Object|null} adoptedBadge - 保留表示から引き継いだバッジ
+ * @param {(img: HTMLImageElement, state: Object) => void} register
+ * @returns {Object} 解析中の状態
+ */
+function createAnalyzingBadgeStateForRun(img, runId, adoptedBadge, register) {
+    const state = { runId, badge: adoptedBadge || null, timer: null };
+    if (state.badge && typeof register === 'function') register(img, state);
+    return state;
+}
+
+/**
  * アダプターが「原本の解決待ち」と言っているか。
+ * 壊れたアダプターは飛ばし、後続のアダプターの判定を止めない。
  * @param {Element} img
  * @returns {boolean}
  */
@@ -524,11 +542,18 @@ function adapterAnalysisPending(img) {
     if (!Array.isArray(window.SiteAdapters)) return false;
     for (const adapter of window.SiteAdapters) {
         if (!adapter || typeof adapter.match !== 'function' || typeof adapter.isAnalysisPending !== 'function') continue;
+        let matched = false;
         try {
-            if (adapter.match() !== true) continue;
+            matched = adapter.match() === true;
+        } catch (error) {
+            // 壊れたアダプターは飛ばす（後続の判定を止めない）。
+            continue;
+        }
+        if (!matched) continue;
+        try {
             if (adapter.isAnalysisPending(img) === true) return true;
         } catch (error) {
-            return false;
+            continue;
         }
     }
     return false;
@@ -878,8 +903,14 @@ async function checkImageMetadata(img, requestOptions = {}) {
     const shouldShowBadge = shouldShowAnalyzingBadge({ isPixiv, isLocalFile, isLinkedImage }, settings);
 
     // 保留表示が出ていれば、そのバッジを解析中の表示として引き継ぐ
-    // （消えてから出し直すまでの無表示を作らない）。
-    const analyzingBadgeState = { runId, badge: takePendingAnalyzingBadge(img), timer: null };
+    // （消えてから出し直すまでの無表示を作らない）。引き継いだバッジは
+    // この解析の状態として登録し、完了時に片付けられるようにする。
+    const analyzingBadgeState = createAnalyzingBadgeStateForRun(
+        img,
+        runId,
+        takePendingAnalyzingBadge(img),
+        (target, state) => imageAnalyzingBadgeStates.set(target, state),
+    );
     const scheduleAnalyzingBadge = () => {
         if (analyzingBadgeState.badge || analyzingBadgeState.timer !== null || !shouldShowBadge || !settings.showAnalyzingBadge) return;
         imageAnalyzingBadgeStates.set(img, analyzingBadgeState);
