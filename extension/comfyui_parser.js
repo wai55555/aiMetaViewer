@@ -1136,17 +1136,24 @@
      * @param {Object} node
      * @returns {boolean}
      */
-    function isShapeAnchor(node) {
+    function isShapeAnchor(node, graph) {
         if (!node || typeof node !== 'object') return false;
         const inputs = node.inputs || {};
-        const isLink = name => Array.isArray(inputs[name]) && inputs[name].length >= 1;
+        // 接続は API 形式（配列）と UI 形式（正規化済みの inbound）の両方を見る。
+        // UI 形式ではリンクが `inputs` の配列ではなくグラフ側にしか無い。
+        const inbound = graph && graph.inbound ? graph.inbound.get(node.id) || [] : [];
+        const isLink = name => {
+            const raw = inputs[name];
+            if (Array.isArray(raw) && raw.length >= 1) return true;
+            return inbound.some(link => String(link.name || '').toLowerCase() === name);
+        };
         if (!isLink('positive') || !isLink('negative')) return false;
         const isScalar = name => inputs[name] != null && !Array.isArray(inputs[name]) && display(inputs[name]) !== '';
         return isScalar('seed') || isScalar('noise_seed') || isScalar('steps');
     }
 
-    function isSamplerLike(node) {
-        return SAMPLER_TYPE.test(node.type) || isShapeAnchor(node);
+    function isSamplerLike(node, graph) {
+        return SAMPLER_TYPE.test(node.type) || isShapeAnchor(node, graph);
     }
 
     /**
@@ -1162,13 +1169,23 @@
         const ports = [];
         const unattributed = [];
         const visited = new Set();
-        const walk = (id, depth) => {
+        // 接続先の出力スロットが検証済みなら、その側（0=正 / 1=負）を引き継ぐ。
+        const slotPortName = link => {
+            const target = graph.nodes.get(String(link.originId));
+            if (!target) return '';
+            const semantic = outputSlotSemantic(target, link.originSlot);
+            return semantic === 'positive' || semantic === 'negative' ? semantic : '';
+        };
+        const walk = (id, depth, inherit = { port: '', zeroed: false, side: '' }) => {
             if (depth > 8 || visited.has(String(id)) || !consumeGraphWork(budget)) return;
             const node = graph.nodes.get(String(id));
             if (!node) return;
             visited.add(String(id));
+            // ConditioningZeroOut は受け取った条件付けを捨てる。有効なプロンプト
+            // として帰属させず、呼び出し側が注記付きで残せるようにする。
+            const zeroed = inherit.zeroed === true || /^ConditioningZeroOut$/i.test(node.type);
             if (isTextCarrier(node)) {
-                ports.push({ port: 'positive', link: { originId: node.id, originSlot: 0 } });
+                ports.push({ port: inherit.port || 'positive', link: { originId: node.id, originSlot: 0 }, zeroed });
                 return;
             }
             const conditioningLinks = [];
@@ -1176,16 +1193,25 @@
                 if (!consumeGraphWork(budget)) return;
                 const name = String(link.name || '').toLowerCase();
                 if (name === 'positive' || name === 'negative') {
-                    ports.push({ port: name, link });
+                    // 検証済みの出力スロットから入ってきた場合は、その側だけを辿る
+                    // （負側の出力を正として取り込まない）。
+                    if (inherit.side && name !== inherit.side) continue;
+                    ports.push({ port: name, link, zeroed });
                 } else if (name === 'guider') {
-                    walk(link.originId, depth + 1);
+                    walk(link.originId, depth + 1, { port: '', zeroed, side: '' });
                 } else if (name === 'conditioning' || /^conditioning_\d+$/.test(name)) {
                     conditioningLinks.push(link);
                 }
             }
             if (conditioningLinks.length === 1) {
                 // 中継が続く場合は 1 段下まで辿る（Director → Guide 等）。
-                walk(conditioningLinks[0].originId, depth + 1);
+                const link = conditioningLinks[0];
+                const slotPort = slotPortName(link);
+                walk(link.originId, depth + 1, {
+                    port: slotPort || inherit.port,
+                    zeroed,
+                    side: slotPort || inherit.side,
+                });
             } else if (conditioningLinks.length > 1) {
                 // 中継ノードが複数の条件付けを持つ: どちらが正負か決めない。
                 // 未接続の下書きと混ぜず、帰属不明として残す。
@@ -1256,7 +1282,7 @@
         // 生成アンカー: サンプラーかテキストエンコーダ。これが無いグラフは
         // 後処理グラフ（VHS_VideoCombine 等）であり、Unconnected を出さない。
         const hasGenerationAnchor = allNodes.some(node =>
-            SAMPLER_TYPE.test(node.type) || TEXT_TYPE.test(node.type) || isShapeAnchor(node));
+            SAMPLER_TYPE.test(node.type) || TEXT_TYPE.test(node.type) || isShapeAnchor(node, graph));
         // ガイダー鎖（Director／Guide／Guider）があるグラフだけ、サンプラーの
         // `guider` 入力から条件付けを辿る。無いグラフではコストを増やさない（D1）。
         const hasGuiderChain = allNodes.some(node => GUIDER_CHAIN_TYPE.test(node.type));
@@ -1307,7 +1333,7 @@
                 const node = graph.nodes.get(id);
                 if (!node) continue;
                 if (SAMPLER_TYPE.test(node.type)) samplers.push(node);
-                else if (isShapeAnchor(node)) anchorOnly.push(node);
+                else if (isShapeAnchor(node, graph)) anchorOnly.push(node);
             }
             // 正負のテキストは、名前で分かるサンプラーと形で判定したアンカーの両方から
             // 辿る（アンカーに接続されたテキストを Unconnected に出さない）。
@@ -1353,17 +1379,18 @@
                     if (budget.exhausted) break;
                 }
                 for (const port of ['positive', 'negative']) {
-                    for (const entry of promptPorts) {
+                    for (const portEntry of promptPorts) {
                         if (!consumeGraphWork(budget)) break;
-                        if (entry.port !== port) continue;
-                        const link = entry.link;
+                        if (portEntry.port !== port) continue;
+                        const link = portEntry.link;
+                        const portZeroed = portEntry.zeroed === true;
                         const traversal = textNodesFrom(graph, link.originId, link.originSlot, budget, port, textState);
                         for (const id of traversal.promptNodeIds) connectedPromptIds.add(id);
                         const entries = traversal.entries;
                         const destination = port === 'positive' ? positive : negative;
                         const destinationSeen = port === 'positive' ? positiveSeen : negativeSeen;
                         for (const entry of entries) {
-                            if (entry.zeroed) {
+                            if (entry.zeroed || portZeroed) {
                                 // ゼロ化された条件付けは有効なプロンプトではない。
                                 // 消さずに、ゼロ化されたことが分かる形で残す。
                                 if (!addUniqueBounded(result.unconnected, resultSeen.unconnected, {
@@ -1669,15 +1696,18 @@
         return keys.includes('signed_hash') || keys.includes('actual_prompts');
     }
 
-    function parsePlatformRecord(value) {
+    function parsePlatformRecord(value, options = {}) {
         const parsed = parseJson(value) || value;
         if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
         if (looksLikeGraphRecord(parsed)) return null;
-        if (looksLikeNovelAiRecord(parsed)) return null;
+        // NovelAI の記録は UI 側の専用解釈に任せる。ただしその担体（Comment）だけ
+        // が対象で、`generation_data` などの担体はここで構造化して表示する。
+        const novelAiExcluded = options.allowNovelAi !== true;
+        if (novelAiExcluded && looksLikeNovelAiRecord(parsed)) return null;
         const record = unwrapPlatformRecord(parsed);
         if (!record || typeof record !== 'object' || Array.isArray(record)) return null;
         if (looksLikeGraphRecord(record)) return null;
-        if (looksLikeNovelAiRecord(record)) return null;
+        if (novelAiExcluded && looksLikeNovelAiRecord(record)) return null;
         const positive = readPlatformField(record, 'positive');
         const negative = readPlatformField(record, 'negative');
         const grid = [];
@@ -1838,7 +1868,9 @@
             ['Comment', source.Comment],
         ]) {
             if (value == null || value === '') continue;
-            const record = parsePlatformRecord(value);
+            // Comment 担体の NovelAI 記録は UI 側の専用解釈が扱う。それ以外の
+            // 担体（generation_data / extraMetadata 等）はここで構造化する。
+            const record = parsePlatformRecord(value, { allowNovelAi: label !== 'Comment' });
             if (record) records.push({ label, record });
         }
 

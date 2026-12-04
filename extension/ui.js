@@ -1099,10 +1099,12 @@ function buildSectionsInternal(metadata) {
             /(?:v4|caption|char|negative|undesired)/i.test(entry.path) &&
             entry.path !== 'prompt' && entry.path !== 'uc'
         );
-        if (comment && !hasNovelAiV4Prompt && !hasV4LikeCaptions) {
+        const actualPrompts = novelAiActualPrompts(comment);
+        // V5 の記録は v4_prompt を持たないが、actual_prompts に実際に使われた
+        // 本文がある。旧形式の分岐へ流すとテンプレート側の prompt を出してしまう。
+        if (comment && !hasNovelAiV4Prompt && !hasV4LikeCaptions && !actualPrompts.positive) {
             return buildNovelAiLegacySections(source, comment, carrierPrefix);
         }
-        const actualPrompts = novelAiActualPrompts(comment);
         const v4Base = safeGet(comment, 'v4_prompt.caption.base_caption');
         const legacyBase = safeGet(comment, 'prompt');
         // 実際に使われたプロンプト（actual_prompts）があれば、それを最優先の正とする。

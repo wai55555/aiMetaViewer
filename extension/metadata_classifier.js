@@ -258,6 +258,8 @@
 
     // グラフ内のサンプラー（名前で分かるもの）と、抽出できるパラメータ。
     const SAMPLER_NAME = /(?:KSampler|SamplerCustom)/i;
+    // 名前が近いだけで実際にはサンプリングしないノード（サンプラー選択）。
+    const NOT_SAMPLER_NAME = /^KSamplerSelect$/i;
     const GRAPH_PARAM_KEYS = ['seed', 'noise_seed', 'steps', 'cfg'];
 
     function hasScalarValue(value) {
@@ -309,7 +311,7 @@
             const hasPorts = Array.isArray(objectInputs.positive) && Array.isArray(objectInputs.negative);
             const hasParam = GRAPH_PARAM_KEYS.some(key => hasScalarValue(objectInputs[key])) ||
                 widgetValues.some(hasScalarValue);
-            if (SAMPLER_NAME.test(type) && (hasParam || hasPorts)) return true;
+            if (SAMPLER_NAME.test(type) && !NOT_SAMPLER_NAME.test(type) && (hasParam || hasPorts)) return true;
             if (hasPorts && hasParam) return true;
         }
         return false;

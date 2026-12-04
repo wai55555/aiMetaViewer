@@ -299,6 +299,132 @@ test('actual_prompts wins over the template prompts', () => {
     assert.deepEqual(Array.from(negative.dataFields), ['parameters.actual_prompts']);
 });
 
+test('a V5 record without v4_prompt still shows the actual prompts', () => {
+    // V5 は v4_prompt を持たない。旧形式の分岐へ流すとテンプレート側の prompt が出る。
+    const record = novelAiRecord({
+        actual_prompts: { positive: 'actual positive' },
+    });
+    delete record.v4_prompt;
+    delete record.v4_negative_prompt;
+    const sections = loadUi().buildSections({ parameters: JSON.stringify(record) });
+    const positive = sections.find(section => section.id === 'positive');
+    assert.equal(positive.text, 'actual positive', 'the used prompt wins over the template prompt');
+    assert.deepEqual(Array.from(positive.dataFields), ['parameters.actual_prompts']);
+    // 負プロンプトは従来どおりテンプレート側（uc）から読む。
+    const negative = sections.find(section => section.id === 'negative');
+    assert.equal(negative.text, 'template negative');
+});
+
 test('a NovelAI record in parameters is not read as a platform record', () => {
     assert.equal(ComfyUIParser.parsePlatformRecord(novelAiRecord()), null);
+});
+
+/* ------------------------------------------- レビュー指摘（継ぎ目と担体の解釈） */
+
+test('a shape anchor is recognised in a UI workflow as well as in an API prompt', () => {
+    const api = summarize({ prompt: {
+        '1': { class_type: 'CLIPTextEncode', inputs: { text: 'api positive' } },
+        '2': { class_type: 'CLIPTextEncode', inputs: { text: 'api negative' } },
+        '3': {
+            class_type: 'FaceDetailer',
+            inputs: { positive: ['1', 0], negative: ['2', 0], seed: 7, steps: 20, cfg: 5 },
+        },
+        '4': { class_type: 'SaveImage', inputs: { images: ['3', 0] } },
+    } });
+    assert.deepEqual(texts(api.positive), ['api positive']);
+    assert.equal(api.grid.some(row => row.key === 'Steps' && row.value === '20'), true);
+
+    // UI 形式: リンクは graph.links にしか無く、widget は inputs の名前付き値。
+    const workflow = summarize({ workflow: {
+        nodes: [
+            { id: 1, type: 'CLIPTextEncode', widgets_values: ['ui positive'], inputs: [] },
+            { id: 2, type: 'CLIPTextEncode', widgets_values: ['ui negative'], inputs: [] },
+            {
+                id: 3,
+                type: 'FaceDetailer',
+                inputs: [
+                    { name: 'positive', link: 1 },
+                    { name: 'negative', link: 2 },
+                    { name: 'seed', value: 7 },
+                    { name: 'steps', value: 20 },
+                ],
+            },
+            { id: 4, type: 'SaveImage', inputs: [{ name: 'images', link: 3 }] },
+        ],
+        links: [
+            [1, 1, 0, 3, 0, 'CONDITIONING'],
+            [2, 2, 0, 3, 1, 'CONDITIONING'],
+            [3, 3, 0, 4, 0, 'IMAGE'],
+        ],
+    } });
+    assert.deepEqual(texts(workflow.positive), ['ui positive']);
+    assert.deepEqual(texts(workflow.negative), ['ui negative']);
+    assert.equal(workflow.grid.some(row => row.key === 'Steps' && row.value === '20'), true);
+});
+
+test('a zeroed conditioning on the guider chain is not an effective prompt', () => {
+    const result = summarize({ prompt: {
+        '1': { class_type: 'CLIPTextEncode', inputs: { text: 'discarded prompt' } },
+        '2': { class_type: 'ConditioningZeroOut', inputs: { conditioning: ['1', 0] } },
+        '3': { class_type: 'BasicGuider', inputs: { conditioning: ['2', 0] } },
+        '4': { class_type: 'SamplerCustomAdvanced', inputs: { guider: ['3', 0] } },
+        '5': { class_type: 'SaveImage', inputs: { images: ['4', 0] } },
+    } });
+    assert.deepEqual(texts(result.positive), [], 'the zeroed prompt is not a positive prompt');
+    assert.equal(
+        result.unconnected.some(entry => entry.text === 'discarded prompt' && /ConditioningZeroOut/.test(entry.label)),
+        true,
+        'it stays visible as a zeroed branch'
+    );
+});
+
+test('a guider chain keeps the side of a verified output slot', () => {
+    const result = summarize({ prompt: {
+        '1': { class_type: 'CLIPTextEncode', inputs: { text: 'slot positive' } },
+        '2': { class_type: 'CLIPTextEncode', inputs: { text: 'slot negative' } },
+        '3': {
+            class_type: 'LTXVConditioning',
+            inputs: { positive: ['1', 0], negative: ['2', 0] },
+        },
+        // 中継は conditioning だけを持ち、どのスロットから来たかはリンクが持つ。
+        '4': { class_type: 'Some Guider Relay', inputs: { conditioning: ['3', 1] } },
+        '5': { class_type: 'SamplerCustomAdvanced', inputs: { guider: ['4', 0] } },
+        '6': { class_type: 'SaveImage', inputs: { images: ['5', 0] } },
+    } });
+    assert.deepEqual(texts(result.negative), ['slot negative'], 'slot 1 is the negative side');
+    assert.deepEqual(texts(result.positive), []);
+});
+
+test('a NovelAI record in generation_data keeps its structured display', () => {
+    const record = JSON.stringify({
+        prompt: 'a cat on a windowsill',
+        uc: 'blurry, lowres',
+        seed: 42,
+        steps: 28,
+        sampler: 'k_euler',
+    });
+    const result = summarize({ extraMetadata: record });
+    assert.deepEqual(texts(result.positive), ['a cat on a windowsill']);
+    assert.deepEqual(texts(result.negative), ['blurry, lowres']);
+    assert.equal(result.grid.some(row => row.key === 'Seed' && row.value === '42'), true);
+    assert.equal(result.grid.some(row => row.key === 'Steps' && row.value === '28'), true);
+
+    // Comment 担体は UI 側の専用解釈が扱うため、ここでは記録にしない。
+    const comment = summarize({ Comment: record });
+    assert.deepEqual(comment.positive, []);
+});
+
+test('a sampler selector alone is not a generation signal', () => {
+    const classifier = require('../../extension/metadata_classifier.js');
+    const selectorOnly = {
+        prompt: {
+            '1': { class_type: 'KSamplerSelect', inputs: { sampler_name: 'euler' } },
+            '2': { class_type: 'BasicScheduler', inputs: { steps: 30 } },
+        },
+    };
+    assert.equal(classifier.hasGraphGenerationSignal(selectorOnly.prompt), false);
+    const real = { prompt: { '1': { class_type: 'KSampler', inputs: { seed: 1, steps: 20 } } } };
+    assert.equal(classifier.hasGraphGenerationSignal(real.prompt), true);
+    const advanced = { prompt: { '1': { class_type: 'SamplerCustomAdvanced', inputs: { noise_seed: 3, steps: 12 } } } };
+    assert.equal(classifier.hasGraphGenerationSignal(advanced.prompt), true);
 });
