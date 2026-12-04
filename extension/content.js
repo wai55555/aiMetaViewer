@@ -554,6 +554,23 @@ function clearActiveAnalysis(img) {
 }
 
 /**
+ * 解析中のバッジを出すか。
+ *
+ * 既定は Pixiv とローカルファイルだけ。加えて、サイトアダプターが原本を解決した
+ * 画像（＝この拡張が解析対象として扱っている画像）も同じように知らせる。原本の
+ * 解決結果がキャッシュに残っているかどうかで表示が変わると、同じページを開き
+ * 直しただけで反応が無いように見えてしまうため。
+ * @param {{isPixiv: boolean, isLocalFile: boolean, isLinkedImage: boolean}} flags
+ * @param {Object} settings
+ * @returns {boolean}
+ */
+function shouldShowAnalyzingBadge(flags, settings) {
+    if (settings && settings.analyzeEverywhere === true) return true;
+    if (!flags) return false;
+    return flags.isPixiv === true || flags.isLocalFile === true || flags.isLinkedImage === true;
+}
+
+/**
  * 画像のメタデータを確認する
  * @param {HTMLImageElement} img - 対象画像要素
  * @param {Object} [requestOptions] - 解析要求のオプション
@@ -738,13 +755,8 @@ async function checkImageMetadata(img, requestOptions = {}) {
     const runId = beginImageAnalysisRun(img);
     logImageDiagnostic('analysis-start', img, { runId, processed: true });
 
-    // Pixivまたはローカルファイル、または全サイト設定が有効な場合、解析中バッジを表示
     const isLocalFile = targetUrl && (Array.isArray(targetUrl) ? targetUrl[0] : targetUrl).startsWith('file://');
-
-    let shouldShowBadge = isPixiv || isLocalFile;
-    if (settings.analyzeEverywhere) {
-        shouldShowBadge = true;
-    }
+    const shouldShowBadge = shouldShowAnalyzingBadge({ isPixiv, isLocalFile, isLinkedImage }, settings);
 
     const analyzingBadgeState = { runId, badge: null, timer: null };
     const scheduleAnalyzingBadge = () => {

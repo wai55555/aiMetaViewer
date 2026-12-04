@@ -30,7 +30,7 @@
         "message": "解析中を表示"
     },
     "descShowAnalyzingBadge": {
-        "message": "メタデータチェック中に\"Analyzing...\"を表示します（Pixivのみ）"
+        "message": "メタデータチェック中に\"Analyzing...\"を表示します（Pixiv・ローカルファイル・原本を解決するサイト）"
     },
     "sectionScanner": {
         "message": "拡張機能ボタン"

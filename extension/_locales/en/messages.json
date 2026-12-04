@@ -30,13 +30,13 @@
     "message": "Show Analyzing Badge"
   },
   "descShowAnalyzingBadge": {
-    "message": "Display \"Analyzing...\" badge while checking metadata (Pixiv only)"
+    "message": "Display \"Analyzing...\" badge while checking metadata (Pixiv, local files, and sites where the extension resolves the original)"
   },
   "labelAnalyzeEverywhere": {
     "message": "Show Analyzing Badge Everywhere"
   },
   "descAnalyzeEverywhere": {
-    "message": "Display \"Analyzing...\" badge on all sites (Default: Pixiv & Local only)"
+    "message": "Display \"Analyzing...\" badge on every site, including pages where the extension does not resolve an original (Default: Pixiv, local files and adapter targets only)"
   },
   "sectionScanner": {
     "message": "Extension Button"
