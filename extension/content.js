@@ -600,6 +600,18 @@ function getImageDiagnosticId(img) {
     return imageDiagnosticIds.get(img);
 }
 
+/**
+ * この解析が画像の現在の解析か。
+ * 見切られた旧解析の遅れた応答が、再開した解析の共有マーカー
+ * （実行中リクエスト・対象 URL の登録）を消さないための判定。
+ * @param {HTMLImageElement} img
+ * @param {number} runId
+ * @returns {boolean}
+ */
+function isCurrentImageAnalysisRun(img, runId) {
+    return imageAnalysisRunIds.get(img) === runId;
+}
+
 function beginImageAnalysisRun(img) {
     nextImageAnalysisRunId += 1;
     imageAnalysisRunIds.set(img, nextImageAnalysisRunId);
@@ -1001,7 +1013,8 @@ async function checkImageMetadata(img, requestOptions = {}) {
                     activeRequest: true,
                 });
                 const response = await sendMessageToBrave(message);
-                activeImageRequests.delete(img);
+                // 再開した解析が同じ画像を登録している場合は消さない。
+                if (isCurrentImageAnalysisRun(img, runId)) activeImageRequests.delete(img);
 
                 const responseState = classifyResponse(response);
                 logImageDiagnostic('response', img, {
@@ -1072,7 +1085,7 @@ async function checkImageMetadata(img, requestOptions = {}) {
                         diagnostics: { category: 'response-contract', phase: 'content' }
                     };
             } catch (e) {
-                activeImageRequests.delete(img);
+                if (isCurrentImageAnalysisRun(img, runId)) activeImageRequests.delete(img);
                 const isTransientMessageFailure = isTransientExtensionContextError(e);
                 failureResponse = {
                     success: false,
@@ -1894,8 +1907,9 @@ const viewportAnalysisQueue = {
      */
     start(img, entry) {
         const guard = { abandoned: false };
-        const timer = setTimeout(() => this.abandon(img, 'stalled'), RUNNING_ANALYSIS_TIMEOUT_MS);
-        this.running.set(img, { startedAt: Date.now(), timer, guard });
+        const runningEntry = { startedAt: Date.now(), timer: null, guard };
+        runningEntry.timer = setTimeout(() => this.abandon(img, 'stalled'), RUNNING_ANALYSIS_TIMEOUT_MS);
+        this.running.set(img, runningEntry);
         const action = entry && entry.hover
             ? 'fetchImageMetadataForHover'
             : 'fetchImageMetadataForViewport';
@@ -1904,8 +1918,13 @@ const viewportAnalysisQueue = {
                 debugLog('[AI Meta Viewer] Viewport analysis failed:', error?.message);
             })
             .finally(() => {
-                const runningEntry = this.running.get(img);
-                if (runningEntry && runningEntry.timer != null) clearTimeout(runningEntry.timer);
+                // 見切られた旧解析の遅れた応答が、再開した解析の記録を消さないよう、
+                // 実行中の記録が自分自身のときだけ後始末する。
+                if (this.running.get(img) !== runningEntry) {
+                    this.drain();
+                    return;
+                }
+                if (runningEntry.timer != null) clearTimeout(runningEntry.timer);
                 this.running.delete(img);
                 const sourceChangedDuringAnalysis = imageSourceRechecks.has(img);
                 imageSourceRechecks.delete(img);

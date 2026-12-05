@@ -295,3 +295,115 @@ test('the lifecycle hooks run the health check', () => {
     assert.match(contentSource, /startQueueLifecycleWatch\(\);/);
     assert.match(contentSource, /viewportAnalysisQueue\.resetForNavigation\('spa-url-change'\);/);
 });
+
+/* ------------------------- 見切り後の再開と、旧解析の遅れた応答の後始末 */
+
+function loadStartHarness() {
+    const timers = [];
+    const clearedTimers = [];
+    const deferreds = [];
+    const analysisClears = [];
+    const processed = new Map();
+    const analyzedSources = new Map();
+    const processedImagesRef = processed;
+    const context = {
+        console,
+        Map,
+        Set,
+        WeakMap,
+        Object,
+        Array,
+        String,
+        Number,
+        Boolean,
+        Date,
+        JSON,
+        Promise,
+        Error,
+        RUNNING_ANALYSIS_TIMEOUT_MS: 4 * 60 * 1000,
+        imageSourceRechecks: new Set(),
+        activeImageRequests: new Set(),
+        processedImages: processedImagesRef,
+        imageAnalyzedSources: analyzedSources,
+        clearActiveAnalysis: img => analysisClears.push(img),
+        logImageDiagnostic: () => {},
+        debugLog: () => {},
+        setTimeout: (fn, ms) => {
+            timers.push({ fn, ms });
+            return timers.length;
+        },
+        clearTimeout: id => {
+            clearedTimers.push(id);
+        },
+        checkImageMetadata: () => {
+            let resolve;
+            let reject;
+            const promise = new Promise((res, rej) => { resolve = res; reject = rej; });
+            deferreds.push({ promise, resolve, reject });
+            return promise;
+        },
+    };
+    context.window = context;
+    vm.createContext(context);
+    vm.runInContext(
+        `${sliceMethod('start')}\nglobalThis.__start = start;`,
+        context,
+        { filename: 'queue-start.js' }
+    );
+    const queue = {
+        running: new Map(),
+        afterRunCallbacks: new Map(),
+        observer: { observe: () => {}, unobserve: () => {} },
+        drains: 0,
+        drain() { this.drains += 1; },
+        abandon: null,
+    };
+    queue.start = context.__start.bind(queue);
+    return { queue, timers, clearedTimers, deferreds, analysisClears, processed };
+}
+
+test('a late response from an abandoned analysis leaves the restarted one alone', async () => {
+    const harness = loadStartHarness();
+    const img = makeImg();
+    const guard = { abandoned: false };
+
+    // 旧解析（見切られる側）。
+    harness.queue.start(img, { hover: false });
+    const first = harness.deferreds[0];
+    const firstEntry = harness.queue.running.get(img);
+    assert.ok(firstEntry, 'the first analysis is registered');
+
+    // 見切り: 枠を解放し、遅延応答に破棄の印を付ける。
+    harness.queue.running.delete(img);
+    firstEntry.guard.abandoned = true;
+
+    // 再開した解析。
+    harness.queue.start(img, { hover: false });
+    const second = harness.deferreds[1];
+    const secondEntry = harness.queue.running.get(img);
+    assert.ok(secondEntry && secondEntry !== firstEntry, 'a new entry is registered');
+
+    // 旧解析の遅れた応答が後始末を走らせる。
+    first.resolve({ success: true, metadata: {} });
+    await new Promise(resolve => setImmediate(resolve));
+
+    assert.equal(harness.queue.running.get(img), secondEntry, 'the restarted analysis stays registered');
+    assert.equal(harness.clearedTimers.includes(secondEntry.timer), false, 'its watchdog is not cleared');
+    assert.equal(harness.analysisClears.includes(img), false, 'the shared markers are not cleared by the old run');
+
+    // 再開した解析が終われば、通常どおり片付く。
+    second.resolve({ success: false, analysisState: 'failure' });
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(harness.queue.running.has(img), false, 'the restarted analysis cleans up when it settles');
+});
+
+test('the response cleanup only touches the shared markers of the current run', () => {
+    const guardIndex = contentSource.indexOf('function isCurrentImageAnalysisRun(img, runId)');
+    assert.ok(guardIndex > 0, 'the ownership check exists');
+    assert.match(contentSource, /return imageAnalysisRunIds\.get\(img\) === runId;/);
+    // 応答後と例外時の共有マーカー削除は、現在の解析のものだけ。
+    const cleanups = contentSource.match(/if \(isCurrentImageAnalysisRun\(img, runId\)\) activeImageRequests\.delete\(img\);/g) || [];
+    assert.equal(cleanups.length, 2, 'both cleanup points are guarded');
+    const bare = contentSource.match(/^\s*activeImageRequests\.delete\(img\);/gm) || [];
+    assert.equal(bare.length, 0, 'no unguarded cleanup is left');
+});
