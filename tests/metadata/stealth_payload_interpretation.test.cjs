@@ -529,3 +529,29 @@ test('real Comment or Description keeps the marker off a chunk-set payload', () 
     const setWithV5 = STEALTH_CHUNK_SET({ Comment: v5 });
     assert.equal(marked({ Description: 'description text', 'Stealth PNG Info (Alpha)': setWithV5 }), true);
 });
+
+test('graph carriers are weighed in the order the modal reads them', () => {
+    const ui = loadUi();
+    const marked = metadata => ui.buildSections(metadata).some(section => section.id === 'stealthOrigin');
+    const apiGraph = JSON.stringify({
+        '1': { class_type: 'CLIPTextEncode', inputs: { text: 'real positive' } },
+        '2': { class_type: 'CLIPTextEncode', inputs: { text: 'real negative' } },
+        '3': { class_type: 'KSampler', inputs: { seed: 1, steps: 20, cfg: 7, positive: ['1', 0], negative: ['2', 0] } },
+        '4': { class_type: 'SaveImage', inputs: { images: ['3', 0] } },
+    });
+    const workflowGraph = JSON.stringify({ nodes: [{ id: 1, type: 'KSampler', widgets_values: [1, 20] }], links: [] });
+
+    // 実 prompt のグラフが表示を担う（集合は workflow を持つ）→ 印を出さない。
+    const realPrompt = { prompt: apiGraph, 'Stealth PNG Info (Alpha)': STEALTH_CHUNK_SET({ workflow: workflowGraph, Software: 'NovelAI' }) };
+    assert.equal(marked(realPrompt), false);
+    assert.equal(ui.buildSections(realPrompt).some(section => section.id === 'comfySummaryPositive'), true);
+
+    // 逆方向（実 workflow ＋ 集合 prompt）は集合のグラフが表示を担うので印を出す。
+    const setPrompt = { workflow: workflowGraph, 'Stealth PNG Info (Alpha)': STEALTH_CHUNK_SET({ prompt: apiGraph, Software: 'NovelAI' }) };
+    assert.equal(marked(setPrompt), true);
+
+    // 集合だけがグラフを持つ場合も従来どおり。
+    assert.equal(marked({ 'Stealth PNG Info (Alpha)': STEALTH_CHUNK_SET({ workflow: workflowGraph }) }), true);
+    // 実チャンクだけがグラフを持ち、集合が記録を持たない場合は展開されない（従来どおり）。
+    assert.equal(marked({ prompt: apiGraph, 'Stealth PNG Info (Alpha)': STEALTH_CHUNK_SET({ Software: 'NovelAI' }) }), false);
+});

@@ -222,6 +222,27 @@ function stealthInterpretedKey(metadata) {
 }
 
 /**
+ * グラフ担体のうち、表示に使われるものをどちらが持つか。
+ *
+ * 表示側（`summarize`）は prompt → workflow → generation_data →
+ * extraMetadata → parameters の順に担体を集め、最初のものを主担体にする。
+ * ここでも同じ順序で最初に在る担体を見て、集合側か実チャンク側かを返す。
+ * @param {Object} source - 元のメタデータ（実チャンク）
+ * @param {Object} set - 展開した集合
+ * @returns {'set'|'real'|''}
+ */
+function graphCarrierOrigin(source, set) {
+    const order = ['prompt', 'workflow', 'generation_data', 'extraMetadata', 'parameters'];
+    for (const key of order) {
+        const isGraph = value => looksLikeGraphPayload(value);
+        const setHas = isGraph(set[key]);
+        if (setHas) return 'set';
+        if (isGraph(source[key])) return 'real';
+    }
+    return '';
+}
+
+/**
  * チャンク集合を展開しても、実チャンクの担体が表示に使われるか。
  *
  * 集合は実チャンクを上書きするが、集合に無い担体（本物の `parameters` や
@@ -236,13 +257,11 @@ function realChunksOutrankChunkSet(metadata, chunkSet) {
     const set = chunkSet && typeof chunkSet === 'object' ? chunkSet : {};
     const hasValue = value => value != null && value !== '';
 
-    // グラフは担体の優先順より先に読まれる。
-    const setGraph = looksLikeGraphPayload(set.prompt) || hasValue(set.workflow) ||
-        hasValue(set.generation_data) || hasValue(set.extraMetadata);
-    if (setGraph) return false;
-    const realGraph = looksLikeGraphPayload(source.prompt) || hasValue(source.workflow) ||
-        hasValue(source.generation_data) || hasValue(source.extraMetadata);
-    if (realGraph) return true;
+    // グラフ担体は表示側と同じ順（prompt → workflow → generation_data →
+    // extraMetadata → parameters）で、先に在る担体が表示を担う。
+    const graphOrigin = graphCarrierOrigin(source, set);
+    if (graphOrigin === 'set') return false;
+    if (graphOrigin === 'real') return true;
 
     // `parameters` は A1111 の担体として読まれる。集合が持てば集合、無ければ実チャンク。
     if (hasValue(set.parameters)) return false;
