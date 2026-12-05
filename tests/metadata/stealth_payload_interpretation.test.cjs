@@ -430,7 +430,9 @@ test('expanding a chunk set keeps the real text chunks visible', () => {
     const sections = ui.buildSections(metadata);
     // 展開した集合の記録は通常どおり組まれる。
     assert.equal(sectionIds(sections).includes('positive'), true);
-    assert.equal(ui.detectGenerator(metadata), 'NovelAI V5');
+    // 表示を担うのは実チャンクの `parameters` なので、帰属もそちらに合わせる
+    // （集合の Comment で名乗らない）。
+    assert.equal(ui.detectGenerator(metadata), '');
     // 実チャンクは生の内容として残る。
     const chunks = sections.find(section => section.id === 'textChunks');
     assert.ok(chunks, 'the real chunks are kept');
@@ -453,4 +455,27 @@ test('expanding a chunk set keeps the real text chunks visible', () => {
     // 実チャンクと集合が同じ内容なら、重複するセクションは出さない。
     const same = { Software: 'NovelAI', 'Stealth PNG Info (Alpha)': set };
     assert.equal(ui.buildSections(same).some(section => section.id === 'textChunks'), false);
+});
+
+test('a real parameters carrier keeps the stealth marker off the chunk-set record', () => {
+    const ui = loadUi();
+    const marked = metadata => ui.buildSections(metadata).some(section => section.id === 'stealthOrigin');
+    // 集合に parameters が無く、本物の parameters が表示を担う場合は印を出さない。
+    const setWithoutParameters = STEALTH_CHUNK_SET({ Comment: NOVELAI });
+    const withRealParameters = { parameters: A1111, 'Stealth PNG Info (Alpha)': setWithoutParameters };
+    assert.equal(marked(withRealParameters), false);
+    // 表示は本物の parameters 由来のまま。
+    const sections = ui.buildSections(withRealParameters);
+    assert.equal(sections.find(section => section.id === 'positive').text, 'a fox under snow, cinematic');
+    assert.equal(ui.detectGenerator(withRealParameters), 'Stable Diffusion WebUI');
+
+    // 本物のグラフが表示を担う場合も印を出さない。
+    assert.equal(marked({ prompt: COMFY, 'Stealth PNG Info (Alpha)': setWithoutParameters }), false);
+    assert.equal(ui.detectGenerator({ prompt: COMFY, 'Stealth PNG Info (Alpha)': setWithoutParameters }), 'ComfyUI');
+
+    // 集合だけから表示を組む場合は従来どおり印を出す。
+    assert.equal(marked({ 'Stealth PNG Info (Alpha)': setWithoutParameters }), true);
+    // 集合が parameters を持ち、それが表示に使われる場合は印を出す。
+    assert.equal(marked({ parameters: A1111, 'Stealth PNG Info (Alpha)': STEALTH_CHUNK_SET({ parameters: A1111 }) }), true);
+    assert.equal(marked({ 'Stealth PNG Info (Alpha)': STEALTH_CHUNK_SET({ parameters: A1111 }) }), true);
 });

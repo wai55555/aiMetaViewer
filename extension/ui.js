@@ -206,9 +206,12 @@ function stealthPayloadEntry(metadata) {
  * @returns {string}
  */
 function stealthInterpretedKey(metadata) {
-    if (stealthChunkSet(metadata)) {
+    const chunkSet = stealthChunkSet(metadata);
+    if (chunkSet) {
         const entry = stealthPayloadEntry(metadata);
-        return entry ? entry.key : '';
+        if (!entry) return '';
+        // 集合が上書きしない実チャンクが表示を担うなら、Stealth 由来ではない。
+        return realChunksOutrankChunkSet(metadata, chunkSet) ? '' : entry.key;
     }
     const source = metadata && typeof metadata === 'object' ? metadata : {};
     const existing = typeof source.parameters === 'string' ? source.parameters.trim() : '';
@@ -216,6 +219,28 @@ function stealthInterpretedKey(metadata) {
     const entry = stealthPayloadEntry(source);
     if (!entry) return '';
     return isStealthDisplaySource(source, entry.text) ? entry.key : '';
+}
+
+/**
+ * チャンク集合を展開しても、実チャンクの担体が表示に使われるか。
+ *
+ * 集合は実チャンクを上書きするが、集合に無い担体（本物の `parameters` や
+ * グラフ）は展開後もそのまま残り、既存の経路はそちらを先に読む。その場合は
+ * 表示がテキストチャンク由来になるため、Stealth の印を出さない。
+ * @param {Object} metadata
+ * @param {Object} chunkSet
+ * @returns {boolean}
+ */
+function realChunksOutrankChunkSet(metadata, chunkSet) {
+    const source = metadata && typeof metadata === 'object' ? metadata : {};
+    const set = chunkSet && typeof chunkSet === 'object' ? chunkSet : {};
+    const hasValue = value => value != null && value !== '';
+    if (hasValue(source.parameters) && !hasValue(set.parameters)) return true;
+    if (looksLikeGraphPayload(source.prompt) && !looksLikeGraphPayload(set.prompt)) return true;
+    if (hasValue(source.workflow) && !hasValue(set.workflow)) return true;
+    if (hasValue(source.generation_data) && !hasValue(set.generation_data)) return true;
+    if (hasValue(source.extraMetadata) && !hasValue(set.extraMetadata)) return true;
+    return false;
 }
 
 /**
@@ -345,7 +370,12 @@ function detectGenerator(metadata, allowChunkSet = true) {
     // 集合に無いキーは実チャンクのまま残す（Software 等の来歴を落とさない）。
     const chunkSet = allowChunkSet ? stealthChunkSet(metadata) : null;
     if (chunkSet) {
-        return detectGenerator({ ...(metadata || {}), ...chunkSet }, false);
+        // 実チャンクの担体が表示を担う場合は、その担体で帰属する
+        // （セクションの出所と名前が食い違わないようにする）。
+        const source = realChunksOutrankChunkSet(metadata, chunkSet)
+            ? { ...(metadata || {}) }
+            : { ...(metadata || {}), ...chunkSet };
+        return detectGenerator(source, false);
     }
     const source = withStealthCarrier(metadata);
 
