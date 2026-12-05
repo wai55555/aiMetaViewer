@@ -13,6 +13,24 @@ Stealth 候補を作らず、IDAT はフレーミング + CRC だけを見る（
 Stealth 側が通常表示に出ない。フル展開は 1024² で 70ms 級、4096² で 180ms 級かかるため、
 常時判定には戻さず、明示操作のときだけ走らせる。
 
+## 1.1 復号できた本文の扱い（表示の可否）
+
+画素 LSB の Stealth も他の担体と同じ生成記録として解釈する。
+
+| 復号状態 | 分類 | バッジ（Level 2） | モーダル |
+| --- | --- | --- | --- |
+| full（中身が A1111 本文／NovelAI JSON／ComfyUI グラフ） | 生成シグナル | `View Metadata` | その担体と同じセクション（Positive／Negative／Other Settings、NovelAI の各セクション、ComfyUI の要約） |
+| full（中身がテキストチャンク集合 JSON。値がすべて文字列） | 展開して判定（1 段） | 展開結果が生成記録なら `View Metadata` | 展開した値を通常のチャンクとして解釈（`Comment` の NovelAI、`parameters` の A1111 など）。実チャンクは `Other Settings (text chunks)` に生のまま残す。来歴キーだけの集合は従来どおり生テキスト |
+| full（上記のどれでもない） | 来歴 | `DEBUG` | 生テキストのセクションのみ |
+| partial／undecodable | 来歴 | `DEBUG` | 署名種別と回収結果（§2 の表） |
+| 署名のみ（候補） | 来歴 | `DEBUG` | — |
+
+- 解釈はモーダルのセクション構築だけでなく生成元の判定にも効かせる（A1111 本文 → Stable Diffusion WebUI、NovelAI／ComfyUI の JSON → それぞれの帰属）。
+- 担体名は `Stealth PNG Info (Alpha)` 等のまま。既に `parameters` がある画像ではそちらを優先する（優先順は変えない）。
+- Stealth の本文からセクションを組んだ場合は、モーダル見出しに `Stealth` の印（紫色のチップ、ツールチップに担体名）を出し、本文の末尾に「画素 LSB から復号した」旨の注記セクションを置く。テキストチャンクから組んだ場合と区別できるようにするため。
+- 印と注記は**実際に表示へ使われた担体**に合わせる（判定はセクションを組む過程で決めた担体とその出所だけを見る。担体ごとの近似判定は持たない。グラフ担体は表示側の選択（担体順とペア優先）の結果をそのまま使う）。`Comment` の記録や `Description` の正文が優先される画像（記録形 JSON のペイロード）では出さない。A1111 本文（`parameters` として先に読む）とグラフ（ComfyUI 経路）は Stealth 由来として出す。チャンク集合の形でも同じで、集合に無い本物の `parameters`／グラフ／`Comment`／`Description` が表示を担う場合は出さない（帰属もその担体に合わせる）。グラフ担体は表示側と同じ順（`prompt` → `workflow` → `generation_data` → `extraMetadata` → `parameters`）で、先に在る担体を表示の担体とみなす。NovelAI の正文の優先（`actual_prompts` → `Description` → v4 caption）も同じ順で判定する。
+- 全文復号の結果は、Level 2 の走査ではスキャナが metadata に `Stealth PNG Info ...` として載せる（バッジの表示可否・セクションはこのキーを見る）。オンデマンド判定の結果はモーダルの Stealth セクションに表示し、バッジの判定材料には加えない。部分復号・復号不能も表示の根拠にしない。
+
 ## 2. UI 仕様
 
 | 項目 | 挙動 |
@@ -24,7 +42,9 @@ Stealth 側が通常表示に出ない。フル展開は 1024² で 70ms 級、4
 | 初期状態 | セクションは展開（ヘッダ「Stealth Metadata (PNG LSB)」）。probe 完了までは非表示 |
 | 押下 | 「Check stealth metadata」→ 実行中は「Scanning…」＋無効化。**押した瞬間にセクションを本文先頭へ移し、スクロールも先頭へ戻す**（進捗と結果がその場で見える） |
 | 位置とスクロール | 本文を下まで読んでいても、押下・結果表示・失敗表示のいずれでも先頭へ戻す。モーダルを開いただけでは移動もスクロールもしない |
-| 成功（検出） | ペイロード本文と担体名（`Stealth PNG Info (Alpha)` 等）を表示、ボタンは消える |
+| 成功（完全復号） | ペイロード本文と担体名（`Stealth PNG Info (Alpha)` 等）を表示、ボタンは消える |
+| 成功（部分復号） | 署名種別・モード・回収バイト数を表示し、接頭辞を `pre` で示す。末尾が壊れている旨を明記し、値が閉じているフィールドだけを「部分復号からの抽出」として併記する |
+| 成功（復号不能） | 署名は一致したが復号できなかったことと、画像データが壊れている旨を表示する |
 | 成功（未検出） | 「No stealth payload found in the pixel LSBs.」 |
 | 上限・未対応 | `unsupported-stealth-*` 診断がある場合は「Not checked: …」と理由を表示 |
 | 失敗（スキャン） | 「Stealth scan failed.」＋「Retry stealth scan」で再試行可 |
@@ -124,7 +144,7 @@ Stealth 側が通常表示に出ない。フル展開は 1024² で 70ms 級、4
   - ペイロード描画後にボタンを残さない
   - 抽出側が読めないレイアウトの PNG は対象外としてセクションを出さない
 
-`node --test tests/metadata/*.test.cjs` → **569 pass / 0 fail**。
+`node --test tests/metadata/*.test.cjs` → **731 pass / 0 fail**。
 
 - `stealth_modal.test.cjs` は「ヘッダ取得に失敗したときは黙って消さず、理由と
   `Retry header check` を出す」ことも固定している（`file://` の取得制限を可視化するため）。

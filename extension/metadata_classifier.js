@@ -256,6 +256,91 @@
         return match ? match[0].replace(/\s*[:=]$/, '').toLowerCase() : '';
     }
 
+    // グラフ内のサンプラー（名前で分かるもの）と、抽出できるパラメータ。
+    const SAMPLER_NAME = /(?:KSampler|SamplerCustom)/i;
+    // 名前が近いだけで実際にはサンプリングしないノード（サンプラー選択）。
+    const NOT_SAMPLER_NAME = /^KSamplerSelect$/i;
+    const GRAPH_PARAM_KEYS = ['seed', 'noise_seed', 'steps', 'cfg'];
+
+    function hasScalarValue(value) {
+        if (value == null || Array.isArray(value)) return false;
+        return String(value).trim() !== '';
+    }
+
+    function parseStructured(value) {
+        if (value && typeof value === 'object' && !Array.isArray(value)) return value;
+        if (typeof value !== 'string') return null;
+        const text = value.trim();
+        if (!text || (text[0] !== '{' && text[0] !== '[')) return null;
+        try {
+            return JSON.parse(text);
+        } catch (_) {
+            return null;
+        }
+    }
+
+    function graphNodesOf(parsed) {
+        if (!parsed || typeof parsed !== 'object') return null;
+        if (Array.isArray(parsed.nodes)) return parsed.nodes;
+        const nodes = [];
+        for (const key of Object.keys(parsed)) {
+            const value = parsed[key];
+            if (value && typeof value === 'object' && !Array.isArray(value) &&
+                (value.class_type || value.inputs)) nodes.push(value);
+        }
+        return nodes.length > 0 ? nodes : null;
+    }
+
+    /**
+     * グラフにサンプラー（正負の両方にリンクが入り seed / steps を持つノードを
+     * 含む）が在り、seed / steps / cfg のいずれかが抽出できるか。
+     * プロンプト本文を持たない条件付けでも、これが揃えば生成記録として扱う。
+     * @param {*} value - graph carrier (object or JSON string)
+     * @returns {boolean}
+     */
+    function hasGraphGenerationSignal(value) {
+        const nodes = graphNodesOf(parseStructured(value));
+        if (!nodes) return false;
+        for (const node of nodes) {
+            if (!node || typeof node !== 'object') continue;
+            const type = String(node.class_type || node.type || '');
+            const objectInputs = node.inputs && typeof node.inputs === 'object' && !Array.isArray(node.inputs)
+                ? node.inputs
+                : {};
+            // UI 形式は接続も値も配列（{name, link} / {name, value}）で来る。
+            const arrayInputs = Array.isArray(node.inputs) ? node.inputs.filter(Boolean) : [];
+            const hasNamedPort = name => arrayInputs.some(input =>
+                String(input.name || '').toLowerCase() === name && input.link != null);
+            const hasPorts = (Array.isArray(objectInputs.positive) && Array.isArray(objectInputs.negative)) ||
+                (hasNamedPort('positive') && hasNamedPort('negative'));
+            // 抽出できるパラメータは名前で分かるものだけ。widget の並びは型ごとに
+            // 違うため、位置から seed / steps を推測しない。
+            const hasParam = GRAPH_PARAM_KEYS.some(key =>
+                hasScalarValue(objectInputs[key]) ||
+                arrayInputs.some(input => String(input.name || '').toLowerCase() === key && hasScalarValue(input.value)));
+            if (!hasParam) continue;
+            if (SAMPLER_NAME.test(type) && !NOT_SAMPLER_NAME.test(type)) return true;
+            if (hasPorts) return true;
+        }
+        return false;
+    }
+
+    /**
+     * テキストチャンク集合の形か（値がすべて文字列の JSON オブジェクト）。
+     * NovelAI の PNG はチャンク集合をまとめて JSON にした形で Stealth に埋まる
+     * ことがある。中身の解釈は 1 段だけ展開して既存の規則に任せる。
+     * @param {*} value
+     * @returns {Object|null}
+     */
+    function chunkSetOf(value) {
+        const parsed = parseStructured(value);
+        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
+        const entries = Object.entries(parsed);
+        if (entries.length === 0) return null;
+        if (!entries.every(entry => typeof entry[1] === 'string')) return null;
+        return parsed;
+    }
+
     /**
      * 散文が生成記録の様式に一致するか（REQ-G5 / D3）。
      * 言語や文面のブラックリストは作らない。既知の生成様式に当たるかだけを見る。
@@ -341,8 +426,21 @@
         // 実際のシグナルは prompt／workflow 側が持つ（D3）。
         if (normalized === 'generator') return entry(CATEGORY.PROVENANCE, 'generator-attribution');
 
-        // Stealth payloads are structured generation records.
-        if (/^stealth\s*png\s*info/i.test(rawKey)) return entry(CATEGORY.GENERATION, 'stealth-payload');
+        // Stealth payloads are generation records only when the payload itself is
+        // one: a partial or undecodable decode has no body to show, and a payload
+        // that is not a record shape stays a provenance note.
+        if (/^stealth\s*png\s*info/i.test(rawKey)) {
+            if (/·\s*(?:partial|undecodable)\b/i.test(rawKey)) {
+                return entry(CATEGORY.PROVENANCE, 'stealth-payload-unreadable');
+            }
+            if (hasGenerationText(value)) return entry(CATEGORY.GENERATION, 'stealth-payload');
+            // テキストチャンク集合の形なら、1 段展開した中身で判定する。
+            const chunkSet = chunkSetOf(value);
+            if (chunkSet && Object.values(chunkSet).some(text => hasGenerationText(text))) {
+                return entry(CATEGORY.GENERATION, 'stealth-payload-chunk-set');
+            }
+            return entry(CATEGORY.PROVENANCE, 'stealth-payload-uninterpreted');
+        }
 
         // REQ-G3: Software is provenance, never a generation signal.
         if (normalized === 'software') {
@@ -361,13 +459,17 @@
         if (GRAPH_CARRIER_KEYS.has(normalized)) {
             if (normalized === 'parameters') {
                 // REQ-C1: a graph embedded in `parameters` is a workflow, not prose.
-                return looksStructured(value)
-                    ? entry(CATEGORY.WORKFLOW, 'graph-in-parameters')
-                    : entry(CATEGORY.GENERATION, 'parameters');
+                if (!looksStructured(value)) return entry(CATEGORY.GENERATION, 'parameters');
+                // サンプラーとパラメータが揃ったグラフは生成記録として扱う
+                // （プロンプト本文を持たない条件付けでも表示の根拠になる）。
+                return hasGraphGenerationSignal(value)
+                    ? entry(CATEGORY.GENERATION, 'graph-generation-signal')
+                    : entry(CATEGORY.WORKFLOW, 'graph-in-parameters');
             }
-            return looksStructured(value)
-                ? entry(CATEGORY.WORKFLOW, 'graph')
-                : entry(CATEGORY.GENERATION, 'prompt-carrier');
+            if (!looksStructured(value)) return entry(CATEGORY.GENERATION, 'prompt-carrier');
+            return hasGraphGenerationSignal(value)
+                ? entry(CATEGORY.GENERATION, 'graph-generation-signal')
+                : entry(CATEGORY.WORKFLOW, 'graph');
         }
         if (PROMPT_CARRIER_KEYS.has(normalized)) {
             return looksStructured(value)
@@ -523,6 +625,7 @@
         isOpaqueToken,
         authenticityLabel,
         isStealthCarrierKey,
+        hasGraphGenerationSignal,
     };
 
     root.MetadataClassifier = api;

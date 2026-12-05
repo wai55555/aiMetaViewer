@@ -284,7 +284,8 @@
                             <div class="setting-label-title" data-i18n="labelShowAnalyzingBadge">Show Analyzing Badge
                             </div>
                             <div class="setting-label-desc" data-i18n="descShowAnalyzingBadge">Display "Analyzing..."
-                                badge while checking metadata (Pixiv only)</div>
+                                badge while checking metadata (Pixiv, local files, and sites where the
+                                extension resolves the original)</div>
                         </div>
                     </label>
                 </div>
@@ -295,7 +296,9 @@
                             <div class="setting-label-title" data-i18n="labelAnalyzeEverywhere">Show Analyzing Badge
                                 Everywhere</div>
                             <div class="setting-label-desc" data-i18n="descAnalyzeEverywhere">Display "Analyzing..."
-                                badge on all sites (Default: Pixiv &amp; Local only)</div>
+                                badge on every site, including pages where the extension does not
+                                resolve an original (Default: Pixiv, local files and adapter targets
+                                only)</div>
                         </div>
                     </label>
                 </div>
@@ -509,7 +512,7 @@
                         <div class="setting-label-text">
                             <div class="setting-label-title" data-i18n="labelDebugForceFullFetch">Force Full Fetch (Level 2)</div>
                             <div class="setting-label-desc" data-i18n="descDebugForceFullFetch">
-                                Skip the initial Range request and acquire from byte 0. Includes Level 1 full-detection debug. This is heavier than normal: every analysed image is downloaded in full (no Range, no cache reuse) and the full-body PNG gate throttles how many run at once, so pages with many large images get noticeably slower.
+                                Skip the initial Range request and acquire from byte 0. Includes Level 1 full-detection debug. This is heavier than normal: every analysed image is downloaded in full (no Range, no cache reuse) and the full-body PNG gate throttles how many run at once, so pages with many large images get noticeably slower. Badges for images fetched in this mode use a different background colour so they can be told apart from normal detections.
                             </div>
                         </div>
                     </label>

@@ -330,13 +330,13 @@ test('a failed PNG header probe is reported and can be retried', async () => {
     await flush();
 
     assertOrder(content, [block.section, positive], 'the reason is shown at the top');
-    assert.match(block.section.textContent, /Could not read the PNG header/);
+    assert.match(block.section.textContent, /The PNG header could not be read \(the request failed or timed out\)/);
     const retry = footer.children[0];
     assert.equal(retry.textContent, 'Retry header check');
 
     retry.click();
     await flush();
-    assert.doesNotMatch(block.section.textContent, /Could not read the PNG header/);
+    assert.doesNotMatch(block.section.textContent, /The PNG header could not be read/);
     assert.match(footer.children[0].textContent, /Check stealth metadata/);
     assert.equal(dispatch.filter(call => call.action === 'probePngInfo').length, 2);
     assert.equal(dispatch.some(call => call.action === 'scanStealthMetadata'), false);
@@ -432,4 +432,122 @@ test('a PNG whose layout the extractor cannot read is treated as out of scope', 
     assert.equal(footer.children.length, 1, 'no trigger is offered');
     assert.ok(block);
     assert.equal(dispatch.some(call => call.action === 'scanStealthMetadata'), false);
+});
+
+test('a single-line JSON payload is shown with line breaks but copied verbatim', async () => {
+    const payload = '{"prompt":"cat","steps":28}';
+    const { context, body } = loadUi({
+        probePngInfo: () => ({ success: true, format: 'png', hasAlpha: true, stealthEligible: true }),
+        scanStealthMetadata: () => ({
+            success: true,
+            stealth: { key: 'Stealth PNG Info (Alpha)', value: payload, mode: 'Alpha', compressed: false },
+        }),
+    });
+    const { block, footer } = mountStealth(context, body, 'https://example.com/json.png', {});
+    await flush();
+    footer.children[0].click();
+    await flush();
+    await flush();
+    const area = block.section.querySelector('.ai-meta-text-area');
+    assert.ok(area, 'the payload is rendered');
+    // 表示は整形（改行が入る）。
+    assert.match(area.textContent, /\n {2}"prompt"/);
+    // 原文は保持する（コピー用）。
+    assert.equal(area.aiMetaSourceText, payload);
+});
+
+test('a partial decode shows the recovered prefix, a warning and the closed fields', async () => {
+    const { context, body } = loadUi({
+        probePngInfo: () => ({ success: true, format: 'png', hasAlpha: true, stealthEligible: true }),
+        scanStealthMetadata: () => ({
+            success: true,
+            stealth: {
+                key: 'Stealth PNG Info (Alpha) · partial',
+                value: '{"prompt":"a cat","steps":',
+                state: 'partial',
+                signature: 'stealth_pnginfo',
+                mode: 'Alpha',
+                compressed: false,
+                recoveredBytes: 26,
+                fields: [{ key: 'prompt', value: 'a cat' }],
+            },
+        }),
+    });
+    const { block, footer } = mountStealth(context, body, 'https://example.com/partial.png', {});
+    await flush();
+    footer.children[0].click();
+    await flush();
+    await flush();
+
+    const text = block.section.textContent;
+    assert.match(text, /partial decode: 26 bytes recovered/);
+    assert.match(text, /stealth_pnginfo \(Alpha\)/);
+    assert.match(text, /Only the beginning of the payload could be decoded/);
+    const prefix = block.section.querySelector('.ai-meta-stealth-prefix');
+    assert.ok(prefix, 'the prefix is rendered in a pre block');
+    assert.equal(prefix.textContent, '{"prompt":"a cat","steps":');
+    // 閉じているフィールドだけを、部分復号からの抽出として併記する。
+    assert.match(text, /Fields closed before the cut/);
+    assert.match(text, /prompt/);
+    // 完全なペイロードとして見せない。
+    assert.equal(/No stealth payload found/.test(text), false);
+});
+
+test('an undecodable payload explains that the data is damaged', async () => {
+    const { context, body } = loadUi({
+        probePngInfo: () => ({ success: true, format: 'png', hasAlpha: true, stealthEligible: true }),
+        scanStealthMetadata: () => ({
+            success: true,
+            stealth: {
+                key: 'Stealth PNG Info (Alpha) · undecodable',
+                value: '',
+                state: 'undecodable',
+                signature: 'stealth_pngcomp',
+                mode: 'Alpha',
+                compressed: true,
+                recoveredBytes: 0,
+            },
+        }),
+    });
+    const { block, footer } = mountStealth(context, body, 'https://example.com/broken.png', {});
+    await flush();
+    footer.children[0].click();
+    await flush();
+    await flush();
+    const text = block.section.textContent;
+    assert.match(text, /stealth_pngcomp \(Alpha\) · compressed/);
+    assert.match(text, /payload could not be decoded/);
+    assert.match(text, /image data is damaged/);
+    assert.equal(/No stealth payload found/.test(text), false);
+});
+
+test('a probe candidate shows that a stealth signature was detected', async () => {
+    const { context, body } = loadUi({
+        probePngInfo: () => ({ success: true, format: 'png', hasAlpha: true, stealthEligible: true }),
+    });
+    const metadata = { stealthCandidate: true, stealthSignature: 'stealth_pnginfo', stealthState: 'partial' };
+    const { block } = mountStealth(context, body, 'https://example.com/candidate.png', metadata);
+    await flush();
+    const text = block.section.textContent;
+    assert.match(text, /A stealth_pnginfo signature was detected/);
+    assert.match(text, /last scan recovered only a prefix/);
+});
+
+test('a refused header request is reported differently from a failed one', async () => {
+    const refused = loadUi({
+        probePngInfo: () => ({ success: false, status: 403 }),
+    });
+    const refusedBlock = mountStealth(refused.context, refused.body, 'https://example.com/denied.png', {}).block;
+    await flush();
+    assert.match(refusedBlock.section.textContent, /The server refused to serve the image/);
+    assert.equal(/took too long|failed or timed out/.test(refusedBlock.section.textContent), false);
+
+    const timedOut = loadUi({
+        probePngInfo: () => ({ success: false, errorType: 'timeout' }),
+    });
+    const timedOutBlock = mountStealth(timedOut.context, timedOut.body, 'https://example.com/slow.png', {}).block;
+    await flush();
+    assert.match(timedOutBlock.section.textContent, /the request failed or timed out/);
+    // ステータスコードは既定では出さない（Debug 表示側だけ）。
+    assert.equal(/HTTP \d{3}/.test(refusedBlock.section.textContent), false);
 });

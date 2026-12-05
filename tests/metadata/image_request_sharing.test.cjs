@@ -31,6 +31,9 @@ function loadRequestImageMetadata({ handler }) {
         ANALYSIS_ORDER_FIFO: 'fifo',
         ANALYSIS_ORDER_LIFO: 'lifo',
         metadataHeadGate: { acquire: async () => () => {} },
+        // 実行時間の上限はこのテストの対象外（別テストで挙動を固定する）。
+        ANALYSIS_REQUEST_TIMEOUT_MS: 180000,
+        createAnalysisTimeout: () => ({ timedOut: () => false, clear: () => {}, result: () => ({}) }),
         isDebugDetectionEnabled: () => false,
         debugLog: () => {},
         applyMetadataDisplayGate: value => value,
@@ -116,4 +119,16 @@ test('a request that must skip animated WebP does not share a plain analysis', a
 
     assert.deepEqual(calls, [false, true], 'each analysis keeps its own skipAnimatedWebp flag');
     assert.equal(result.skipAnimatedWebp, true);
+});
+
+test('a Level 2 analysis marks its result so the badge can tell it apart', async () => {
+    const context = loadRequestImageMetadata({ handler: async () => ({ success: true, metadata: {} }) });
+    context.settings = { debugForceFullFetch: true };
+    const forced = await context.requestImageMetadata('https://example.test/full.png', {});
+    assert.equal(forced.fullFetch, true, 'a full-fetch result is marked');
+
+    const normalContext = loadRequestImageMetadata({ handler: async () => ({ success: true, metadata: {} }) });
+    normalContext.settings = {};
+    const normal = await normalContext.requestImageMetadata('https://example.test/head.png', {});
+    assert.equal(normal.fullFetch, undefined, 'a normal result is not marked');
 });

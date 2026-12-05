@@ -155,6 +155,10 @@ function isNovelAiComment(parsed) {
         return false;
     }
     if (keys.includes('uc') || keys.includes('v4_prompt') || keys.includes('v4_negative_prompt')) return true;
+    // V5 の記録は model_name / signed_hash / actual_prompts を持つ。
+    if (keys.includes('actual_prompts') || keys.includes('signed_hash')) {
+        if (keys.includes('model_name') || keys.includes('actual_prompts') || keys.includes('signed_hash')) return true;
+    }
     try {
         return /NovelAI Diffusion V[\d.]+/i.test(JSON.stringify(parsed));
     } catch (error) {
@@ -167,8 +171,171 @@ function isNovelAiComment(parsed) {
  * @param {Object} metadata - 生のメタデータ
  * @returns {string} - ツール名とバージョン（例: "NovelAI V4.5", "ComfyUI workflow", "Civitai", "Stable Diffusion WebUI"）
  */
-function detectGenerator(metadata) {
+/**
+ * 完全復号できた Stealth ペイロードの本文。
+ * 部分復号・復号不能（キーに状態が付く）と空は対象外。
+ * @param {Object|null} metadata
+ * @returns {string}
+ */
+function stealthPayloadText(metadata) {
+    const entry = stealthPayloadEntry(metadata);
+    return entry ? entry.text : '';
+}
+
+/**
+ * 完全復号した Stealth ペイロードの担体名と本文。
+ * @param {Object|null} metadata
+ * @returns {{key: string, text: string}|null}
+ */
+function stealthPayloadEntry(metadata) {
+    if (!metadata || typeof metadata !== 'object') return null;
+    for (const [key, value] of Object.entries(metadata)) {
+        if (!/^stealth\s*png\s*info/i.test(key)) continue;
+        if (/·\s*(?:partial|undecodable)\b/i.test(key)) continue;
+        const text = toDisplayText(value).trim();
+        if (text) return { key, text };
+    }
+    return null;
+}
+
+/**
+ * Stealth ペイロードがテキストチャンク集合（値がすべて文字列の JSON
+ * オブジェクト）なら、1 段だけ展開して返す。
+ *
+ * NovelAI の PNG はチャンク集合をまとめて JSON にした形で Stealth に埋まる
+ * ことがある。展開後は各値が通常のテキストチャンクと同じ解釈経路へ流れる。
+ * @param {Object|null} metadata
+ * @returns {Object|null} 展開した集合。形が違えば null
+ */
+function stealthChunkSet(metadata) {
+    if (!metadata || typeof metadata !== 'object') return null;
+    const payload = stealthPayloadText(metadata);
+    if (!payload) return null;
+    let parsed;
+    try {
+        parsed = JSON.parse(payload);
+    } catch (error) {
+        return null;
+    }
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
+    const entries = Object.entries(parsed);
+    if (entries.length === 0) return null;
+    // 値がすべて文字列のときだけ「テキストチャンク集合」とみなす
+    // （グラフや記録そのものの JSON は従来どおり別の経路で解釈する）。
+    if (!entries.every(entry => typeof entry[1] === 'string')) return null;
+    // 展開して生成記録が得られる場合だけ解釈する。来歴だけの集合は
+    // 従来どおり解釈不能（生テキスト）として扱う。
+    const classifier = metadataClassifier();
+    const isRecord = typeof classifier?.hasGenerationText === 'function'
+        ? entries.some(entry => {
+            try {
+                return classifier.hasGenerationText(entry[1]) === true;
+            } catch (error) {
+                return false;
+            }
+        })
+        : false;
+    return isRecord ? parsed : null;
+}
+
+/**
+ * 展開した集合で置き換わる「実チャンク」を取り出す。
+ * Stealth の鍵と、集合と同じ値のキーは残す意味が無いので除く。
+ * @param {Object} original - 元のメタデータ
+ * @param {Object} chunkSet - 展開した集合
+ * @returns {Object} 生ダンプに残す実チャンク（無ければ空）
+ */
+function stealthChunkSetRemainder(original, chunkSet) {
+    const remainder = {};
+    if (!original || typeof original !== 'object' || !chunkSet) return remainder;
+    for (const [key, value] of Object.entries(original)) {
+        if (/^stealth\s*png\s*info/i.test(key)) continue;
+        // 集合と同じ内容なら、展開した側に既に出ている。
+        if (Object.prototype.hasOwnProperty.call(chunkSet, key) &&
+            String(chunkSet[key]) === String(value)) continue;
+        remainder[key] = value;
+    }
+    return remainder;
+}
+
+/**
+ * Stealth の完全な記録を `parameters` と同じ担体として見せる。
+ *
+ * 画素 LSB の Stealth は他の担体と同じ生成記録なので、A1111 形式の本文も、
+ * NovelAI／ComfyUI の JSON も既存の解釈経路へそのまま流す。既に `parameters`
+ * がある場合はそちらを優先する（担体の優先順は変えない）。
+ * @param {Object|null} metadata
+ * @returns {Object}
+ */
+function withStealthCarrier(metadata) {
     const source = metadata && typeof metadata === 'object' ? metadata : {};
+    const existing = typeof source.parameters === 'string' ? source.parameters.trim() : '';
+    if (existing) return source;
+    const payload = stealthPayloadText(source);
+    // 解釈できない本文は担体にしない（生テキストのセクションとして見せる）。
+    if (!payload || !isInterpretableStealthPayload(payload)) return source;
+    return { ...source, parameters: payload };
+}
+
+/**
+ * 解釈できる記録の形か（A1111 の本文／生成記録形の JSON）。
+ * 判定は分類器と同じ述語を使い、独自の言語・文面リストは持たない。
+ * @param {string} text
+ * @returns {boolean}
+ */
+function isInterpretableStealthPayload(text) {
+    const value = typeof text === 'string' ? text.trim() : '';
+    if (!value) return false;
+    const classifier = metadataClassifier();
+    if (classifier && typeof classifier.hasGenerationText === 'function') {
+        try {
+            return classifier.hasGenerationText(value) === true;
+        } catch (error) {
+            return false;
+        }
+    }
+    // 分類器が読めない環境では、JSON 形式だけを手掛かりにする。
+    return /^[{[]/.test(value);
+}
+
+/**
+ * チャンク集合を展開したとき、帰属を読む対象を選ぶ。
+ *
+ * 帰属（モーダル見出しの生成元）は表示の担体に合わせる必要があるため、
+ * 表示側の担体順（グラフ → `parameters` → 正文）で「どちら側の担体が使われるか」
+ * を決めてから読む。印の判定には使わない（印は表示の plan だけで決める）。
+ * @param {Object} metadata
+ * @param {Object} chunkSet
+ * @returns {Object}
+ */
+function chunkSetAttributionSource(metadata, chunkSet) {
+    const source = metadata && typeof metadata === 'object' ? metadata : {};
+    const set = chunkSet && typeof chunkSet === 'object' ? chunkSet : {};
+    const hasValue = value => value != null && value !== '';
+    const merged = { ...source, ...set };
+    for (const key of ['prompt', 'workflow', 'generation_data', 'extraMetadata', 'parameters']) {
+        if (looksLikeGraphPayload(set[key])) return merged;
+        if (looksLikeGraphPayload(source[key])) return { ...source };
+    }
+    if (hasValue(set.parameters)) return merged;
+    if (hasValue(source.parameters)) return { ...source };
+    const mergedComment = hasValue(set.Comment) ? set.Comment : source.Comment;
+    const actualPrompts = novelAiActualPrompts(parseCommentObject(mergedComment));
+    if (actualPrompts.positive) return hasValue(set.Comment) ? merged : { ...source };
+    if (hasValue(set.Description)) return merged;
+    if (hasValue(source.Description)) return { ...source };
+    return merged;
+}
+
+function detectGenerator(metadata, allowChunkSet = true) {
+    // チャンク集合の形なら、展開した集合を通常のテキストチャンクとして読む。
+    // 集合に無いキーは実チャンクのまま残す（Software 等の来歴を落とさない）。
+    const chunkSet = allowChunkSet ? stealthChunkSet(metadata) : null;
+    if (chunkSet) {
+        // 帰属は表示の担体に合わせる（既存の規則を変えない）。
+        return detectGenerator(chunkSetAttributionSource(metadata, chunkSet), false);
+    }
+    const source = withStealthCarrier(metadata);
 
     if (source.generator === 'ComfyUI') return 'ComfyUI';
 
@@ -211,6 +378,11 @@ function detectGenerator(metadata) {
     if (window.ComfyUIParser?.normalizeGraph(source.prompt)) {
         return 'ComfyUI';
     }
+    // `parameters` に埋め込まれたグラフも同じ解釈段（セクション構築）へ回るので、
+    // 帰属もそちらに合わせる。
+    if (typeof source.parameters === 'string' && window.ComfyUIParser?.normalizeGraph(source.parameters)) {
+        return 'ComfyUI';
+    }
 
     // InvokeAI / SwarmUI JSON carriers
     if (source.invokeai_metadata || source['sd-metadata']) return 'InvokeAI';
@@ -231,9 +403,10 @@ function detectGenerator(metadata) {
     }
 
     // NovelAI
-    // Comment が NovelAI の記録である場合。他形式の記録 JSON を NovelAI と
-    // 誤認しないよう、形を確認してから名乗る。
-    const novelAiComment = source.Comment ? parseCommentObject(source.Comment) : null;
+    // Comment、または eXIf の `parameters` が NovelAI の記録である場合。
+    // 他形式の記録 JSON を NovelAI と誤認しないよう、形を確認してから名乗る。
+    const novelAiRecord = resolveNovelAiRecord(source);
+    const novelAiComment = novelAiRecord.record;
     if (novelAiComment && isNovelAiComment(novelAiComment)) {
         let version = '';
         // inputフィールドなどからバージョンを探すヒューリスティック
@@ -397,30 +570,83 @@ function parseCommentObject(comment) {
 }
 
 /**
+ * 文字列（またはオブジェクト）が NovelAI の記録か。
+ * @param {*} value
+ * @returns {boolean}
+ */
+function isNovelAiRecordValue(value) {
+    if (value == null) return false;
+    const parsed = typeof value === 'string' ? parseStructuredMetadata(value) : value;
+    return Boolean(parsed) && isNovelAiComment(parsed);
+}
+
+/**
+ * NovelAI の記録と、それを運んでいる担体を返す。
+ * `Comment` を優先し、無ければ eXIf の `parameters`（JSON 文字列）を見る。
+ * @param {Object} source
+ * @returns {{record:Object|null, carrier:string}}
+ */
+function resolveNovelAiRecord(source) {
+    const fromComment = parseCommentObject(source?.Comment);
+    if (fromComment && isNovelAiComment(fromComment)) {
+        return { record: fromComment, carrier: 'Comment' };
+    }
+    if (typeof source?.parameters === 'string') {
+        const parsed = parseStructuredMetadata(source.parameters);
+        if (parsed && isNovelAiComment(parsed)) return { record: parsed, carrier: 'parameters' };
+    }
+    return { record: fromComment, carrier: 'Comment' };
+}
+
+/**
+ * 記録の `actual_prompts`（実際に使われた正／負）を読む。
+ * @param {Object|null} comment
+ * @returns {{positive:string, negative:string}}
+ */
+function novelAiActualPrompts(comment) {
+    const actual = comment && typeof comment === 'object' ? comment.actual_prompts : null;
+    if (!actual || typeof actual !== 'object') return { positive: '', negative: '' };
+    const pick = names => {
+        for (const name of names) {
+            const text = toDisplayText(actual[name]).trim();
+            if (text) return text;
+        }
+        return '';
+    };
+    return {
+        positive: pick(['positive', 'positive_prompt', 'prompt', 'positive_text']),
+        negative: pick(['negative', 'negative_prompt', 'uc', 'undesired_content']),
+    };
+}
+
+/**
  * NovelAI のベース負値を既存優先順で抽出する。
  * @param {Object|null} comment - 解析済みComment JSON
  * @returns {{text:string,dataFields:string[]}} - 負値本文と書き戻し先
  */
-function extractNovelAiNegative(comment) {
+function extractNovelAiNegative(comment, carrierPrefix = 'comment', actualNegative = '') {
+    // actual_prompts（実際に使われた負値）があれば、それを最優先の正とする。
+    if (typeof actualNegative === 'string' && actualNegative.trim()) {
+        return { text: actualNegative.trim(), dataFields: [`${carrierPrefix}.actual_prompts`] };
+    }
     const uc = toDisplayText(safeGet(comment, 'uc')).trim();
     const v4BasePath = 'v4_negative_prompt.caption.base_caption';
     const v4Base = toDisplayText(safeGet(comment, v4BasePath)).trim();
     const dataFields = [];
-    if (uc) dataFields.push('comment.uc');
-    if (v4Base) dataFields.push(`comment.${v4BasePath}`);
+    if (uc) dataFields.push(`${carrierPrefix}.uc`);
+    if (v4Base) dataFields.push(`${carrierPrefix}.${v4BasePath}`);
 
+    // V4 以降は v4 caption が実際に符号化された負値。テンプレート側の uc より
+    // 優先する（正側で v4 caption を優先するのと対称）。
+    if (v4Base) return { text: v4Base, dataFields };
     if (uc) return { text: uc, dataFields };
-    if (v4Base) return {
-        text: v4Base,
-        dataFields
-    };
 
     const fallback = collectCaptionsLike(comment).find(entry =>
         isNegativeCaptionPath(entry.path) && !isCharacterCaptionPath(entry.path)
     );
     if (fallback) return {
         text: fallback.text.trim(),
-        dataFields: [`comment.${fallback.path}`]
+        dataFields: [`${carrierPrefix}.${fallback.path}`]
     };
 
     return { text: '', dataFields: [] };
@@ -567,7 +793,7 @@ function buildA1111Sections(source) {
  * @param {Object|null} comment - 解析済みComment JSON
  * @returns {Array<Object>} - V3用セクション
  */
-function buildNovelAiLegacySections(source, comment) {
+function buildNovelAiLegacySections(source, comment, carrierPrefix = 'comment') {
     const sections = [];
     const commentPrompt = toDisplayText(safeGet(comment, 'prompt'));
     const description = toDisplayText(source.Description);
@@ -575,7 +801,7 @@ function buildNovelAiLegacySections(source, comment) {
     const promptFields = [];
 
     if (description) promptFields.push('description');
-    if (commentPrompt) promptFields.push('comment.prompt');
+    if (commentPrompt) promptFields.push(`${carrierPrefix}.prompt`);
     if (promptText) {
         sections.push(createSectionModel(
             'positive', 'Prompt', 'positive', true, promptText,
@@ -583,7 +809,7 @@ function buildNovelAiLegacySections(source, comment) {
         ));
     }
 
-    const negative = extractNovelAiNegative(comment);
+    const negative = extractNovelAiNegative(comment, carrierPrefix);
     if (negative.text) {
         sections.push(createSectionModel(
             'negative', 'Undesired Content', 'negative', false, negative.text,
@@ -603,7 +829,7 @@ function buildNovelAiLegacySections(source, comment) {
         }
         if (value != null && value !== '') {
             parameterLines.push(`${key}: ${toDisplayText(value)}`);
-            parameterFields.push(`comment.${fieldKey}`);
+            parameterFields.push(`${carrierPrefix}.${fieldKey}`);
         }
     });
     if (parameterLines.length > 0) {
@@ -854,9 +1080,92 @@ function metadataRoute(source, generatorName) {
  * @param {Object|null} metadata - 生のメタデータ
  * @returns {Array<Object>} - 表示セクション
  */
-function buildSectionsInternal(metadata) {
-    const source = metadata && typeof metadata === 'object' ? { ...metadata } : {};
+/**
+ * セクションを組み、表示に使った担体とその出所を plan に書き戻す。
+ *
+ * plan（呼び出し側が渡す）:
+ *   carrier - 表示の本文を担った担体のキー（'parameters' / 'Comment' / 'prompt' など）
+ *   origin  - その担体の出所（'real' 実チャンク / 'set' 集合の展開 / 'stealth' 復号本文）
+ *   key     - Stealth の担体名（印と注記に使う）
+ * 印の判定はこの plan だけを見る（担体ごとの近似判定は行わない）。
+ * @param {Object|null} metadata
+ * @param {Object} [options]
+ * @returns {Array<Object>}
+ */
+function buildSectionsInternal(metadata, options = {}) {
+    const allowChunkSet = options.allowChunkSet !== false;
+    const plan = options.plan || { carrier: '', origin: 'real', key: '' };
+    let provenance = options.provenance || null;
+    // チャンク集合の形なら、1 段だけ展開して各値を通常の担体として解釈する。
+    if (allowChunkSet) {
+        const chunkSet = stealthChunkSet(metadata);
+        if (chunkSet) {
+            // 解釈は復号した集合（Stealth の記録）を優先し、集合に無いキーは
+            // 実チャンクのまま残す。どのキーがどちら由来かも持ち回る。
+            const mergedProvenance = {};
+            for (const key of Object.keys(metadata || {})) mergedProvenance[key] = 'real';
+            for (const key of Object.keys(chunkSet)) mergedProvenance[key] = 'set';
+            const sections = buildSectionsInternal({ ...(metadata || {}), ...chunkSet }, {
+                allowChunkSet: false,
+                plan,
+                provenance: mergedProvenance,
+            });
+            // 集合で置き換わる実チャンクは、生の内容として併記する
+            // （Other Settings が展開後の集合だけにならないようにする）。
+            const remainder = stealthChunkSetRemainder(metadata, chunkSet);
+            if (Object.keys(remainder).length > 0 && Array.isArray(sections)) {
+                sections.push(createSectionModel(
+                    'textChunks',
+                    'Other Settings (text chunks)',
+                    'raw',
+                    false,
+                    JSON.stringify(remainder, null, 2),
+                    { dataFields: ['other'], rawText: true, editable: false }
+                ));
+            }
+            return sections;
+        }
+    }
+    // 完全復号できた Stealth は `parameters` と同じ担体として解釈する。
+    const base = metadata && typeof metadata === 'object' ? metadata : {};
+    const originalParameters = typeof base.parameters === 'string' ? base.parameters.trim() : '';
+    const source = { ...withStealthCarrier(base) };
     delete source.__debugDetection;
+    // 注入した `parameters` は、生の `Stealth PNG Info ...` と同じ本文なので、
+    // 生ダンプ側では二重に出さない（元からあった parameters は残す）。
+    const stealthParametersInjected = originalParameters === '' &&
+        typeof source.parameters === 'string' && source.parameters !== '';
+    if (stealthParametersInjected) {
+        provenance = { ...(provenance || {}), parameters: 'stealth' };
+    }
+    if (!provenance) provenance = {};
+    // 担体名の大小は経路ごとに揺れる（'comment' / 'Comment'）ため、
+    // 出所の照合は大文字小文字を無視する。
+    const provenanceOf = carrier => {
+        if (!carrier) return 'real';
+        if (Object.prototype.hasOwnProperty.call(provenance, carrier)) return provenance[carrier];
+        const lower = String(carrier).toLowerCase();
+        for (const [key, value] of Object.entries(provenance)) {
+            if (String(key).toLowerCase() === lower) return value;
+        }
+        return 'real';
+    };
+    // 表示の本文を担った担体を記録する（印の判定はこの記録だけを見る）。
+    const setPlan = carrier => {
+        plan.carrier = carrier || '';
+        plan.origin = provenanceOf(plan.carrier);
+    };
+    const setPlanFromSections = list => {
+        const rootOf = field => String(field || '').split('.')[0];
+        for (const section of list || []) {
+            if (section.id !== 'positive' && section.id !== 'negative') continue;
+            const root = rootOf((section.dataFields || [])[0]);
+            if (root) {
+                setPlan(root);
+                return;
+            }
+        }
+    };
     const generatorName = detectGenerator(source);
     const sections = [];
     const parametersText = typeof source.parameters === 'string' ? source.parameters.trim() : '';
@@ -867,13 +1176,16 @@ function buildSectionsInternal(metadata) {
     const route = metadataRoute(source, generatorName);
     if (route === 'other' && !structuredParameters &&
         (parametersText !== '' || source.parameters_settings)) {
+        setPlan(parametersText !== '' ? 'parameters' : 'parameters_settings');
         return buildA1111Sections(source);
     }
 
     if (route === 'invokeai') {
+        setPlan('invokeai_metadata');
         return buildInvokeAiSections(source);
     }
     if (route === 'swarmui') {
+        setPlan('sui_image_params');
         return buildSwarmUiSections(source);
     }
 
@@ -885,6 +1197,7 @@ function buildSectionsInternal(metadata) {
             !generatorName.startsWith('NovelAI'))
     );
     if (isDescriptionFallback) {
+        setPlan(source.Description ? 'description' : 'prompt');
         return buildDescriptionSections(source, generatorName);
     }
 
@@ -903,21 +1216,14 @@ function buildSectionsInternal(metadata) {
         const summary = window.ComfyUIParser?.summarize(source) || {
             positive: [], negative: [], unconnected: [], models: [], loras: [], grid: []
         };
+        // 表示に使った担体は表示側の選択結果（担体順＋ペア優先）をそのまま受け取る。
+        setPlan(summary.primaryCarrier || '');
         const makeChildren = entries => entries.map((entry, index) => ({
             label: entry.label || `Item ${index + 1}`,
             text: entry.text,
             dataFields: []
         }));
 
-        // (B) プラットフォーム記録が正になった場合は、由来を明示する（REQ-C2）。
-        if (summary.platform) {
-            sections.push(createSectionModel(
-                'comfyRecordOrigin', 'Prompt Source', 'settings', true,
-                `The prompts below come from the ${summary.platform.source} record, `
-                + 'not from the graph. The graph itself is kept in the raw sections below.',
-                { editable: false, highlight: true }
-            ));
-        }
         if (summary.positive.length > 0) {
             sections.push(createSectionModel(
                 'comfySummaryPositive', 'Positive Prompt Summary', 'positive', true, '',
@@ -934,12 +1240,6 @@ function buildSectionsInternal(metadata) {
         // SD Prompt Reader round-trips, ...). Fall back to the A1111-style
         // `parameters` carrier and label the origin instead of guessing.
         if (summary.fallback) {
-            sections.push(createSectionModel(
-                'comfyFallbackOrigin', 'Prompt Source', 'settings', true,
-                'No prompt text could be resolved from the ComfyUI graph. '
-                + 'The prompts below come from the A1111-format `parameters` carrier.',
-                { editable: false, highlight: true }
-            ));
             if (summary.fallback.positive) {
                 sections.push(createSectionModel(
                     'comfyFallbackPositive', 'Positive Prompt (parameters)', 'positive', true,
@@ -969,6 +1269,21 @@ function buildSectionsInternal(metadata) {
                 { children: makeChildren(modelAndLora), editable: false }
             ));
         }
+        // 接続はされているが、正／負のどちらか決められないプロンプト。
+        // 未接続の下書き（Unconnected）とは混ぜない。
+        if (summary.unattributed?.length > 0) {
+            sections.push(createSectionModel(
+                'comfySummaryUnattributed', 'Connected Prompts (attribution unknown)', 'settings', false, '',
+                { children: makeChildren(summary.unattributed), editable: false }
+            ));
+        }
+        // 後処理グラフ（検出・拡大・合成）の事実。生 JSON を読まなくても要点が分かる。
+        if (summary.facts?.length > 0) {
+            sections.push(createSectionModel(
+                'comfySummaryFacts', 'Post-processing', 'settings', false, '',
+                { children: makeChildren(summary.facts.map(item => ({ label: item.key, text: item.value }))), editable: false }
+            ));
+        }
 
         const promptText = formatComfyJson(source.prompt);
         if (promptText) {
@@ -996,6 +1311,9 @@ function buildSectionsInternal(metadata) {
         delete other.prompt;
         delete other.workflow;
         delete other.generation_data;
+        // Stealth の本文を `parameters` として注入した場合、同じ本文が
+        // `Stealth PNG Info ...` にも残っている。生ダンプでは片方だけにする。
+        if (stealthParametersInjected) delete other.parameters;
         const otherText = formatComfyJson(other);
         if (otherText && otherText !== '{}') {
             sections.push(createSectionModel(
@@ -1003,11 +1321,35 @@ function buildSectionsInternal(metadata) {
                 { dataFields: ['other'], rawText: true }
             ));
         }
+
+        // 由来の注記は本文の先頭を占領しないよう、末尾（Stealth セクションの
+        // 直前）へ置く。本文より先に「出典」を読ませる必要はない。
+        if (summary.platform) {
+            sections.push(createSectionModel(
+                'comfyRecordOrigin', 'Prompt Source', 'settings', false,
+                `The prompts above come from the ${summary.platform.source} record, `
+                + 'not from the graph. The graph itself is kept in the raw sections above.',
+                { editable: false, highlight: true }
+            ));
+        }
+        if (summary.fallback) {
+            sections.push(createSectionModel(
+                'comfyFallbackOrigin', 'Prompt Source', 'settings', false,
+                'No prompt text could be resolved from the ComfyUI graph. '
+                + 'The prompts above come from the A1111-format `parameters` carrier.',
+                { editable: false, highlight: true }
+            ));
+        }
         return sections;
     }
 
-    if (generatorName.startsWith('NovelAI') || source.Description || source.Comment) {
-        const comment = parseCommentObject(source.Comment);
+    if (generatorName.startsWith('NovelAI') || source.Description || source.Comment ||
+        isNovelAiRecordValue(source.parameters)) {
+        // NovelAI の記録は Comment 担体にも、eXIf の `parameters` にも載る。
+        // 同じ解釈経路へ流し、書き戻し先だけ担体に合わせる。
+        const novelAiSource = resolveNovelAiRecord(source);
+        const comment = novelAiSource.record;
+        const carrierPrefix = novelAiSource.carrier === 'parameters' ? 'parameters' : 'comment';
         const hasNovelAiV4Prompt = Boolean(
             safeGet(comment, 'v4_prompt') || safeGet(comment, 'v4_negative_prompt')
         );
@@ -1016,26 +1358,34 @@ function buildSectionsInternal(metadata) {
             /(?:v4|caption|char|negative|undesired)/i.test(entry.path) &&
             entry.path !== 'prompt' && entry.path !== 'uc'
         );
-        if (source.Comment && !hasNovelAiV4Prompt && !hasV4LikeCaptions) {
-            return buildNovelAiLegacySections(source, comment);
+        const actualPrompts = novelAiActualPrompts(comment);
+        // V5 の記録は v4_prompt を持たないが、actual_prompts に実際に使われた
+        // 本文がある。旧形式の分岐へ流すとテンプレート側の prompt を出してしまう。
+        if (comment && !hasNovelAiV4Prompt && !hasV4LikeCaptions && !actualPrompts.positive) {
+            const legacySections = buildNovelAiLegacySections(source, comment, carrierPrefix);
+            setPlanFromSections(legacySections);
+            return legacySections;
         }
         const v4Base = safeGet(comment, 'v4_prompt.caption.base_caption');
         const legacyBase = safeGet(comment, 'prompt');
-        let baseText = source.Description || v4Base || legacyBase || '';
-        let baseFields = source.Description && v4Base
-            ? ['description', 'comment.v4_prompt.caption.base_caption']
-            : source.Description
-                ? ['description']
-                : v4Base
-                    ? ['comment.v4_prompt.caption.base_caption']
-                    : ['comment.prompt'];
+        // 実際に使われたプロンプト（actual_prompts）があれば、それを最優先の正とする。
+        let baseText = actualPrompts.positive || source.Description || v4Base || legacyBase || '';
+        let baseFields = actualPrompts.positive
+            ? [`${carrierPrefix}.actual_prompts`]
+            : source.Description && v4Base
+                ? ['description', `${carrierPrefix}.v4_prompt.caption.base_caption`]
+                : source.Description
+                    ? ['description']
+                    : v4Base
+                        ? [`${carrierPrefix}.v4_prompt.caption.base_caption`]
+                        : [`${carrierPrefix}.prompt`];
         if (!baseText) {
             const fallbackBase = fallbackEntries.find(entry =>
                 !isNegativeCaptionPath(entry.path) && !isCharacterCaptionPath(entry.path)
             );
             if (fallbackBase) {
                 baseText = fallbackBase.text;
-                baseFields = [`comment.${fallbackBase.path}`];
+                baseFields = [`${carrierPrefix}.${fallbackBase.path}`];
             }
         }
         if (baseText) {
@@ -1047,7 +1397,7 @@ function buildSectionsInternal(metadata) {
 
         let positiveCharacters = buildCharacterChildren(
             safeGet(comment, 'v4_prompt.caption.char_captions'),
-            'comment.v4_prompt.caption.char_captions'
+            `${carrierPrefix}.v4_prompt.caption.char_captions`
         );
         if (positiveCharacters.length === 0) {
             positiveCharacters = collectCharacterChildrenFallback(comment, false);
@@ -1059,10 +1409,10 @@ function buildSectionsInternal(metadata) {
             ));
         }
 
-        const negative = extractNovelAiNegative(comment);
+        const negative = extractNovelAiNegative(comment, carrierPrefix, actualPrompts.negative);
         let negativeCharacters = buildCharacterChildren(
             safeGet(comment, 'v4_negative_prompt.caption.char_captions'),
-            'comment.v4_negative_prompt.caption.char_captions'
+            `${carrierPrefix}.v4_negative_prompt.caption.char_captions`
         );
         if (negativeCharacters.length === 0) {
             negativeCharacters = collectCharacterChildrenFallback(comment, true);
@@ -1094,7 +1444,7 @@ function buildSectionsInternal(metadata) {
             }
             if (value != null && value !== '') {
                 parameterLines.push(`${key}: ${toDisplayText(value)}`);
-                parameterFields.push(`comment.${fieldKey}`);
+                parameterFields.push(`${carrierPrefix}.${fieldKey}`);
             }
         });
         if (parameterLines.length > 0) {
@@ -1107,8 +1457,11 @@ function buildSectionsInternal(metadata) {
         if (comment) {
             const rawComment = toDisplayText(comment);
             if (rawComment) {
+                // 記録が `parameters` に載っている場合は、その担体名で見せる。
                 sections.push(createSectionModel(
-                    'rawComment', 'Raw Comment', 'raw', false, rawComment,
+                    'rawComment',
+                    novelAiSource.carrier === 'parameters' ? 'Raw Parameters Record' : 'Raw Comment',
+                    'raw', false, rawComment,
                     { dataFields: ['raw_comment'] }
                 ));
             }
@@ -1119,13 +1472,15 @@ function buildSectionsInternal(metadata) {
             if (fallback) {
                 sections.push(createSectionModel(
                     'positive', 'Base Prompt', 'positive', true, fallback.text,
-                    { dataFields: [`comment.${fallback.path}`] }
+                    { dataFields: [`${carrierPrefix}.${fallback.path}`] }
                 ));
             }
         }
+        setPlanFromSections(sections);
         return sections;
     }
 
+    setPlan(source.Description ? 'description' : 'prompt');
     return buildDescriptionSections(source, generatorName);
 }
 
@@ -1134,10 +1489,11 @@ function buildSectionsInternal(metadata) {
  * @param {Object|null} metadata - 生のメタデータ
  * @returns {Array<Object>} - 表示セクション
  */
-function buildSections(metadata) {
+function buildSections(metadata, displayPlan = null) {
+    const plan = displayPlan || { carrier: '', origin: 'real', key: '' };
     let sections;
     try {
-        sections = buildSectionsInternal(metadata);
+        sections = buildSectionsInternal(metadata, { plan });
     } catch (error) {
         const source = metadata && typeof metadata === 'object' ? { ...metadata } : {};
         delete source.__debugDetection;
@@ -1147,6 +1503,26 @@ function buildSections(metadata) {
             sections = [];
         }
     }
+    // Stealth の本文から組んだ場合は、その出所を本文の末尾に明記する
+    // （テキストチャンクと同じ見た目になるため、出所が分からないと混乱する）。
+    // 出所の判定は表示を組んだ結果（plan）だけを見る。
+    if (plan.origin !== 'real' && !plan.key) {
+        const entry = stealthPayloadEntry(metadata);
+        if (entry) plan.key = entry.key;
+    }
+    const stealthKey = plan.origin !== 'real' ? plan.key : '';
+    if (stealthKey && Array.isArray(sections) && !sections.some(section => section.id === 'stealthOrigin')) {
+        sections.push(createSectionModel(
+            'stealthOrigin',
+            'Stealth Metadata',
+            'settings',
+            false,
+            `The metadata above was decoded from the PNG pixel LSBs (${stealthKey}). `
+            + 'It is not taken from the text chunks of the image.',
+            { editable: false, highlight: true }
+        ));
+    }
+
     const debug = metadata && typeof metadata === 'object' ? metadata.__debugDetection : null;
     if (debug && Array.isArray(sections)) {
         try {
@@ -2085,20 +2461,84 @@ function createStealthSection(imageUrl, metadata) {
         return button;
     };
 
+    const signatureLabel = stealth => {
+        const signature = typeof stealth.signature === 'string' && stealth.signature
+            ? stealth.signature
+            : 'stealth signature';
+        const mode = typeof stealth.mode === 'string' && stealth.mode ? stealth.mode : '';
+        return `${signature}${mode ? ` (${mode})` : ''}${stealth.compressed === true ? ' · compressed' : ''}`;
+    };
+    const createLabel = text => {
+        const meta = document.createElement('div');
+        meta.className = 'ai-meta-char-label';
+        meta.textContent = text;
+        return meta;
+    };
     const renderResult = result => {
         body.textContent = '';
-        if (result && result.stealth) {
+        const stealth = result && result.stealth ? result.stealth : null;
+        if (stealth) {
+            const state = typeof stealth.state === 'string' ? stealth.state : 'full';
+            const payload = typeof stealth.value === 'string' ? stealth.value : '';
+            if (state === 'undecodable') {
+                // 署名は一致したが復号できなかった。壊れていることを明示する。
+                body.appendChild(createLabel(`${signatureLabel(stealth)} — payload could not be decoded`));
+                const note = document.createElement('div');
+                note.className = 'ai-meta-text-area';
+                note.textContent = 'A stealth signature was found in the pixel LSBs, but the payload does '
+                    + 'not decode: the image data is damaged (for example, it was cropped or re-encoded after '
+                    + 'generation), so there is no text to show.';
+                body.appendChild(note);
+                return;
+            }
+            if (state === 'partial') {
+                const recovered = Number.isFinite(stealth.recoveredBytes) ? stealth.recoveredBytes : payload.length;
+                body.appendChild(createLabel(
+                    `${signatureLabel(stealth)} — partial decode: ${recovered} bytes recovered`
+                ));
+                const warning = document.createElement('div');
+                warning.className = 'ai-meta-text-area';
+                warning.textContent = 'Only the beginning of the payload could be decoded. The rest is damaged, '
+                    + 'so this text may end mid-field and later characters may be garbled.';
+                body.appendChild(warning);
+                // 接頭辞は pre 形式でそのまま見せる（整形すると壊れた JSON が読めなくなる）。
+                const prefix = document.createElement('pre');
+                prefix.className = 'ai-meta-text-area ai-meta-stealth-prefix';
+                prefix.textContent = buildSectionDisplayText(payload);
+                prefix.aiMetaSourceText = payload;
+                body.appendChild(prefix);
+                const fields = Array.isArray(stealth.fields) ? stealth.fields.slice(0, 20) : [];
+                if (fields.length > 0) {
+                    body.appendChild(createLabel('Fields closed before the cut (from the partial decode)'));
+                    const list = document.createElement('div');
+                    list.className = 'ai-meta-text-area ai-meta-stealth-fields';
+                    for (const field of fields) {
+                        const row = document.createElement('div');
+                        const key = document.createElement('span');
+                        key.className = 'ai-meta-grid-key';
+                        key.textContent = `${field.key}: `;
+                        const value = document.createElement('span');
+                        value.textContent = String(field.value);
+                        row.appendChild(key);
+                        row.appendChild(value);
+                        list.appendChild(row);
+                    }
+                    body.appendChild(list);
+                }
+                return;
+            }
             const found = document.createElement('div');
             found.className = 'ai-meta-text-area';
             // ペイロード全文をそのまま DOM へ入れない（上限＋トークン省略）。
             // 保持しているデータは全文のまま。
-            const payload = typeof result.stealth.value === 'string' ? result.stealth.value : '';
-            found.textContent = buildSectionDisplayText(payload);
+            // 1 行の JSON はそのままでは読みにくい。表示だけ整形し、保持する
+            // 原文（コピー用）は変えない。
+            found.textContent = buildSectionDisplayText(prettyPrintJsonText(payload));
             found.aiMetaSourceText = payload;
             body.appendChild(found);
             const meta = document.createElement('div');
             meta.className = 'ai-meta-char-label';
-            meta.textContent = `${result.stealth.key}${result.stealth.compressed ? ' · compressed' : ''}`;
+            meta.textContent = `${stealth.key}${stealth.compressed ? ' · compressed' : ''}`;
             body.insertBefore(meta, found);
             return;
         }
@@ -2132,14 +2572,38 @@ function createStealthSection(imageUrl, metadata) {
         }
         failureNodes = [];
     };
-    const renderProbeFailure = () => {
+    // 取得拒否（サーバーが返した）と、取得・解析の失敗を分けて伝える。
+    // HTTP ステータスはデバッグ表示側にだけ出す。
+    const renderProbeFailure = info => {
         clearFailureNodes();
         showSection();
+        const status = Number.isInteger(info?.status) ? info.status : null;
+        const refused = status !== null && [401, 403, 407, 451].includes(status);
         const note = document.createElement('div');
         note.className = 'ai-meta-text-area empty';
-        note.textContent = 'Could not read the PNG header, so the pixel LSBs were not checked.';
+        // 利用者向けの文言にステータスコードは出さない（デバッグ表示側にだけ出す）。
+        note.textContent = refused
+            ? 'The server refused to serve the image, so the pixel LSBs were not checked.'
+            : status !== null
+                ? 'The image could not be fetched (the server returned an error), '
+                    + 'so the pixel LSBs were not checked.'
+                : 'The PNG header could not be read (the request failed or timed out), '
+                    + 'so the pixel LSBs were not checked.';
         body.appendChild(note);
         failureNodes = [note];
+        if (status !== null) {
+            // ステータスはデバッグ側にだけ残す（利用者向けの文言には出さない）。
+            if (typeof debugLog === 'function') {
+                debugLog({ category: 'acquisition', phase: 'content', status });
+            }
+            if (window.settings?.debugMode === true) {
+                const detail = document.createElement('div');
+                detail.className = 'ai-meta-char-label';
+                detail.textContent = `HTTP ${status}`;
+                body.appendChild(detail);
+                failureNodes.push(detail);
+            }
+        }
         const retry = createTrigger('Retry header check');
         retry.onclick = event => {
             event.stopPropagation();
@@ -2151,7 +2615,7 @@ function createStealthSection(imageUrl, metadata) {
     const renderProbe = info => {
         clearFailureNodes();
         if (!info || info.success !== true) {
-            renderProbeFailure();
+            renderProbeFailure(info);
             return;
         }
         if (info.format !== 'png' || info.stealthEligible !== true) {
@@ -2171,6 +2635,23 @@ function createStealthSection(imageUrl, metadata) {
             ? 'This image already has metadata, so the pixel LSBs were not scanned. '
                 + 'Scanning reads the image again and can take a moment for large PNGs.'
             : 'Scanning reads the image again and can take a moment for large PNGs.');
+        if (metadata && metadata.stealthCandidate === true) {
+            // 署名プローブで表示が成立した画像は、そのこと（と前回の復号結果）を示す。
+            const signature = typeof metadata.stealthSignature === 'string' && metadata.stealthSignature
+                ? metadata.stealthSignature
+                : 'stealth signature';
+            const lastState = typeof metadata.stealthState === 'string' ? metadata.stealthState : '';
+            const suffix = lastState === 'partial'
+                ? ' The last scan recovered only a prefix of it.'
+                : lastState === 'undecodable'
+                    ? ' The last scan could not decode it.'
+                    : '';
+            const hint = document.createElement('div');
+            hint.className = 'ai-meta-text-area empty';
+            hint.textContent = `A ${signature} signature was detected in this PNG's pixel LSBs.${suffix}`;
+            body.appendChild(hint);
+            failureNodes.push(hint);
+        }
         const button = createTrigger('Check stealth metadata');
         button.setAttribute('data-tooltip', 'Scan pixel LSBs for stealth_pnginfo (extra read, no cache write)');
         button.onclick = async event => {
@@ -2232,6 +2713,24 @@ const LONG_TOKEN_RENDER_LIMIT = 2000;
 /** 省略時に残す先頭と末尾の文字数。 */
 const LONG_TOKEN_HEAD = 128;
 const LONG_TOKEN_TAIL = 64;
+
+/**
+ * JSON の本文を表示用に整形する（1 行のペイロードを読みやすくする）。
+ * 解析できない値はそのまま返す。
+ * @param {*} text
+ * @returns {string}
+ */
+function prettyPrintJsonText(text) {
+    if (typeof text !== 'string') return '';
+    const value = text.trim();
+    if (!value || (value[0] !== '{' && value[0] !== '[')) return text;
+    try {
+        const parsed = JSON.parse(value);
+        return parsed && typeof parsed === 'object' ? JSON.stringify(parsed, null, 2) : text;
+    } catch (error) {
+        return text;
+    }
+}
 
 /**
  * 上限を超える本文を切り詰め、理由と全文の入手方法を末尾に付ける。
@@ -2310,6 +2809,45 @@ function buildSectionDisplayText(text, cap = SECTION_TEXT_RENDER_LIMIT) {
     return notes.length > 0 ? `${limited.text}\n\n${notes.join('\n')}` : limited.text;
 }
 
+/**
+ * モーダルの表示内容を組み立てる。記録の形が想定外でもモーダルは開けるよう、
+ * 各構築を個別に隔離し、失敗したら空の内容で続行する。失敗の理由はログと
+ * 短い通知に残す（空のモーダルだけが出て原因が消えるのを防ぐ）。
+ * @param {Object} metadata
+ * @param {(message: string, type?: string) => void} [notify]
+ * @returns {{sectionModel: Array, gridRows: Array, generatorName: string,
+ *   buildFailures: Array<{label: string, name: string, message: string}>}}
+ */
+function buildModalModel(metadata, notify) {
+    const buildFailures = [];
+    // 印・注記の判定は、セクションを組んだ結果（担体と出所）だけで決める。
+    const displayPlan = { carrier: '', origin: 'real', key: '' };
+    const attempt = (label, build, fallback) => {
+        try {
+            return build();
+        } catch (error) {
+            buildFailures.push({
+                label,
+                name: typeof error?.name === 'string' ? error.name : 'Error',
+                message: typeof error?.message === 'string' ? error.message.slice(0, 200) : '',
+            });
+            return fallback;
+        }
+    };
+    const sectionModel = attempt('sections', () => buildSections(metadata, displayPlan), []);
+    const gridRows = attempt('grid', () => buildGrid(metadata), []);
+    const generatorName = attempt('generator', () => attributionLabel(metadata || {}), '');
+    if (buildFailures.length > 0) {
+        if (typeof debugLog === 'function') {
+            debugLog('[AI Meta Viewer] Failed to build modal content.', buildFailures);
+        }
+        if (typeof notify === 'function') {
+            notify('Some metadata sections could not be rendered.', 'error');
+        }
+    }
+    return { sectionModel, gridRows, generatorName, buildFailures, displayPlan };
+}
+
 async function createModal(metadata, imageUrl = null, options = {}) {
     const mediaType = options?.mediaType === 'video' ? 'video' : 'image';
     let loadedSectionStates = {};
@@ -2319,9 +2857,8 @@ async function createModal(metadata, imageUrl = null, options = {}) {
         loadedSectionStates = {};
     }
 
-    const sectionModel = buildSections(metadata);
-    const gridRows = buildGrid(metadata);
-    const generatorName = attributionLabel(metadata || {});
+    // 記録の形が想定外でも、モーダル自体は必ず開く（ボタンが無反応になるのを防ぐ）。
+    const { sectionModel, gridRows, generatorName, buildFailures, displayPlan } = buildModalModel(metadata, showNotification);
     const modalSettings = window.settings && typeof window.settings === 'object'
         ? window.settings
         : {};
@@ -2368,6 +2905,17 @@ async function createModal(metadata, imageUrl = null, options = {}) {
     // 帰属は根拠がある場合だけ名乗る（REQ-G5）。空なら種別だけを出す。
     const titleSuffix = generatorName ? ` - ${generatorName}` : '';
     title.textContent = `${mediaType === 'video' ? 'Video' : 'Image'} Metadata${titleSuffix}`;
+    // Stealth（画素 LSB）から復号した記録は、テキストチャンクの記録と同じ見た目に
+    // なるため、見出しの隣に出所を示す小さな印を付ける。
+    const stealthKeyForTitle = displayPlan && displayPlan.origin !== 'real' ? displayPlan.key : '';
+    if (stealthKeyForTitle) {
+        const chip = document.createElement('span');
+        chip.className = 'ai-meta-stealth-chip';
+        chip.textContent = 'Stealth';
+        chip.title = `Decoded from the PNG pixel LSBs (${stealthKeyForTitle})`;
+        chip.setAttribute('data-stealth-key', stealthKeyForTitle);
+        title.appendChild(chip);
+    }
     const closeBtn = document.createElement('button');
     closeBtn.className = 'ai-meta-close-btn';
     closeBtn.textContent = '×';
@@ -3470,50 +4018,18 @@ async function checkMetadataForElement(el) {
     // 処理済みフラグを一時的に立てる
     processedImages.set(el, { processing: true });
 
-    const classifyResponse = (response) => {
-        const explicitState = response?.analysisState;
-        if (['resolved', 'confirmed-empty', 'unresolved', 'failure'].includes(explicitState)) {
-            if (explicitState === 'resolved') {
-                const hasMetadata = response?.success === true && response.metadata &&
-                    typeof response.metadata === 'object' && Object.keys(response.metadata).length > 0;
-                if (response?.metadataPartial === true || response?.metadata?.metadataPartial === true) {
-                    return 'unresolved';
-                }
-                // 追補5 A': 画素 LSB の署名だけを確認できた PNG は、通常メタデータが
-                // 無くてもバッジを出す（全文抽出はモーダルでオンデマンド）。
-                if (response?.stealthCandidate === true) return 'resolved';
-                return hasMetadata ? 'resolved' : 'failure';
-            }
-            if (explicitState === 'confirmed-empty') {
-                const hasUnexpectedMetadata = response?.metadata &&
-                    typeof response.metadata === 'object' && Object.keys(response.metadata).length > 0;
-                return response?.success === true && !hasUnexpectedMetadata
-                    ? 'confirmed-empty'
-                    : 'failure';
-            }
-            return response?.success === false ? explicitState : 'failure';
-        }
-        if (response?.success === true && response.metadata && typeof response.metadata === 'object') {
-            if (response.metadataPartial === true || response.metadata.metadataPartial === true) return 'unresolved';
-            if (response.stealthCandidate === true) return 'resolved';
-            return Object.keys(response.metadata).length > 0 ? 'resolved' : 'confirmed-empty';
-        }
-        return 'failure';
-    };
-
     try {
         const response = await sendMessageToBrave({
             action: 'fetchImageMetadata',
             imageUrl: url
         });
 
-        const responseState = classifyResponse(response);
-        if (responseState === 'resolved') {
-            addBadgeToElement(el, response.metadata, url);
-        } else if (responseState === 'confirmed-empty') {
-            // confirmed-emptyは既存のリンク解析契約どおりバッジを除去する。
-            removeBadge(el);
-        } else {
+        // 分類・バッジ化はバッジ側の共通規則に任せる（応答の fullFetch も
+        // そのまま渡る）。
+        const applied = applyMetadataResultToBadge(el, response, { originalUrl: url });
+        const responseState = applied.state;
+        // resolved はバッジ付与、confirmed-empty は除去までヘルパーが済ませる。
+        if (responseState !== 'resolved' && responseState !== 'confirmed-empty') {
             // failure/unresolvedはempty処理へ降格させず、再解析可能にする。
             logContentAnalysisFailure(response && typeof response === 'object'
                 ? { ...response, success: false, analysisState: responseState }
@@ -3718,6 +4234,23 @@ function videoSourceKey(value) {
     return parsed.toString();
 }
 
+/**
+ * 動画の解析中バッジを出す。画像側の状態（imageAnalyzingBadgeStates）とは
+ * 別に持つ（動画は取得に時間がかかり、画像の解析とは経路が違う）。
+ * @param {Element} element
+ * @returns {Object|null}
+ */
+function showVideoAnalyzingBadge(element) {
+    if (typeof addAnalyzingBadge !== 'function') return null;
+    if (window.settings && window.settings.showAnalyzingBadge === false) return null;
+    if (typeof imageAnalyzingBadgeStates !== 'undefined' && imageAnalyzingBadgeStates.has(element)) return null;
+    try {
+        return addAnalyzingBadge(element);
+    } catch (error) {
+        return null;
+    }
+}
+
 async function runVideoAnalysis(element, url) {
     if (!isExtensionContextValid()) return;
     const state = { url, cancelled: false };
@@ -3725,6 +4258,9 @@ async function runVideoAnalysis(element, url) {
     runningVideoAnalyses.add(element);
     const candidates = videoAnalysisCandidates(element, url);
     videoDebug('analysis start', { tag: element.tagName, candidates: candidates.length });
+    // 動画の取得は数秒かかることがある。何も出ないと反応が無いように見えるため、
+    // 解析中は画像と同じ Analyzing を出す。
+    const analyzingBadge = showVideoAnalyzingBadge(element);
     try {
         for (const [candidateIndex, candidate] of candidates.entries()) {
             const response = await sendMessageToBrave({ action: 'fetchVideoMetadata', videoUrl: candidate });
@@ -3741,11 +4277,17 @@ async function runVideoAnalysis(element, url) {
                 return;
             }
 
-            const hasMetadata = response?.success === true && response.metadata &&
-                typeof response.metadata === 'object' && Object.keys(response.metadata).length > 0;
-            if (response?.analysisState === 'resolved' && hasMetadata) {
-                videoDebug('analysis resolved', { keys: Object.keys(response.metadata).length });
-                if (addBadgeToElement(element, response.metadata, candidate, { mediaType: 'video' })) {
+            const responseState = classifyMetadataResponse(response);
+            if (responseState === 'resolved') {
+                videoDebug('analysis resolved', {
+                    keys: Object.keys(response.metadata || {}).length,
+                    fullFetch: response?.fullFetch === true,
+                });
+                const applied = applyMetadataResultToBadge(element, response, {
+                    originalUrl: candidate,
+                    mediaType: 'video',
+                });
+                if (applied.added === true) {
                     videoAnalyzedSources.set(element, videoSourceKey(url));
                 }
                 return;
@@ -3778,6 +4320,9 @@ async function runVideoAnalysis(element, url) {
             });
         }
     } finally {
+        if (analyzingBadge) {
+            try { removeAnalyzingBadge(analyzingBadge); } catch (error) { /* ignore */ }
+        }
         if (activeVideoAnalysisStates.get(element) === state) activeVideoAnalysisStates.delete(element);
         runningVideoAnalyses.delete(element);
         drainVideoAnalyses();

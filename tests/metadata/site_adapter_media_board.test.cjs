@@ -254,7 +254,10 @@ test('the extension exposes and wires the re-analysis hook', () => {
     assert.match(contentSource, /function reanalyzeElement\(element\)/);
     assert.match(contentSource, /window\.__aiMetaViewerReanalyze = reanalyzeElement;/);
     assert.match(contentSource, /viewportAnalysisQueue\.enqueue\(element\);/);
-    assert.match(contentSource, /window\.observeVideoCandidate\(element\)/);
+    // 動画候補の引き渡しは継ぎ目を通る（ui.js 未読込でも空振りしない）。
+    assert.match(contentSource, /videoCandidateSeam\.request\(element\)/);
+    assert.match(contentSource, /videoCandidateSeam\.markStarted\(\)/);
+    assert.match(contentSource, /observeCandidate: element => \{\n\s*const observe = window\.observeVideoCandidate;/);
     // 解析中に原本が確定したケースを取りこぼさない（already-running で捨てられる）。
     assert.match(contentSource, /afterRunCallbacks: new Map\(\)/);
     assert.match(contentSource, /viewportAnalysisQueue\.afterRunCallbacks\.set\(element, \[run\]\)/);
@@ -678,8 +681,8 @@ test('a pending post shows Analyzing instead of silently doing nothing', () => {
     const pendingIndex = contentSource.indexOf('isAnalysisPending?.(img)');
     const excludedIndex = contentSource.indexOf('isAnalysisExcluded?.(img)');
     assert.ok(pendingIndex > 0 && excludedIndex > pendingIndex, 'pending is evaluated before excluded');
-    assert.match(contentSource, /const pendingBadge = addAnalyzingBadge\(img\);/);
-    assert.match(contentSource, /settings\.showAnalyzingBadge !== false/);
+    assert.match(contentSource, /ensurePendingAnalyzingBadge\(img\);/);
+    assert.match(contentSource, /if \(settings\.showAnalyzingBadge === false\) return null;/);
     assert.match(contentSource, /window\.__aiMetaViewerAnalysisSettled = element =>/);
     // アダプターは解決失敗でも Analyzing を片付ける。
     assert.match(adaptersSource, /window\.__aiMetaViewerAnalysisSettled\?\.\(element\);/);
@@ -1127,4 +1130,234 @@ test('a penalty stored before the timestamp existed still decays', () => {
     now.value += 120000;
     // 合計 3 分 → 1/8。
     assert.equal(readInternals(context, 'mediaBoardPenalty("api")'), 1500);
+});
+
+/* ------------------------------------------------------ 解析中の表示（解析対象） */
+
+function loadAnalyzingBadgeRule() {
+    const start = contentSource.indexOf('function shouldShowAnalyzingBadge(');
+    assert.ok(start > 0, 'the rule is defined in content.js');
+    let depth = 0;
+    let end = -1;
+    const bodyStart = contentSource.indexOf('{', start);
+    for (let index = bodyStart; index < contentSource.length; index += 1) {
+        const character = contentSource[index];
+        if (character === '{') depth += 1;
+        else if (character === '}') {
+            depth -= 1;
+            if (depth === 0) { end = index + 1; break; }
+        }
+    }
+    assert.ok(end > 0, 'the rule is closed');
+    const context = vm.createContext({});
+    vm.runInContext(
+        `${contentSource.slice(start, end)}\nglobalThis.__rule = shouldShowAnalyzingBadge;`,
+        context,
+        { filename: 'analyzing-badge-rule.js' }
+    );
+    return context.__rule;
+}
+
+test('an adapter-resolved image shows Analyzing on a page that is not Pixiv', () => {
+    const rule = loadAnalyzingBadgeRule();
+    // 一覧のサムネイル（アダプターが原本を解決済み）。キャッシュの温冷で変わらない。
+    assert.equal(rule({ isPixiv: false, isLocalFile: false, isLinkedImage: true }, {}), true);
+    // Pixiv・ローカルは従来どおり。
+    assert.equal(rule({ isPixiv: true, isLocalFile: false, isLinkedImage: false }, {}), true);
+    assert.equal(rule({ isPixiv: false, isLocalFile: true, isLinkedImage: false }, {}), true);
+    // アダプター対象外の画像は従来どおり出さない。
+    assert.equal(rule({ isPixiv: false, isLocalFile: false, isLinkedImage: false }, {}), false);
+    // 全サイト設定は引き続きすべてで出す。
+    assert.equal(rule({ isPixiv: false, isLocalFile: false, isLinkedImage: false }, { analyzeEverywhere: true }), true);
+    assert.equal(rule(null, {}), false);
+});
+
+test('the analyzing decision reads the adapter-resolved flag', () => {
+    assert.match(contentSource, /const shouldShowBadge = shouldShowAnalyzingBadge\(\{ isPixiv, isLocalFile, isLinkedImage \}, settings\);/);
+    // 待機中の表示と同じ設定で止められる。
+    assert.match(contentSource, /!shouldShowBadge \|\| !settings\.showAnalyzingBadge/);
+});
+
+/* --------------------------------------- 保留中の Analyzing を待っている間は保つ */
+
+function loadPendingKeeper() {
+    const start = contentSource.indexOf('function createPendingAnalyzingBadgeKeeper(options)');
+    assert.ok(start > 0, 'the keeper is present');
+    let depth = 0;
+    const bodyStart = contentSource.indexOf('{', start);
+    let end = -1;
+    for (let index = bodyStart; index < contentSource.length; index += 1) {
+        if (contentSource[index] === '{') depth += 1;
+        else if (contentSource[index] === '}') {
+            depth -= 1;
+            if (depth === 0) { end = index + 1; break; }
+        }
+    }
+    assert.ok(end > start, 'the keeper is closed');
+    const context = vm.createContext({});
+    vm.runInContext(
+        `${contentSource.slice(start, end)}\nglobalThis.makeKeeper = createPendingAnalyzingBadgeKeeper;`,
+        context
+    );
+    return context.makeKeeper;
+}
+
+function keeperHarness({ pending = true, connected = true, showOk = true } = {}) {
+    let now = 0;
+    const timers = [];
+    const shown = [];
+    const state = { pending, connected };
+    let hideCount = 0;
+    const keeper = loadPendingKeeper()({
+        img: { get isConnected() { return state.connected; } },
+        intervalMs: 20000,
+        maxAgeMs: 5 * 60 * 1000,
+        now: () => now,
+        setTimer: (callback, ms) => {
+            timers.push({ callback, ms, at: now, cancelled: false });
+            return timers.length - 1;
+        },
+        clearTimer: id => { if (timers[id]) timers[id].cancelled = true; },
+        isStillPending: () => state.pending,
+        show: () => {
+            if (!showOk) return false;
+            shown.push(now);
+            return true;
+        },
+        hide: () => { hideCount += 1; },
+    });
+    const advance = ms => {
+        now += ms;
+        const next = timers.filter(timer => !timer.cancelled && timer.at + timer.ms <= now);
+        for (const timer of next) {
+            timer.cancelled = true;
+            timer.callback();
+        }
+    };
+    return { keeper, timers, shown, state, advance, hides: () => hideCount };
+}
+
+test('the pending badge is kept while the resolution is still pending', () => {
+    const harness = keeperHarness();
+    assert.equal(harness.shown.length, 1, 'the badge is shown once');
+    harness.advance(20000);
+    assert.equal(harness.hides(), 0, 'still pending: the badge stays');
+    harness.advance(20000);
+    assert.equal(harness.hides(), 0);
+    assert.equal(harness.keeper.isRunning(), true);
+});
+
+test('the pending badge stops after the per-element 5 minute cap', () => {
+    const harness = keeperHarness();
+    harness.advance(20000 * 14); // 280 秒
+    assert.equal(harness.hides(), 0);
+    harness.advance(20000); // 300 秒 = 上限
+    assert.equal(harness.hides(), 1, 'the badge is cleared at the cap');
+    assert.equal(harness.keeper.isRunning(), false);
+});
+
+test('the pending badge stops when the resolution arrives or the element leaves', () => {
+    const arrived = keeperHarness();
+    arrived.state.pending = false;
+    arrived.advance(20000);
+    assert.equal(arrived.hides(), 1);
+    assert.equal(arrived.keeper.isRunning(), false);
+
+    const removed = keeperHarness();
+    removed.state.connected = false;
+    removed.advance(20000);
+    assert.equal(removed.hides(), 1);
+});
+
+test('no keeper runs when the badge cannot be shown', () => {
+    const harness = keeperHarness({ showOk: false });
+    assert.equal(harness.shown.length, 0);
+    assert.equal(harness.keeper.isRunning(), false);
+    harness.advance(60000);
+    assert.equal(harness.hides(), 0);
+});
+
+test('a video analysis shows an analyzing badge until it finishes', () => {
+    // 動画は取得に時間がかかるので、画像と同じ Analyzing を出す。
+    assert.match(uiSource, /function showVideoAnalyzingBadge\(element\)/);
+    assert.match(uiSource, /const analyzingBadge = showVideoAnalyzingBadge\(element\);/);
+    assert.match(uiSource, /if \(analyzingBadge\) \{\s*try \{ removeAnalyzingBadge\(analyzingBadge\); \} catch \(error\) \{ \/\* ignore \*\/ \}\s*\}/);
+    assert.match(uiSource, /if \(window\.settings && window\.settings\.showAnalyzingBadge === false\) return null;/);
+});
+
+/* ------------------------------------- 引き継いだ Analyzing を必ず片付ける */
+
+function loadContentHelper(name, endMarker) {
+    const start = contentSource.indexOf(`function ${name}(`);
+    assert.ok(start > 0, `${name} is present`);
+    // 終端マーカー（`\n}\n`）は閉じ括弧を含めて切り出す。
+    const end = contentSource.indexOf(endMarker, start);
+    assert.ok(end > start, `${name} end marker`);
+    const sliceEnd = endMarker === '\n}\n' ? end + 2 : end;
+    const context = vm.createContext({ Object, Array, String, Boolean, WeakMap, Map });
+    vm.runInContext(
+        `${contentSource.slice(start, sliceEnd)}\nglobalThis.__helper = ${name};`,
+        context,
+        { filename: `${name}.js` }
+    );
+    return { helper: context.__helper, context };
+}
+
+test('an adopted analyzing badge is registered so the run can clear it', () => {
+    const { helper } = loadContentHelper('createAnalyzingBadgeStateForRun', '\n}\n');
+    const registered = new Map();
+    const register = (img, state) => registered.set(img, state);
+    const img = { id: 'img' };
+    const badge = { id: 'badge' };
+
+    const adopted = helper(img, 7, badge, register);
+    assert.equal(adopted.badge, badge);
+    assert.equal(adopted.runId, 7);
+    assert.equal(registered.get(img), adopted, 'the run owns the adopted badge');
+
+    // 引き継ぎが無い場合は登録しない（既存の解析中バッジを消さない）。
+    registered.clear();
+    const fresh = helper(img, 8, null, register);
+    assert.equal(fresh.badge, null);
+    assert.equal(registered.size, 0);
+});
+
+test('the analysis clears the adopted badge when it finishes', () => {
+    // 引き継いだ状態は runId 付きで登録され、finally の clearImageAnalyzingBadge(img, runId)
+    // と一致する（一致しないとバッジが残る）。
+    assert.match(contentSource, /const analyzingBadgeState = createAnalyzingBadgeStateForRun\(\s*img,\s*runId,\s*takePendingAnalyzingBadge\(img\),\s*\(target, state\) => imageAnalyzingBadgeStates\.set\(target, state\),\s*\);/);
+    assert.match(contentSource, /clearImageAnalyzingBadge\(img, runId\);/);
+});
+
+test('a broken adapter does not stop the pending check for the others', () => {
+    const start = contentSource.indexOf('function adapterAnalysisPending(img)');
+    const end = contentSource.indexOf('\n}\n', start) + 3;
+    assert.ok(start > 0 && end > start, 'adapterAnalysisPending is present');
+    const context = vm.createContext({ Array, String, Boolean });
+    vm.runInContext(
+        `${contentSource.slice(start, end)}\nglobalThis.__pending = adapterAnalysisPending;`,
+        context,
+        { filename: 'adapter-pending.js' }
+    );
+    const img = {};
+    const throwingAdapter = {
+        match: () => { throw new Error('broken adapter'); },
+        isAnalysisPending: () => true,
+    };
+    const pendingAdapter = {
+        match: () => true,
+        isAnalysisPending: () => true,
+    };
+    // 先頭のアダプターが例外を投げても、後続が保留中なら true。
+    context.window = { SiteAdapters: [throwingAdapter, pendingAdapter] };
+    assert.equal(context.__pending(img), true);
+
+    // isAnalysisPending が投げる場合も後続を見る。
+    const throwingPending = { match: () => true, isAnalysisPending: () => { throw new Error('boom'); } };
+    context.window.SiteAdapters = [throwingPending, pendingAdapter];
+    assert.equal(context.__pending(img), true);
+
+    // どのアダプターも保留でなければ false。
+    context.window.SiteAdapters = [throwingAdapter, { match: () => false, isAnalysisPending: () => true }];
+    assert.equal(context.__pending(img), false);
 });

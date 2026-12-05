@@ -1630,14 +1630,26 @@ function processCandidatesWithTargets(safetensorsCandidates, targets, fetchMetad
 
         if (typeof fetchMetadataCallback === 'function' && apiUrlForFetch) {
             debugLog(`[AI Meta Viewer] Fetching real metadata via callback for: ${candidate.filename}, url: ${apiUrlForFetch}`);
-            fetchMetadataCallback(apiUrlForFetch).then(realMetadata => {
+            fetchMetadataCallback(apiUrlForFetch).then(fetchResult => {
+                // コールバックは応答全体を返す。素のメタデータを返す実装も
+                // 受けられるよう、形を見て応答へ包み直す。
+                const response = toMetadataResponse(fetchResult);
+                const realMetadata = response?.metadata;
                 if (realMetadata && Object.keys(realMetadata).length > 0) {
                     debugLog(`[AI Meta Viewer] ✓ Got real metadata, adding badge. Keys: ${Object.keys(realMetadata).join(', ')}`);
 
-                    if (typeof addBadgeToElement === 'function') {
+                    if (typeof applyMetadataResultToBadge === 'function') {
+                        const applied = applyMetadataResultToBadge(matchedElement, response, {
+                            originalUrl: candidate.url,
+                        });
+                        const badge = applied.added ? processedImages.get(matchedElement)?.badge : null;
+                        // 登録済みバッジにソースURLを記録して後で比較できるようにする
+                        if (badge && modelVersionId) {
+                            badge.setAttribute('data-api-url', apiUrlForFetch);
+                        }
+                    } else if (typeof addBadgeToElement === 'function') {
                         const added = addBadgeToElement(matchedElement, realMetadata, candidate.url);
                         const badge = added ? processedImages.get(matchedElement)?.badge : null;
-                        // 登録済みバッジにソースURLを記録して後で比較できるようにする
                         if (badge && modelVersionId) {
                             badge.setAttribute('data-api-url', apiUrlForFetch);
                         }
@@ -1657,8 +1669,25 @@ function processCandidatesWithTargets(safetensorsCandidates, targets, fetchMetad
 }
 
 /**
+ * コールバックの戻り値を解析応答の形へ揃える。応答（metadata を持つ）は
+ * そのまま、素のメタデータは resolved の応答として包む。
+ * @param {Object|null} value
+ * @returns {Object|null}
+ */
+function toMetadataResponse(value) {
+    if (!value || typeof value !== 'object') return null;
+    if (value.metadata && typeof value.metadata === 'object') return value;
+    return {
+        success: true,
+        analysisState: 'resolved',
+        metadata: value,
+    };
+}
+
+/**
  * 各アダプターの deepScan を実行し、対応するダウンロードボタンにバッジを付与する。
  * @param {Function|null} fetchMetadataCallback - メタデータ取得関数 (apiUrl) => Promise<object|null>
+ *   戻り値は解析応答（`metadata` を持つ）でも、素のメタデータでもよい。
  *   渡された場合はその関数で本物のメタデータを取得してバッジを付与する。
  *   渡されない場合はバッジ付与を行わない（ドライラン）。
  */
@@ -1737,9 +1766,13 @@ const fetchMetadataCallback = (apiUrl) => {
         action: 'fetchImageMetadata',
         imageUrl: apiUrl
     }).then(response => {
-        if (response && response.success && response.metadata && Object.keys(response.metadata).length > 0) {
+        // メタデータだけでなく応答全体を返す（Level 2 の取得かどうかも
+        // バッジ側の判定に要る）。
+        if (response && typeof response === 'object' &&
+            response.success === true && response.metadata && typeof response.metadata === 'object' &&
+            Object.keys(response.metadata).length > 0) {
             debugLog('[AI Meta Viewer] Metadata fetched successfully:', Object.keys(response.metadata).join(', '));
-            return response.metadata;
+            return response;
         }
         debugLog('[AI Meta Viewer] Metadata fetch returned empty or failed for:', apiUrl);
         return null;

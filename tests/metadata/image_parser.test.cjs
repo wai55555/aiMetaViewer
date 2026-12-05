@@ -330,7 +330,7 @@ test('WebP scanning preserves chunks present beyond an undersized RIFF length', 
     assert.equal(partial.metadataPartial, true);
 });
 
-test('WebP scanner confirms an empty EXIF IFD after a large EXIF chunk prefix', () => {
+test('WebP scanner marks a truncated EXIF capture as incomplete', () => {
     const context = parserContext();
     const emptyIfd = Buffer.alloc(14);
     emptyIfd.write('II', 0, 'ascii');
@@ -342,8 +342,8 @@ test('WebP scanner confirms an empty EXIF IFD after a large EXIF chunk prefix', 
     const webp = makeWebp([riffChunk('EXIF', largeExif)]);
     const scanner = context.createWebpMetadataStreamScanner({ maxMetadataBytes: 64 * 1024 });
     const result = scanner.push(webp).state === 'invalid' ? scanner.snapshot() : scanner.finish();
-    assert.equal(result.complete, true);
-    assert.equal(result.state, 'empty-confirmed');
+    // 取り込みが上限で切れたら「完全な表現」にしない（呼び出し側が取り直す）。
+    assert.equal(result.complete, false);
     assert.deepEqual(Object.keys(result.metadata), []);
 });
 
@@ -537,4 +537,92 @@ test('the WebP stream scanner decides at the VP8X animation flag', () => {
     assert.equal(stillSnapshot.state, 'unresolved');
     assert.equal(stillSnapshot.webpAnimated, false);
     assert.equal(stillSnapshot.bytesRead, stillWebp.length, 'the still image is read to the end');
+});
+
+test('a PNG larger than 2MiB is scanned instead of being size-rejected', () => {
+    const context = parserContext();
+    const helpers = require('./phase3_helpers.cjs');
+    // 圧縮が効きにくい決定的な擬似乱数で、2MiB を超える PNG を作る。
+    const width = 1024;
+    const height = 1280; // RGBA で約 5.2MiB
+    const rowBytes = width * 4;
+    const raw = Buffer.alloc(height * (rowBytes + 1));
+    let seed = 987654321;
+    for (let y = 0; y < height; y += 1) {
+        raw[y * (rowBytes + 1)] = 0;
+        for (let index = 0; index < rowBytes; index += 1) {
+            seed = (seed * 1103515245 + 12345) & 0x7fffffff;
+            raw[y * (rowBytes + 1) + 1 + index] = seed >>> 16;
+        }
+    }
+    const png = helpers.makePng(context, {
+        width,
+        height,
+        colorType: 6,
+        // 無圧縮（stored）で 5MiB 超の IDAT を作る（圧縮率に左右されない）。
+        idat: zlib.deflateSync(raw, { level: 0 }),
+        beforeIdat: [helpers.textChunk(context, 'parameters', 'a prompt\nSteps: 20, Sampler: Euler a')],
+    });
+    assert.ok(png.length > 2 * 1024 * 1024, `fixture is ${png.length} bytes`);
+
+    // 2MiB は「形式が分からない応答」の上限。PNG は stream のまま scanner へ渡す
+    // ので、この大きさでも通常どおり解析できる。
+    const result = context.scanPngMetadataBuffer(helpers.exactArrayBuffer(png), {});
+    assert.equal(result.status, 'normal');
+    assert.equal(String(result.metadata.parameters).includes('Steps: 20'), true);
+});
+
+test('WebP stream scanner keeps a large EXIF description intact', () => {
+    const context = parserContext();
+    // ComfyUI/A1111 の WebP は workflow を EXIF に書く。100 KiB 級は普通にある。
+    const description = 'a prompt '.repeat(12000); // 108,000 文字
+    const tiff = Buffer.concat([
+        Buffer.from([0x49, 0x49, 0x2a, 0x00, 0x08, 0x00, 0x00, 0x00]),
+        Buffer.from([0x01, 0x00]),
+        Buffer.from([0x0e, 0x01, 0x02, 0x00]),
+        le32(description.length + 1),
+        le32(26),
+        le32(0),
+        Buffer.from(`${description}\0`, 'latin1'),
+    ]);
+    const webp = makeWebp([riffChunk('VP8X', Buffer.alloc(10)), riffChunk('VP8 ', Buffer.alloc(64)), riffChunk('EXIF', tiff)]);
+    const scanner = context.createWebpMetadataStreamScanner();
+    scanner.push(webp);
+    const result = scanner.finish({ inputComplete: true });
+    assert.equal(result.state, 'resolved');
+    assert.equal(result.complete, true, 'the metadata is not truncated');
+    assert.equal(result.metadataPartial, false);
+    assert.equal(result.metadata.Description.length, description.length);
+});
+
+test('WebP stream scanner signals a truncated capture so the caller can refetch', () => {
+    const context = parserContext();
+    const description = 'b'.repeat(80 * 1024);
+    const tiff = Buffer.concat([
+        Buffer.from([0x49, 0x49, 0x2a, 0x00, 0x08, 0x00, 0x00, 0x00]),
+        Buffer.from([0x01, 0x00]),
+        Buffer.from([0x0e, 0x01, 0x02, 0x00]),
+        le32(description.length + 1),
+        le32(26),
+        le32(0),
+        Buffer.from(`${description}\0`, 'latin1'),
+    ]);
+    const webp = makeWebp([riffChunk('EXIF', tiff)]);
+    const scanner = context.createWebpMetadataStreamScanner({ maxMetadataBytes: 64 * 1024 });
+    scanner.push(webp);
+    const result = scanner.finish({ inputComplete: true });
+    // 切り詰めた本文を確定させず、complete=false で全体取得へ回す。
+    assert.equal(result.complete, false);
+    assert.equal(result.metadataPartial, true);
+    assert.equal(result.metadata.Description.length < description.length, true);
+
+    // 背景側はヘッド取得（64KiB）とメタデータ取り込み（2MiB）を分けている。
+    const background = fs.readFileSync(path.join(__dirname, '../../extension/background.js'), 'utf8');
+    assert.match(background, /const MAX_WEBP_METADATA_BYTES = 2 \* 1024 \* 1024;/);
+    assert.equal(
+        (background.match(/maxMetadataBytes: MAX_WEBP_METADATA_BYTES/g) || []).length,
+        4,
+        'every WebP scanner uses the larger metadata cap'
+    );
+    assert.match(background, /const METADATA_WEBP_HEAD_BUDGET_BYTES = 64 \* 1024;/);
 });

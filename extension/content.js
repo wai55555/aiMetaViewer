@@ -391,6 +391,7 @@ function init() {
     }
     startLazyVideoObservation();
     startSpaUrlTracking();
+    startQueueLifecycleWatch();
 
     extensionInitialized = true;
 }
@@ -427,8 +428,164 @@ function clearImageAnalyzingBadge(img, expectedRunId = null) {
     const state = imageAnalyzingBadgeStates.get(img);
     if (!state || (expectedRunId !== null && state.runId !== expectedRunId)) return;
     if (state.timer !== null) clearTimeout(state.timer);
+    // 保留表示の見張りも一緒に止める（片付け後に再表示しない）。
+    // バッジの除去はこの関数が行うので、見張り側では消さない。
+    if (state.keeper && typeof state.keeper.stop === 'function') state.keeper.stop({ hide: false });
     if (state.badge) removeAnalyzingBadge(state.badge);
     imageAnalyzingBadgeStates.delete(img);
+}
+
+/** 保留中の見張り間隔。この間隔で「まだ解決待ちか」を確かめる。 */
+const PENDING_BADGE_RECHECK_MS = 20000;
+/** 保留表示を出し続ける上限（1 要素あたり）。 */
+const PENDING_BADGE_MAX_AGE_MS = 5 * 60 * 1000;
+
+/**
+ * 保留中の解析中バッジを保つ。一定間隔で「まだ原本の解決待ちか」を確かめ、
+ * 待っている間は出したままにする（要素ごとの上限つき）。
+ * @param {Object} options
+ * @param {HTMLImageElement} options.img
+ * @param {() => boolean} options.isStillPending - まだ解決待ちか
+ * @param {() => boolean} options.show - バッジを出す（失敗したら false）
+ * @param {() => void} options.hide - バッジを片付ける
+ * @param {number} options.intervalMs
+ * @param {number} options.maxAgeMs
+ * @param {Function} [options.now]
+ * @param {Function} [options.setTimer]
+ * @param {Function} [options.clearTimer]
+ * @returns {{stop: () => void, isRunning: () => boolean}}
+ */
+function createPendingAnalyzingBadgeKeeper(options) {
+    const img = options.img;
+    const now = options.now || (() => Date.now());
+    const setTimer = options.setTimer || ((callback, ms) => setTimeout(callback, ms));
+    const clearTimer = options.clearTimer || (id => clearTimeout(id));
+    const startedAt = now();
+    let timer = null;
+    let stopped = false;
+
+    const stop = (stopOptions = {}) => {
+        if (stopped) return;
+        stopped = true;
+        if (timer !== null) {
+            clearTimer(timer);
+            timer = null;
+        }
+        if (stopOptions.hide !== false) options.hide();
+    };
+
+    const arm = () => {
+        timer = setTimer(() => {
+            timer = null;
+            if (stopped) return;
+            const expired = now() - startedAt >= options.maxAgeMs;
+            if (!img || img.isConnected !== true || expired || options.isStillPending() !== true) {
+                stop();
+                return;
+            }
+            arm();
+        }, options.intervalMs);
+    };
+
+    if (options.show() !== true) {
+        stopped = true;
+        return { stop: () => {}, isRunning: () => false };
+    }
+    arm();
+    return { stop, isRunning: () => !stopped };
+}
+
+/**
+ * 解析中バッジを引き取る（直後の解析に同じバッジを引き継ぐ）。
+ * @param {HTMLImageElement} img
+ * @returns {Object|null} 引き継ぐバッジ
+ */
+function takePendingAnalyzingBadge(img) {
+    const state = imageAnalyzingBadgeStates.get(img);
+    if (!state || state.pending !== true) return null;
+    if (state.keeper && typeof state.keeper.stop === 'function') {
+        // 見張りだけ止める（バッジは解析へ引き継ぐ）。
+        state.keeper.stop({ hide: false });
+        state.keeper = null;
+    }
+    if (state.badge === null) {
+        imageAnalyzingBadgeStates.delete(img);
+        return null;
+    }
+    imageAnalyzingBadgeStates.delete(img);
+    return state.badge;
+}
+
+/**
+ * 解析へ引き継ぐ「解析中」バッジの状態を作る。
+ *
+ * 引き継いだバッジは、この解析の状態として登録しないと完了時の片付け
+ * （clearImageAnalyzingBadge）が見つけられず、画面に残ってしまう。
+ * @param {HTMLImageElement} img
+ * @param {number} runId
+ * @param {Object|null} adoptedBadge - 保留表示から引き継いだバッジ
+ * @param {(img: HTMLImageElement, state: Object) => void} register
+ * @returns {Object} 解析中の状態
+ */
+function createAnalyzingBadgeStateForRun(img, runId, adoptedBadge, register) {
+    const state = { runId, badge: adoptedBadge || null, timer: null };
+    if (state.badge && typeof register === 'function') register(img, state);
+    return state;
+}
+
+/**
+ * アダプターが「原本の解決待ち」と言っているか。
+ * 壊れたアダプターは飛ばし、後続のアダプターの判定を止めない。
+ * @param {Element} img
+ * @returns {boolean}
+ */
+function adapterAnalysisPending(img) {
+    if (!Array.isArray(window.SiteAdapters)) return false;
+    for (const adapter of window.SiteAdapters) {
+        if (!adapter || typeof adapter.match !== 'function' || typeof adapter.isAnalysisPending !== 'function') continue;
+        let matched = false;
+        try {
+            matched = adapter.match() === true;
+        } catch (error) {
+            // 壊れたアダプターは飛ばす（後続の判定を止めない）。
+            continue;
+        }
+        if (!matched) continue;
+        try {
+            if (adapter.isAnalysisPending(img) === true) return true;
+        } catch (error) {
+            continue;
+        }
+    }
+    return false;
+}
+
+/**
+ * 保留中の解析中バッジを出す（既に出ていればそのまま）。
+ * @param {HTMLImageElement} img
+ * @returns {Object|null}
+ */
+function ensurePendingAnalyzingBadge(img) {
+    const existing = imageAnalyzingBadgeStates.get(img);
+    if (existing && existing.pending === true) return existing;
+    if (settings.showAnalyzingBadge === false) return null;
+    const state = { runId: null, badge: null, timer: null, pending: true, keeper: null };
+    state.keeper = createPendingAnalyzingBadgeKeeper({
+        img,
+        intervalMs: PENDING_BADGE_RECHECK_MS,
+        maxAgeMs: PENDING_BADGE_MAX_AGE_MS,
+        isStillPending: () => adapterAnalysisPending(img),
+        show: () => {
+            const badge = addAnalyzingBadge(img);
+            if (!badge) return false;
+            state.badge = badge;
+            return true;
+        },
+        hide: () => clearImageAnalyzingBadge(img, null),
+    });
+    if (state.badge) imageAnalyzingBadgeStates.set(img, state);
+    else state.keeper.stop();
+    return state.badge ? state : null;
 }
 
 function getCurrentImageSource(img) {
@@ -441,6 +598,18 @@ function getImageDiagnosticId(img) {
         imageDiagnosticIds.set(img, nextImageDiagnosticId);
     }
     return imageDiagnosticIds.get(img);
+}
+
+/**
+ * この解析が画像の現在の解析か。
+ * 見切られた旧解析の遅れた応答が、再開した解析の共有マーカー
+ * （実行中リクエスト・対象 URL の登録）を消さないための判定。
+ * @param {HTMLImageElement} img
+ * @param {number} runId
+ * @returns {boolean}
+ */
+function isCurrentImageAnalysisRun(img, runId) {
+    return imageAnalysisRunIds.get(img) === runId;
 }
 
 function beginImageAnalysisRun(img) {
@@ -554,6 +723,23 @@ function clearActiveAnalysis(img) {
 }
 
 /**
+ * 解析中のバッジを出すか。
+ *
+ * 既定は Pixiv とローカルファイルだけ。加えて、サイトアダプターが原本を解決した
+ * 画像（＝この拡張が解析対象として扱っている画像）も同じように知らせる。原本の
+ * 解決結果がキャッシュに残っているかどうかで表示が変わると、同じページを開き
+ * 直しただけで反応が無いように見えてしまうため。
+ * @param {{isPixiv: boolean, isLocalFile: boolean, isLinkedImage: boolean}} flags
+ * @param {Object} settings
+ * @returns {boolean}
+ */
+function shouldShowAnalyzingBadge(flags, settings) {
+    if (settings && settings.analyzeEverywhere === true) return true;
+    if (!flags) return false;
+    return flags.isPixiv === true || flags.isLocalFile === true || flags.isLinkedImage === true;
+}
+
+/**
  * 画像のメタデータを確認する
  * @param {HTMLImageElement} img - 対象画像要素
  * @param {Object} [requestOptions] - 解析要求のオプション
@@ -619,22 +805,10 @@ async function checkImageMetadata(img, requestOptions = {}) {
                 // 順序を逆にすると、未確定の投稿がすべて除外扱いになり
                 // Analyzing が出ないまま何も表示されない。
                 if (adapter.isAnalysisPending?.(img) === true) {
-                    // 何も出ないと「壊れている」ように見えるので Analyzing を出し、
-                    // 解決後の再解析（または失効タイマー）で消す。
-                    if (!imageAnalyzingBadgeStates.has(img) && settings.showAnalyzingBadge !== false) {
-                        const pendingBadge = addAnalyzingBadge(img);
-                        if (pendingBadge) {
-                            const PENDING_BADGE_TIMEOUT_MS = 20000;
-                            const timer = setTimeout(() => {
-                                // 後から始まった解析が新しいバッジを出している場合、
-                                // このタイマーは自分のバッジだけを片付ける（R11）。
-                                const state = imageAnalyzingBadgeStates.get(img);
-                                if (state && state.badge !== pendingBadge) return;
-                                clearImageAnalyzingBadge(img);
-                            }, PENDING_BADGE_TIMEOUT_MS);
-                            imageAnalyzingBadgeStates.set(img, { runId: null, badge: pendingBadge, timer });
-                        }
-                    }
+                    // 何も出ないと「壊れている」ように見えるので Analyzing を出す。
+                    // 原本の解決は混雑すると数分かかるので、待っている間は出したままに
+                    // する（要素ごとに上限あり）。解決後の再解析へバッジを引き継ぐ。
+                    ensurePendingAnalyzingBadge(img);
                     logImageDiagnostic('analysis-skip', img, { reason: 'adapter-pending' });
                     return;
                 }
@@ -738,15 +912,18 @@ async function checkImageMetadata(img, requestOptions = {}) {
     const runId = beginImageAnalysisRun(img);
     logImageDiagnostic('analysis-start', img, { runId, processed: true });
 
-    // Pixivまたはローカルファイル、または全サイト設定が有効な場合、解析中バッジを表示
     const isLocalFile = targetUrl && (Array.isArray(targetUrl) ? targetUrl[0] : targetUrl).startsWith('file://');
+    const shouldShowBadge = shouldShowAnalyzingBadge({ isPixiv, isLocalFile, isLinkedImage }, settings);
 
-    let shouldShowBadge = isPixiv || isLocalFile;
-    if (settings.analyzeEverywhere) {
-        shouldShowBadge = true;
-    }
-
-    const analyzingBadgeState = { runId, badge: null, timer: null };
+    // 保留表示が出ていれば、そのバッジを解析中の表示として引き継ぐ
+    // （消えてから出し直すまでの無表示を作らない）。引き継いだバッジは
+    // この解析の状態として登録し、完了時に片付けられるようにする。
+    const analyzingBadgeState = createAnalyzingBadgeStateForRun(
+        img,
+        runId,
+        takePendingAnalyzingBadge(img),
+        (target, state) => imageAnalyzingBadgeStates.set(target, state),
+    );
     const scheduleAnalyzingBadge = () => {
         if (analyzingBadgeState.badge || analyzingBadgeState.timer !== null || !shouldShowBadge || !settings.showAnalyzingBadge) return;
         imageAnalyzingBadgeStates.set(img, analyzingBadgeState);
@@ -762,37 +939,12 @@ async function checkImageMetadata(img, requestOptions = {}) {
     let metadata = null;
     let successUrl = null;
     let failureResponse = null;
-    const classifyResponse = (response) => {
-        const explicitState = response?.analysisState;
-        if (['resolved', 'confirmed-empty', 'unresolved', 'failure'].includes(explicitState)) {
-            if (explicitState === 'resolved') {
-                const hasMetadata = response?.success === true && response.metadata &&
-                    typeof response.metadata === 'object' && Object.keys(response.metadata).length > 0;
-                if (response?.metadataPartial === true || response?.metadata?.metadataPartial === true) {
-                    return 'unresolved';
-                }
-                // 追補5 A': 画素 LSB の署名だけを確認できた PNG は、通常メタデータが
-                // 無くてもバッジを出す（全文抽出はモーダルでオンデマンド）。
-                if (response?.stealthCandidate === true) return 'resolved';
-                return hasMetadata ? 'resolved' : 'failure';
-            }
-            if (explicitState === 'confirmed-empty') {
-                const hasUnexpectedMetadata = response?.metadata &&
-                    typeof response.metadata === 'object' && Object.keys(response.metadata).length > 0;
-                return response?.success === true && !hasUnexpectedMetadata
-                    ? 'confirmed-empty'
-                    : 'failure';
-            }
-            return response?.success === false ? explicitState : 'failure';
-        }
-        // analysisState をまだ返さない既存 HTTP 応答との後方互換分類。
-        if (response?.success === true && response.metadata && typeof response.metadata === 'object') {
-            if (response.metadataPartial === true || response.metadata.metadataPartial === true) return 'unresolved';
-            if (response.stealthCandidate === true) return 'resolved';
-            return Object.keys(response.metadata).length > 0 ? 'resolved' : 'confirmed-empty';
-        }
-        return 'failure';
-    };
+    // Level 2（強制フル取得）の応答か。バッジの色分けに使う。
+    let fullFetchResult = false;
+    // バッジ化は応答そのものを共通ヘルパーへ渡す。
+    let resolvedResponse = null;
+    // 応答の分類はバッジ側の共通規則を使う（経路ごとに複製しない）。
+    const classifyResponse = classifyMetadataResponse;
 
     try {
         // targetUrl が配列の場合（Pixivのサムネイルなど）、順次試行
@@ -861,7 +1013,8 @@ async function checkImageMetadata(img, requestOptions = {}) {
                     activeRequest: true,
                 });
                 const response = await sendMessageToBrave(message);
-                activeImageRequests.delete(img);
+                // 再開した解析が同じ画像を登録している場合は消さない。
+                if (isCurrentImageAnalysisRun(img, runId)) activeImageRequests.delete(img);
 
                 const responseState = classifyResponse(response);
                 logImageDiagnostic('response', img, {
@@ -870,8 +1023,17 @@ async function checkImageMetadata(img, requestOptions = {}) {
                     analysisOutcome: responseState,
                     activeRequest: false,
                 });
+                // 見切られた解析の遅延応答は、表示を巻き戻さない（バッジ・
+                // キャッシュには触れず、未確定のまま次回へ回す）。
+                if (requestOptions.guard && requestOptions.guard.abandoned === true) {
+                    analysisOutcome = 'cancelled';
+                    logImageDiagnostic('analysis-cancelled', img, { reason: 'abandoned' });
+                    break;
+                }
                 if (responseState === 'resolved') {
                     metadata = response.metadata;
+                    resolvedResponse = response;
+                    fullFetchResult = response.fullFetch === true;
                     if (debugAllDetections && response.debug && metadata && typeof metadata === 'object' &&
                         metadata.__debugDetection === undefined) {
                         metadata.__debugDetection = response.debug;
@@ -885,6 +1047,21 @@ async function checkImageMetadata(img, requestOptions = {}) {
                                 enumerable: false,
                                 configurable: true,
                             });
+                            // 署名の種別と、前回の復号結果（partial / undecodable）も
+                            // モーダルへ渡す（再訪時も状態を出せるようにする）。
+                            for (const [field, value] of [
+                                ['stealthSignature', response.stealthSignature],
+                                ['stealthMode', response.stealthMode],
+                                ['stealthState', response.stealthState],
+                            ]) {
+                                if (typeof value === 'string' && value) {
+                                    Object.defineProperty(metadata, field, {
+                                        value,
+                                        enumerable: false,
+                                        configurable: true,
+                                    });
+                                }
+                            }
                         }
                         contentMetadataCache.set(url, metadata);
                     }
@@ -908,7 +1085,7 @@ async function checkImageMetadata(img, requestOptions = {}) {
                         diagnostics: { category: 'response-contract', phase: 'content' }
                     };
             } catch (e) {
-                activeImageRequests.delete(img);
+                if (isCurrentImageAnalysisRun(img, runId)) activeImageRequests.delete(img);
                 const isTransientMessageFailure = isTransientExtensionContextError(e);
                 failureResponse = {
                     success: false,
@@ -1004,8 +1181,16 @@ async function checkImageMetadata(img, requestOptions = {}) {
                 }
             }
 
-            // バッジを追加
-            addBadgeToImage(img, metadata, successUrl || src);
+            // バッジを追加（Level 2 のフル取得はバッジの色を変えて区別する）。
+            if (resolvedResponse) {
+                applyMetadataResultToBadge(img, { ...resolvedResponse, metadata }, {
+                    kind: 'image',
+                    originalUrl: successUrl || src,
+                });
+            } else {
+                // 応答を控えていない経路（再解析の再利用）は従来どおり直接付ける。
+                addBadgeToImage(img, metadata, successUrl || src, { fullFetch: fullFetchResult });
+            }
         } else {
             // confirmed-emptyだけを通常のメタデータなし経路へ渡す。
             debugLog('[AI Meta Viewer] No metadata found, removing badge if exists:', {
@@ -1130,6 +1315,10 @@ function handleSpaUrlChange(currentUrl, previousUrl) {
         try { b.remove(); } catch (e) { debugLog('Error removing badge:', e); }
     });
 
+    // キュー側の状態（running／pending／ペーシング）も同じ契機で畳む。
+    // processedImages だけ消して枠が埋まったまま残ると、新しいページで
+    // 解析が始まらない。
+    viewportAnalysisQueue.resetForNavigation('spa-url-change');
     if (typeof processedImages !== 'undefined') {
         for (const element of Array.from(processedImages.keys())) removeBadge(element);
         processedImages.clear();
@@ -1166,6 +1355,24 @@ function startSpaUrlTracking() {
     window.addEventListener('popstate', () => spaUrlTracker.schedule());
     window.addEventListener('hashchange', () => spaUrlTracker.schedule());
     spaUrlTracker.start();
+}
+
+/**
+ * ページのライフサイクル（bfcache 復活を含む）でキューの健全性を確かめる。
+ * bfcache から戻ると content script は同じインスタンスのまま復活するため、
+ * 詰まった running／pending やペーシングタイマーも一緒に戻ってくる。
+ */
+let queueLifecycleRegistered = false;
+function startQueueLifecycleWatch() {
+    if (queueLifecycleRegistered || typeof window.addEventListener !== 'function') return;
+    queueLifecycleRegistered = true;
+    window.addEventListener('pageshow', () => {
+        viewportAnalysisQueue.healthCheck('pageshow');
+    });
+    document.addEventListener('visibilitychange', () => {
+        if (document.visibilityState !== 'visible') return;
+        viewportAnalysisQueue.healthCheck('visible');
+    });
 }
 
 /**
@@ -1306,6 +1513,30 @@ const MAX_PENDING_ANALYSIS_QUEUE = 32;
 /** content script から同時に送る解析要求の上限 */
 const MAX_INFLIGHT_VIEWPORT_ANALYSES = 4;
 
+/**
+ * 実行中の解析を「見切る」上限。応答が返らない要求が枠を握り続けると、
+ * 以降の画像が待機列に入っても開始できない（Analyzing すら出ない）ため、
+ * 枠を強制的に解放する。背景の打ち切り（3 分）より後にして、通常は
+ * background 側の失敗応答で settle させる。
+ *
+ * 根拠: 1 回の Range 取得は 10 秒（background の RANGE_REQUEST_TIMEOUT_MS）、
+ * PNG の stream 停滞は 15 秒（PNG_STREAM_STALL_TIMEOUT_MS）で打ち切られる。
+ * 1 枚の解析は数回の取得と解析で終わるため、正当な最長処理でも 1 分程度。
+ * 4 分は通常の遅延では発火しない値。
+ */
+const RUNNING_ANALYSIS_TIMEOUT_MS = 4 * 60 * 1000;
+
+/**
+ * 待機列からあふれて捨てた画像を、少し後に交差判定へ戻すまでの待ち時間。
+ * 画面内に留まったままの要素は IntersectionObserver が再発火しないため、
+ * 何もしないと「解析が一度も走らない」ままになる。
+ */
+const QUEUE_REQUEUE_DELAY_MS = 1500;
+/** 同じ要素を戻す試行の上限（列が埋まり続けても無限に往復しない）。 */
+const QUEUE_REQUEUE_MAX_ATTEMPTS = 5;
+/** 要素ごとの再入列の試行回数。 */
+const queueRequeueAttempts = new WeakMap();
+
 // アダプターが requestIntervalMs を宣言しているサイトでは、解析の開始間隔を空ける。
 // 一覧サムネイルをスクロールしただけで原本へ連続アクセスするのを避けるためで、
 // ユーザー操作（hover）はこの間隔を通さない。
@@ -1337,8 +1568,8 @@ function siteRequestIntervalMs() {
 const viewportAnalysisQueue = {
     /** @type {Map<HTMLImageElement, {sequence: number}>} */
     pending: new Map(),
-    /** @type {Set<HTMLImageElement>} */
-    running: new Set(),
+    /** @type {Map<HTMLImageElement, {startedAt: number, timer: any, guard: {abandoned: boolean}}>} */
+    running: new Map(),
     sequence: 0,
     observer: null,
     drainScheduled: false,
@@ -1433,7 +1664,33 @@ const viewportAnalysisQueue = {
                 src: (farthest.src || '').substring(0, 80),
                 distance: farthestDistance
             });
+            this.requeueDropped(farthest);
         }
+    },
+
+    /**
+     * 待機列から捨てた画像を、少し後に交差判定へ戻す。
+     * 画面内に留まったままの要素は observer が再発火しないため、明示的に
+     * observe し直して解析の機会を作る（回数に上限あり）。
+     * @param {HTMLImageElement} img
+     */
+    requeueDropped(img) {
+        const attempts = (queueRequeueAttempts.get(img) || 0) + 1;
+        queueRequeueAttempts.set(img, attempts);
+        if (attempts > QUEUE_REQUEUE_MAX_ATTEMPTS) return;
+        const observer = this.observer;
+        if (!observer) return;
+        setTimeout(() => {
+            if (!img.isConnected || this.pending.has(img) || this.running.has(img)) return;
+            if (processedImages.has(img)) return;
+            try {
+                observer.unobserve(img);
+                observer.observe(img);
+                logImageDiagnostic('queue-enqueue', img, { requeued: true });
+            } catch (error) {
+                // 再入列の失敗は解析機会を失うだけで、他へ影響させない。
+            }
+        }, QUEUE_REQUEUE_DELAY_MS * attempts);
     },
 
     /**
@@ -1518,20 +1775,156 @@ const viewportAnalysisQueue = {
     },
 
     /**
+     * 実行中の解析を「見切る」。枠を解放し、要素は未確定のまま再監視へ戻す。
+     *
+     * - processed にはしない（次回また解析できる）。
+     * - Analyzing バッジは外す。
+     * - 遅延して届いた応答が表示を巻き戻さないよう、解析側の guard を立てる。
+     * @param {HTMLImageElement} img
+     * @param {string} reason
+     * @returns {boolean} 見切った場合 true
+     */
+    abandon(img, reason = 'stalled') {
+        const entry = this.running.get(img);
+        if (!entry) return false;
+        if (entry.timer != null) clearTimeout(entry.timer);
+        entry.guard.abandoned = true;
+        this.running.delete(img);
+        logImageDiagnostic('queue-skip', img, {
+            reason: `abandoned:${reason}`,
+            processed: processedImages.has(img),
+            running: false,
+        });
+        debugLog('[AI Meta Viewer] Analysis abandoned:', {
+            src: (img.currentSrc || img.src || '').substring(0, 80),
+            reason,
+        });
+        processedImages.delete(img);
+        imageAnalyzedSources.delete(img);
+        clearImageAnalyzingBadge(img);
+        // 背景側の取得も打ち切る（枠と回線を解放する）。
+        cancelActiveAnalysis(img, reason === 'stalled' ? 'stalled' : reason);
+        // 解析中に届いた「終わったらもう一度」要求は、ここで実行する
+        // （見切ったまま取りこぼすと、その要求が永久に失われる）。
+        const afterRun = this.afterRunCallbacks.get(img);
+        if (afterRun) {
+            this.afterRunCallbacks.delete(img);
+            for (const callback of afterRun) {
+                try { callback(); } catch (error) { /* ignore */ }
+            }
+        }
+        // 画面内に残っている要素は、明示的に交差判定へ戻して再開の機会を作る。
+        if (this.observer && img.isConnected) {
+            try {
+                this.observer.unobserve(img);
+                this.observer.observe(img);
+            } catch (error) {
+                // 再監視の失敗は機会を失うだけで、他へ影響させない。
+            }
+        }
+        this.drain();
+        return true;
+    },
+
+    /**
+     * キューの健全性チェック（bfcache 復活・SPA 遷移・可視化の契機で呼ぶ）。
+     *
+     * - ペーシングタイマーを解除して、詰まった待ちを解く
+     * - running／pending を棚卸し（DOM から外れた要素の解放、古すぎる running の見切り）
+     * - 解析対象の画像を再監視して、交差判定の機会を作り直す
+     * @param {string} reason
+     */
+    healthCheck(reason = 'lifecycle') {
+        if (this.pacingTimer !== null) {
+            clearTimeout(this.pacingTimer);
+            this.pacingTimer = null;
+        }
+        this.lastStartAt = 0;
+        for (const [img, entry] of Array.from(this.running.entries())) {
+            if (!img.isConnected) {
+                this.abandon(img, 'dom-removed');
+                continue;
+            }
+            if (Date.now() - entry.startedAt >= RUNNING_ANALYSIS_TIMEOUT_MS) {
+                this.abandon(img, `stale:${reason}`);
+            }
+        }
+        for (const img of Array.from(this.pending.keys())) {
+            if (!img.isConnected) this.pending.delete(img);
+        }
+        // 画面内の画像をもう一度交差判定へ戻す（observer は遷移を再通知しない）。
+        if (this.observer && document.querySelectorAll) {
+            document.querySelectorAll('img').forEach(img => {
+                if (processedImages.has(img) || this.running.has(img) || this.pending.has(img)) return;
+                try {
+                    this.observer.unobserve(img);
+                    this.observer.observe(img);
+                } catch (error) {
+                    // 個々の失敗は無視する。
+                }
+            });
+        }
+        this.drain();
+        debugLog('[AI Meta Viewer] Queue health check:', {
+            reason,
+            running: this.running.size,
+            pending: this.pending.size,
+            processed: processedImages.size,
+        });
+        return true;
+    },
+
+    /**
+     * ナビゲーション（SPA の URL 変化）でキューを畳む。
+     * processedImages を消す側と状態を揃え、running／pending／待ちコールバックを
+     * 残さない（残すと新しいページで枠が埋まったままになる）。
+     * @param {string} reason
+     */
+    resetForNavigation(reason = 'spa-navigation') {
+        if (this.pacingTimer !== null) {
+            clearTimeout(this.pacingTimer);
+            this.pacingTimer = null;
+        }
+        this.lastStartAt = 0;
+        for (const img of Array.from(this.running.keys())) {
+            const entry = this.running.get(img);
+            if (entry && entry.timer != null) clearTimeout(entry.timer);
+            if (entry) entry.guard.abandoned = true;
+            this.running.delete(img);
+            clearImageAnalyzingBadge(img);
+            cancelActiveAnalysis(img, reason);
+        }
+        this.pending.clear();
+        this.afterRunCallbacks.clear();
+        this.sequence = 0;
+        return true;
+    },
+
+    /**
      * 解析を開始する。完了して確定したときだけ監視を解除する。
      * @param {HTMLImageElement} img - 対象画像
      * @param {Object} entry - 待機エントリ
      */
     start(img, entry) {
-        this.running.add(img);
+        const guard = { abandoned: false };
+        const runningEntry = { startedAt: Date.now(), timer: null, guard };
+        runningEntry.timer = setTimeout(() => this.abandon(img, 'stalled'), RUNNING_ANALYSIS_TIMEOUT_MS);
+        this.running.set(img, runningEntry);
         const action = entry && entry.hover
             ? 'fetchImageMetadataForHover'
             : 'fetchImageMetadataForViewport';
-        checkImageMetadata(img, { action })
+        checkImageMetadata(img, { action, guard })
             .catch((error) => {
                 debugLog('[AI Meta Viewer] Viewport analysis failed:', error?.message);
             })
             .finally(() => {
+                // 見切られた旧解析の遅れた応答が、再開した解析の記録を消さないよう、
+                // 実行中の記録が自分自身のときだけ後始末する。
+                if (this.running.get(img) !== runningEntry) {
+                    this.drain();
+                    return;
+                }
+                if (runningEntry.timer != null) clearTimeout(runningEntry.timer);
                 this.running.delete(img);
                 const sourceChangedDuringAnalysis = imageSourceRechecks.has(img);
                 imageSourceRechecks.delete(img);
@@ -1608,9 +2001,8 @@ function cleanupRemovedImage(img) {
  */
 function reanalyzeElement(element) {
     if (!element || !element.isConnected) return;
-    if (typeof window.observeVideoCandidate === 'function') {
-        try { window.observeVideoCandidate(element); } catch (error) { /* ignore */ }
-    }
+    // 解決の結果その要素が動画候補になったなら、ui.js が未読込でも監視へ載せる。
+    videoCandidateSeam.request(element);
     if (element.tagName !== 'IMG') return;
     const run = () => {
         try {
@@ -1751,6 +2143,7 @@ function cleanupVideoElement(element) {
     cancelVideoElement(element);
     videoAnalyzedSources.delete(element);
     videoSelectedSources.delete(element);
+    videoCandidateSeam.forget(element);
     removeBadge(element);
     if (element.tagName === 'IMG') imageAnalyzedSources.delete(element);
 }
@@ -1771,6 +2164,37 @@ function hasVideoCandidate() {
     return Array.from(document.querySelectorAll('a[href] img')).some(img => isVideoLinkedThumbnail(img));
 }
 
+/**
+ * 動画候補を監視へ載せる継ぎ目。API 照会で原本が後から決まる一覧ページでは
+ * 候補の成立が非同期になるため、ui.js の読込順に依存しない受け渡しが要る。
+ * 継ぎ目のファイルが読めなかった場合は動画の受け渡しだけを諦め、content.js の
+ * 本体（画像解析・バッジ付与）は動かし続ける。
+ */
+const videoCandidateSeam = (() => {
+    const factory = typeof VideoObservationSeam !== 'undefined' && VideoObservationSeam
+        ? VideoObservationSeam.createVideoCandidateSeam
+        : null;
+    if (typeof factory !== 'function') {
+        return {
+            request: () => false,
+            markStarted: () => 0,
+            forget: () => {},
+            isStarted: () => false,
+            pendingCount: () => 0,
+        };
+    }
+    return factory({
+        isCandidate: element => element.tagName === 'VIDEO' || isVideoLinkedThumbnail(element),
+        isConnected: element => element.isConnected === true,
+        observeCandidate: element => {
+            const observe = window.observeVideoCandidate;
+            if (typeof observe === 'function') observe(element);
+        },
+        // ui.js の読込と動画監視の開始を起動する（候補が無ければ何もしない）。
+        activate: () => activateLazyVideoObservation(),
+    });
+})();
+
 function scheduleLazyVideoRetry() {
     if (lazyVideoRetryTimer !== null || lazyVideoRetryAttempts >= VIDEO_OBSERVATION_RETRY_LIMIT) return;
     lazyVideoRetryTimer = setTimeout(() => {
@@ -1782,7 +2206,7 @@ function scheduleLazyVideoRetry() {
 
 function activateLazyVideoObservation() {
     if (lazyVideoObservationActivated) return false;
-    if (!hasVideoCandidate()) return false;
+    if (!hasVideoCandidate() && videoCandidateSeam.pendingCount() === 0) return false;
     lazyVideoObservationActivated = true;
     ensureLazyUiModule().then(() => {
         if (typeof observeVideoMetadata !== 'function') {
@@ -1791,6 +2215,8 @@ function activateLazyVideoObservation() {
             return;
         }
         observeVideoMetadata();
+        // 読込前に成立した候補を、監視が動き出したここでまとめて引き渡す。
+        videoCandidateSeam.markStarted();
         lazyVideoRetryAttempts = 0;
         if (lazyVideoDiscoveryObserver) {
             lazyVideoDiscoveryObserver.disconnect();

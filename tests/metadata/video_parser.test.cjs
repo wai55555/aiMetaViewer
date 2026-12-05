@@ -776,3 +776,28 @@ test('provenance in a separate Tags element survives when a prompt exists', asyn
     assert.equal(scanned.parserState, 'resolved');
     assert.equal(scanned['Video Tag: ENCODER'], 'Lavf58.45.100');
 });
+
+test('a WebM prompt tag larger than the old 256KiB cap is still read', () => {
+    // ComfyUI の workflow 入りタグは数百 KiB になる。256KiB で resource-limit に
+    // なるとメタデータごと失われるため、取り込み上限を広げてある。
+    const prompt = 'x'.repeat(1024 * 1024);
+    const tags = webmTags('PROMPT', prompt);
+    const info = ebmlElement('1549a966', Buffer.alloc(0));
+    const segment = ebmlElement('18538067', Buffer.concat([info, tags]));
+    const header = ebmlElement('1a45dfa3', ebmlElement('4282', utf8('webm')));
+    const bytes = Buffer.concat([header, segment]);
+
+    const extracted = extractWebmVideoMetadata(bytes, { inputComplete: true });
+    assert.equal(extracted.parserState, 'resolved');
+    assert.equal(extracted.prompt.length, prompt.length);
+});
+
+test('a WebM tag beyond the raised cap still reports a resource limit', () => {
+    const prompt = 'x'.repeat(5 * 1024 * 1024);
+    const tags = webmTags('PROMPT', prompt);
+    const segment = ebmlElement('18538067', Buffer.concat([ebmlElement('1549a966', Buffer.alloc(0)), tags]));
+    const header = ebmlElement('1a45dfa3', ebmlElement('4282', utf8('webm')));
+    const bytes = Buffer.concat([header, segment]);
+    const extracted = extractWebmVideoMetadata(bytes, { inputComplete: true });
+    assert.equal(extracted.parserState, 'resource-limit');
+});

@@ -25,6 +25,27 @@
     const MAX_STEALTH_METADATA_BYTES = 8 * 1024 * 1024;
     const MAX_TEXT_CHUNK_BYTES = 8 * 1024 * 1024;
     const MAX_EXIF_CHUNK_PREFIX_BYTES = 64 * 1024;
+    // eXIf の取り込みバッファに確保してよい絶対上限。宣言長をそのまま確保すると、
+    // 巨大な宣言長を持つ細工 PNG で確保に失敗する。これを超える宣言は resource
+    // limit として扱い、先頭の取り込みもしない。
+    const MAX_EXIF_CAPTURE_BYTES = 16 * 1024 * 1024;
+    // 走査を打ち切った上限を、結果の debug.limited で区別できる名前へ対応づける。
+    const LIMIT_REASON_NAMES = Object.freeze({
+        MAX_TEXT_CHUNK_BYTES: 'png-text-chunk-limit',
+        MAX_ZTXT_COMPRESSED_BYTES: 'png-ztxt-limit',
+        MAX_DECODED_BYTES: 'png-decoded-limit',
+        MAX_STEALTH_COMPRESSED_BYTES: 'png-stealth-compressed-limit',
+        MAX_STEALTH_METADATA_BYTES: 'png-stealth-metadata-limit',
+        MAX_EXIF_CHUNK_PREFIX_BYTES: 'png-exif-prefix-limit',
+        MAX_TRAILING_BYTES: 'png-trailing-limit',
+        MAX_PNG_DIMENSION: 'png-dimension-limit',
+        MAX_ROW_BYTES: 'png-row-limit',
+    });
+
+    function limitReasonForName(name) {
+        if (typeof name !== 'string' || !name) return null;
+        return LIMIT_REASON_NAMES[name] || `png-limit:${name}`;
+    }
     const MAX_STEALTH_HEADER_ROWS = 160;
     const MAX_STEALTH_PIXELS = 1 << 25; // 33,554,432
     const MAX_IDAT_INFLATE_PUSH_BYTES = 4 * 1024;
@@ -202,6 +223,63 @@
         return UTF8_FATAL_DECODER.decode(bytes);
     }
 
+    /**
+     * 不正な列を置換文字にしつつ UTF-8 として復号する（例外を投げない）。
+     * 部分復号の接頭辞は途中で切れているため、stric な復号は使えない。
+     * @param {Uint8Array} bytes
+     * @returns {string}
+     */
+    function decodeUtf8(bytes) {
+        const codes = [];
+        let index = 0;
+        while (index < bytes.length) {
+            const byte = bytes[index];
+            if (byte < 0x80) {
+                codes.push(byte);
+                index += 1;
+                continue;
+            }
+            let needed = 0;
+            let codePoint = 0;
+            if (byte >= 0xc2 && byte <= 0xdf) { needed = 1; codePoint = byte & 0x1f; }
+            else if (byte >= 0xe0 && byte <= 0xef) { needed = 2; codePoint = byte & 0x0f; }
+            else if (byte >= 0xf0 && byte <= 0xf4) { needed = 3; codePoint = byte & 0x07; }
+            if (needed === 0) {
+                codes.push(0xfffd);
+                index += 1;
+                continue;
+            }
+            if (index + needed >= bytes.length) {
+                codes.push(0xfffd);
+                break;
+            }
+            let valid = true;
+            for (let offset = 1; offset <= needed; offset += 1) {
+                const next = bytes[index + offset];
+                if ((next & 0xc0) !== 0x80) { valid = false; break; }
+                codePoint = (codePoint << 6) | (next & 0x3f);
+            }
+            if (!valid || codePoint > 0x10ffff) {
+                codes.push(0xfffd);
+                index += 1;
+                continue;
+            }
+            if (codePoint > 0xffff) {
+                const adjusted = codePoint - 0x10000;
+                codes.push(0xd800 + (adjusted >> 10), 0xdc00 + (adjusted & 0x3ff));
+            } else {
+                codes.push(codePoint);
+            }
+            index += needed + 1;
+        }
+        // 巨大な配列を一度に渡さないよう、4K 文字ずつ連結する。
+        let text = '';
+        for (let start = 0; start < codes.length; start += 4096) {
+            text += String.fromCharCode.apply(null, codes.slice(start, start + 4096));
+        }
+        return text;
+    }
+
     function findZero(bytes, start) {
         for (let index = start; index < bytes.length; index += 1) {
             if (bytes[index] === 0) return index;
@@ -324,7 +402,7 @@
         return ascii(bytes);
     }
 
-    function makeCandidate(mode, width, height, totalBits) {
+    function makeCandidate(mode, width, height, totalBits, salvage = false) {
         const channelCount = mode === 'RGB' ? 3 : 1;
         const pendingRows = Math.min(height, MAX_STEALTH_HEADER_ROWS);
         const pendingBitCount = width * pendingRows * channelCount;
@@ -347,6 +425,8 @@
             channelCount,
             result: null,
             released: false,
+            // 明示操作の走査だけ、復号失敗時に部分復号（サルベージ）を試す。
+            salvage: salvage === true,
             width,
             height,
         };
@@ -410,8 +490,15 @@
             candidate.state = 'COMPLETE';
             candidate.result = decodeStealthCandidate(candidate, collector, offset);
             candidate.observedPayload = null;
-            candidate.payload = null;
-            if (!candidate.result) candidateReject(candidate, 'stealth payload decoding failed');
+            if (candidate.result) {
+                candidate.payload = null;
+            } else if (candidate.salvage) {
+                // 他の候補の完全復号を先に試すため、ここでは復号し直さず保持する。
+                candidate.state = 'SALVAGE_PENDING';
+            } else {
+                candidate.payload = null;
+                candidateReject(candidate, 'stealth payload decoding failed');
+            }
         }
     }
 
@@ -436,7 +523,8 @@
                             offset,
                         );
                     }
-                    if (candidate.state === 'COMPLETE' || candidate.state === 'REJECTED') {
+                    if (candidate.state === 'COMPLETE' || candidate.state === 'REJECTED' ||
+                        candidate.state === 'SALVAGE_PENDING') {
                         candidate.pendingBits = null;
                         candidate.pendingSeen = null;
                         return;
@@ -449,7 +537,8 @@
     }
 
     function setCandidateBit(candidate, bitIndex, value, collector, offset) {
-        if (candidate.state === 'REJECTED' || candidate.state === 'COMPLETE' || candidate.released) return;
+        if (candidate.state === 'REJECTED' || candidate.state === 'COMPLETE' ||
+            candidate.state === 'SALVAGE_PENDING' || candidate.released) return;
         if (bitIndex >= candidate.totalBits) {
             candidateReject(candidate, 'stealth coordinate range exhausted');
             return;
@@ -516,18 +605,33 @@
     const PROBE_INFLATE_SLICE_BYTES = 4 * 1024;
     const PROBE_MAX_CHUNKS = 4096;
 
-    function inflateStealthPayload(bytes, offset) {
+    // サルベージでは展開チャンクを小さくして、破綻までに出た出力を接頭辞として
+    // 回収する（pako は出力バッファが満ちるまでチャンクを出さないため、回収量は
+    // チャンク粒度で決まる）。
+    const STEALTH_SALVAGE_CHUNK_SIZE = 64;
+
+    /**
+     * Stealth ペイロードを展開する。失敗しても、それまでに出た出力を返す。
+     * @param {Uint8Array} bytes
+     * @param {number} offset
+     * @param {number} [chunkSize]
+     * @returns {{status:'full'|'partial'|'failed', bytes:Uint8Array}}
+     */
+    function inflateStealthPayloadDetailed(bytes, offset, chunkSize = STEALTH_INFLATE_CHUNK_SIZE) {
         if (!hasPako()) throw new PngScannerDependencyError('PNG scanner requires pako.Inflate for gzip Stealth payload.');
         let outputSize = 0;
         let overflow = false;
         const outputParts = [];
-        const inflator = new globalObject.pako.Inflate({ chunkSize: STEALTH_INFLATE_CHUNK_SIZE });
+        const inflator = new globalObject.pako.Inflate({ chunkSize });
+        // 上限を超えた時点で展開を止める。onData の例外は pako の展開ループを
+        // 抜けるので、爆弾のように出力が伸び続ける入力でもコストを払い切らない。
+        const limitError = new PngResourceLimitError('MAX_STEALTH_METADATA_BYTES', 0, offset);
         inflator.onData = (chunk) => {
             const part = chunk instanceof Uint8Array ? chunk : new Uint8Array(chunk);
             outputSize += part.length;
             if (outputSize > MAX_STEALTH_METADATA_BYTES) {
                 overflow = true;
-                return;
+                throw limitError;
             }
             outputParts.push(part.slice());
         };
@@ -535,18 +639,30 @@
             this.err = status;
             this.msg = this.strm && this.strm.msg ? this.strm.msg : '';
         };
-        const pushed = inflator.push(bytes, true);
-        if (overflow) {
-            throw new PngResourceLimitError('MAX_STEALTH_METADATA_BYTES', outputSize, offset);
+        let pushed = false;
+        try {
+            pushed = inflator.push(bytes, true);
+        } catch (error) {
+            if (!overflow) throw error;
         }
-        if (!pushed || inflator.err !== 0 || !inflator.ended) return null;
+        if (overflow) {
+            limitError.observed = outputSize;
+            throw limitError;
+        }
+        const completed = Boolean(pushed && inflator.err === 0 && inflator.ended);
         const output = new Uint8Array(outputSize);
         let cursor = 0;
         for (const part of outputParts) {
             output.set(part, cursor);
             cursor += part.length;
         }
-        return output;
+        if (completed) return { status: 'full', bytes: output };
+        return { status: output.length > 0 ? 'partial' : 'failed', bytes: output };
+    }
+
+    function inflateStealthPayload(bytes, offset) {
+        const result = inflateStealthPayloadDetailed(bytes, offset);
+        return result.status === 'full' ? result.bytes : null;
     }
 
     /**
@@ -762,6 +878,7 @@
             return {
                 matched: true,
                 signature,
+                mode: signatureInfo.mode,
                 compressed: signatureInfo.compressed,
                 bitLength,
             };
@@ -805,16 +922,186 @@
         return header;
     }
 
+    /**
+     * 有効な UTF-8 が続く先頭のバイト数を返す（壊れた位置で打ち切る）。
+     * @param {Uint8Array} bytes
+     * @returns {number}
+     */
+    function utf8ValidPrefixLength(bytes) {
+        let index = 0;
+        while (index < bytes.length) {
+            const byte = bytes[index];
+            let continuation = 0;
+            if (byte < 0x80) continuation = 0;
+            else if (byte >= 0xc2 && byte <= 0xdf) continuation = 1;
+            else if (byte >= 0xe0 && byte <= 0xef) continuation = 2;
+            else if (byte >= 0xf0 && byte <= 0xf4) continuation = 3;
+            else return index;
+            if (index + continuation >= bytes.length) return index;
+            for (let offset = 1; offset <= continuation; offset += 1) {
+                if ((bytes[index + offset] & 0xc0) !== 0x80) return index;
+            }
+            // 先頭バイトごとの第 2 バイトの範囲（過長形式・サロゲート・
+            // U+10FFFF 超を弾く）。ここを通すと、壊れた列を有効な本文として
+            // 復号してしまう。
+            const second = bytes[index + 1];
+            if (byte === 0xe0 && second < 0xa0) return index;
+            if (byte === 0xed && second > 0x9f) return index;
+            if (byte === 0xf0 && second < 0x90) return index;
+            if (byte === 0xf4 && second > 0x8f) return index;
+            index += continuation + 1;
+        }
+        return index;
+    }
+
+    const MAX_SALVAGED_FIELDS = 20;
+    const MAX_SALVAGED_FIELD_LENGTH = 4096;
+
+    function readJsonStringEnd(text, start) {
+        let index = start + 1;
+        while (index < text.length) {
+            if (text[index] === '\\') { index += 2; continue; }
+            if (text[index] === '"') return index;
+            index += 1;
+        }
+        return -1;
+    }
+
+    function readJsonValueEnd(text, start) {
+        const first = text[start];
+        if (first === '"') {
+            const end = readJsonStringEnd(text, start);
+            return end < 0 ? -1 : end + 1;
+        }
+        if (first === '{' || first === '[') {
+            let depth = 0;
+            let index = start;
+            while (index < text.length) {
+                const character = text[index];
+                if (character === '"') {
+                    const end = readJsonStringEnd(text, index);
+                    if (end < 0) return -1;
+                    index = end + 1;
+                    continue;
+                }
+                if (character === '{' || character === '[') depth += 1;
+                else if (character === '}' || character === ']') {
+                    depth -= 1;
+                    if (depth === 0) return index + 1;
+                }
+                index += 1;
+            }
+            return -1;
+        }
+        let index = start;
+        while (index < text.length && !/[\s,}\]]/.test(text[index])) index += 1;
+        // 区切りが無いまま接頭辞が終わっている = 値が途中で切れている。
+        // `{"steps":2` を確定値として返さない（実際は 28 かもしれない）。
+        if (index >= text.length) return -1;
+        return index > start ? index : -1;
+    }
+
+    /**
+     * 部分復号の接頭辞から、値が閉じているトップレベルのフィールドだけを取り出す。
+     * 閉じていないフィールドは「読めた」と見せない。
+     * @param {string} text
+     * @returns {Array<{key:string, value:string}>}
+     */
+    function extractClosedJsonFields(text) {
+        const fields = [];
+        if (typeof text !== 'string' || text.length === 0) return fields;
+        let depth = 0;
+        let index = 0;
+        while (index < text.length && fields.length < MAX_SALVAGED_FIELDS) {
+            const character = text[index];
+            if (character === '"') {
+                const end = readJsonStringEnd(text, index);
+                if (end < 0) break;
+                const key = text.slice(index + 1, end);
+                // 壊れた接尾辞から拾ったノイズを鍵として扱わない。
+                const looksLikeKey = /^[A-Za-z0-9_. -]{1,64}$/.test(key) &&
+                    !fields.some(entry => entry.key === key);
+                let cursor = end + 1;
+                while (cursor < text.length && /\s/.test(text[cursor])) cursor += 1;
+                if (depth === 1 && looksLikeKey && text[cursor] === ':') {
+                    const valueStart = (() => {
+                        let position = cursor + 1;
+                        while (position < text.length && /\s/.test(text[position])) position += 1;
+                        return position;
+                    })();
+                    const valueEnd = readJsonValueEnd(text, valueStart);
+                    if (valueEnd > valueStart) {
+                        const raw = text.slice(valueStart, valueEnd);
+                        let value = raw;
+                        if (raw.startsWith('"')) {
+                            try { value = JSON.parse(raw); } catch (_) { value = raw.slice(1, -1); }
+                        } else if (raw.length <= MAX_SALVAGED_FIELD_LENGTH) {
+                            value = raw;
+                        }
+                        if (typeof value === 'string' && value.length <= MAX_SALVAGED_FIELD_LENGTH) {
+                            fields.push({ key, value });
+                        }
+                    }
+                }
+                index = end + 1;
+                continue;
+            }
+            if (character === '{' || character === '[') { depth += 1; index += 1; continue; }
+            if (character === '}' || character === ']') { depth = Math.max(0, depth - 1); index += 1; continue; }
+            index += 1;
+        }
+        return fields;
+    }
+
+    /**
+     * 署名が一致した候補を部分復号する（明示操作の走査だけで使う）。
+     * @param {Object} candidate
+     * @param {number} offset
+     * @returns {{state:'partial'|'undecodable', text:string, bytes:number,
+     *   fields:Array<{key:string,value:string}>}}
+     */
+    function salvageStealthCandidate(candidate, offset) {
+        let output = candidate.payload || new Uint8Array(0);
+        if (candidate.compressed) {
+            const inflated = inflateStealthPayloadDetailed(output, offset, STEALTH_SALVAGE_CHUNK_SIZE);
+            output = inflated.bytes;
+        }
+        const length = utf8ValidPrefixLength(output);
+        const prefix = length > 0 ? output.subarray(0, length) : new Uint8Array(0);
+        const text = prefix.length > 0 ? decodeUtf8(prefix) : '';
+        if (prefix.length === 0) {
+            return { state: 'undecodable', text: '', bytes: 0, fields: [] };
+        }
+        return { state: 'partial', text, bytes: prefix.length, fields: extractClosedJsonFields(text) };
+    }
+
+    /**
+     * 復号状態ごとのメタデータキー。部分復号・復号不能は、その状態をキーに残す。
+     * @param {string} mode
+     * @param {string} state
+     * @returns {string}
+     */
+    function stealthResultKey(mode, state) {
+        const base = `Stealth PNG Info (${mode})`;
+        if (state === 'partial') return `${base} · partial`;
+        if (state === 'undecodable') return `${base} · undecodable`;
+        return base;
+    }
+
     function decodeStealthCandidate(candidate, collector, offset) {
         try {
             let bytes = candidate.payload;
             if (candidate.compressed) {
                 bytes = inflateStealthPayload(bytes, offset);
-                candidate.payload = null;
                 if (!(bytes instanceof Uint8Array)) throw new Error('gzip decoding failed');
             }
             const value = decodeUtf8Strict(bytes);
-            return { key: `Stealth PNG Info (${candidate.mode})`, value };
+            return {
+                key: stealthResultKey(candidate.mode, 'full'),
+                value,
+                state: 'full',
+                recoveredBytes: bytes.length,
+            };
         } catch (error) {
             if (error instanceof PngScannerDependencyError || error instanceof PngResourceLimitError) throw error;
             collector.add({ category: 'stealth-candidate-rejected', candidate: candidate.mode, offset, detail: 'strict UTF-8 or gzip decoding failed' });
@@ -1268,6 +1555,18 @@
             // 通常メタデータによる Stealth 抑制をバイパスする（オンデマンド判定用）。
             // debug とは独立で、担体情報の収集は有効にしない。
             this.forceStealth = this.options.forceStealth === true;
+            // 部分復号（サルベージ）は明示操作の走査だけで試す。
+            this.salvageEnabled = this.options.salvage === true;
+            // 走査範囲の上限。呼び出し側が広げた値を渡せる（既定は現行定数）。
+            this.maxTrailingBytes = Number.isFinite(this.options.maxTrailingBytes) &&
+                this.options.maxTrailingBytes >= 0
+                ? this.options.maxTrailingBytes
+                : MAX_TRAILING_BYTES;
+            this.maxExifChunkBytes = Number.isFinite(this.options.maxExifChunkBytes) &&
+                this.options.maxExifChunkBytes >= 0
+                ? this.options.maxExifChunkBytes
+                : MAX_EXIF_CHUNK_PREFIX_BYTES;
+            this.limitReason = null;
             this.debugCarriers = this.debugEnabled ? [] : null;
             this.collector = new DiagnosticCollector();
             this.metadata = Object.create(null);
@@ -1454,7 +1753,13 @@
                     keyword: null,
                 };
             } else if (this.currentType === CHUNK_EXIF) {
-                this.currentData = new Uint8Array(Math.min(this.currentLength, MAX_EXIF_CHUNK_PREFIX_BYTES));
+                if (this.currentLength > MAX_EXIF_CAPTURE_BYTES) {
+                    // 確保量は宣言長ではなく上限で決める。
+                    throw new PngResourceLimitError('MAX_EXIF_CAPTURE_BYTES', this.currentLength, this.currentChunkOffset);
+                }
+                const captureBytes = Math.min(this.currentLength, this.maxExifChunkBytes);
+                if (this.currentLength > captureBytes) this.noteLimit('png-exif-prefix-limit');
+                this.currentData = new Uint8Array(captureBytes);
             }
             if (this.currentType !== CHUNK_IDAT && this.idatOpen) this.finishIdat();
             this.currentCrcState = globalObject.createCrc32State();
@@ -1793,7 +2098,11 @@
             const totalRgbBits = width * height * 3;
             const totalAlphaBits = width * height;
             for (const mode of this.layout.candidates) {
-                this.candidates.push(makeCandidate(mode, width, height, mode === 'RGB' ? totalRgbBits : totalAlphaBits));
+                this.candidates.push(makeCandidate(
+                    mode, width, height,
+                    mode === 'RGB' ? totalRgbBits : totalAlphaBits,
+                    this.salvageEnabled,
+                ));
             }
             this.idatFramingOnly = false;
         }
@@ -1810,6 +2119,8 @@
                     mode: completed.mode,
                     signature: completed.signature,
                     compressed: completed.compressed === true,
+                    state: 'full',
+                    recoveredBytes: completed.result.recoveredBytes,
                 };
                 this.stealthStopped = true;
                 this.addDebugCarrier('stealth', {
@@ -1817,11 +2128,71 @@
                     signature: completed.signature,
                     compressed: completed.compressed === true,
                     value: completed.result.value,
+                    state: 'full',
                     location: 'IDAT',
                     outcome: 'matched',
                 });
                 releaseCandidates(this.candidates, diagnosticOffset, completed);
                 if (this.rowAssembler) this.rowAssembler.candidates = [];
+                return;
+            }
+            // 署名が一致した候補が復号できず、他に完全復号した候補が無い場合だけ、
+            // 部分復号を一度だけ試す（明示操作の走査に限る）。
+            const salvagePending = this.candidates.filter((candidate) => candidate.state === 'SALVAGE_PENDING');
+            const allResolved = this.candidates.every((candidate) =>
+                candidate.state === 'REJECTED' || candidate.state === 'SALVAGE_PENDING');
+            if (salvagePending.length > 0 && allResolved) {
+                let chosen = null;
+                for (const candidate of salvagePending) {
+                    const salvaged = salvageStealthCandidate(candidate, diagnosticOffset);
+                    this.addDebugCarrier('stealth', {
+                        mode: candidate.mode,
+                        signature: candidate.signature,
+                        compressed: candidate.compressed === true,
+                        state: salvaged.state,
+                        recoveredBytes: salvaged.bytes,
+                        fieldCount: salvaged.fields.length,
+                        location: 'IDAT',
+                        outcome: salvaged.state,
+                    });
+                    if (!chosen || (chosen.salvaged.state !== 'partial' && salvaged.state === 'partial')) {
+                        chosen = { candidate, salvaged };
+                    }
+                }
+                if (chosen) {
+                    const { candidate, salvaged } = chosen;
+                    this.stealthResult = {
+                        key: stealthResultKey(candidate.mode, salvaged.state),
+                        value: salvaged.text,
+                        state: salvaged.state,
+                        recoveredBytes: salvaged.bytes,
+                    };
+                    this.stealthInfo = {
+                        key: this.stealthResult.key,
+                        value: salvaged.text,
+                        mode: candidate.mode,
+                        signature: candidate.signature,
+                        compressed: candidate.compressed === true,
+                        state: salvaged.state,
+                        recoveredBytes: salvaged.bytes,
+                        ...(salvaged.state === 'partial' ? { fields: salvaged.fields.slice() } : {}),
+                    };
+                    this.collector.add({
+                        category: 'stealth-candidate-salvaged',
+                        candidate: candidate.mode,
+                        signature: candidate.signature,
+                        offset: diagnosticOffset,
+                        state: salvaged.state,
+                        recoveredBytes: salvaged.bytes,
+                    });
+                }
+                this.stealthStopped = true;
+                releaseCandidates(this.candidates, diagnosticOffset);
+                if (this.rowAssembler) {
+                    // 行の検証は最後まで続ける（打ち切ると finishIdat が
+                    // 「IHDR と一致しない」と判断し、正常な PNG まで失敗する）。
+                    this.rowAssembler.candidates = [];
+                }
                 return;
             }
             if (allCandidatesRejected(this.candidates)) {
@@ -1910,9 +2281,15 @@
             if (merged && source.metadataPartial === true) this.metadataPartial = true;
         }
 
+        noteLimit(reason) {
+            if (!reason) return;
+            this.limitReason = this.limitReason || reason;
+        }
+
         scanTrailingBytes(bytes, absoluteStart) {
             if (!bytes || bytes.length < 12) return;
-            const end = Math.min(bytes.length, MAX_TRAILING_BYTES);
+            const end = Math.min(bytes.length, this.maxTrailingBytes);
+            if (bytes.length > end) this.noteLimit('png-trailing-limit');
             let cursor = 0;
             while (cursor + 12 <= end) {
                 const length = readUint32(bytes, cursor);
@@ -1991,8 +2368,9 @@
                     parseZtxt(data, absoluteStart + cursor, this.collector, parsed);
                     this.mergeTrailingMetadata(parsed);
                 } else if (type === CHUNK_EXIF) {
+                    if (data.length > this.maxExifChunkBytes) this.noteLimit('png-exif-prefix-limit');
                     const parsed = globalObject.extractExifPayload(
-                        data.subarray(0, Math.min(data.length, MAX_EXIF_CHUNK_PREFIX_BYTES)),
+                        data.subarray(0, Math.min(data.length, this.maxExifChunkBytes)),
                         { declaredLength: data.length },
                     );
                     this.mergeTrailingMetadata(parsed);
@@ -2011,12 +2389,20 @@
                 result.stealth = this.stealthInfo;
             }
             if (!this.debugEnabled) return result;
+            // 打ち切りの理由は、広げた先に残っている上限ごとに区別できる文字列で残す。
+            const diagnosticLimit = (result.diagnostics || [])
+                .map(entry => limitReasonForName(entry && entry.limit))
+                .find(Boolean);
+            const limited = this.limitReason ||
+                (result.status === STATUS_RESOURCE_LIMIT ? limitReasonForName(result.limit) : null) ||
+                diagnosticLimit ||
+                (this.idatSeen
+                    ? (this.idatFramingOnly ? 'png-idat-framing-only' : null)
+                    : 'png-idat-not-acquired');
             result.debug = {
                 enabled: true,
                 carriers: this.debugCarriers.slice(),
-                limited: this.idatSeen
-                    ? (this.idatFramingOnly ? 'png-idat-framing-only' : null)
-                    : 'png-idat-not-acquired',
+                limited,
             };
             return result;
         }

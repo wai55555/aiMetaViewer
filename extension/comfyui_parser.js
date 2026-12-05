@@ -71,6 +71,9 @@
         if (partsPattern) entry.partsPattern = partsPattern;
         if (spec.sort === 'numeric' || spec.sort === 'alpha') entry.sort = spec.sort;
         if (spec.prefer === true) entry.prefer = true;
+        if (typeof spec.previewField === 'string' && spec.previewField.trim()) {
+            entry.previewField = spec.previewField;
+        }
         if (typeof spec.delimiterField === 'string' && spec.delimiterField.trim()) {
             entry.delimiterField = spec.delimiterField;
         }
@@ -119,8 +122,8 @@
         { type: 'CLIPTextEncode (NSP)', fields: ['text'] },
 
         // --- plain STRING holders -----------------------------------------
-        { type: 'PrimitiveString', fields: ['value'] },
-        { type: 'PrimitiveStringMultiline', fields: ['value'] },
+        { type: 'PrimitiveString', fields: ['value'], widgets: ['value'] },
+        { type: 'PrimitiveStringMultiline', fields: ['value'], widgets: ['value'] },
         { type: 'Text Prompt (JPS)', fields: ['text'] },
         { type: 'Text Multiline', fields: ['text'] },
         { type: 'StringConstant', fields: ['string'] },
@@ -133,6 +136,15 @@
         { type: 'SDXL Power Prompt - Simple / Negative (rgthree)', fields: ['prompt_g', 'prompt_l'] },
         { type: 'PromptBuilder //Inspire', fields: ['text'] },
         { type: 'TextEncodeForSamplerParams', fields: ['text'] },
+
+        // --- prompt compositors: show the field texts, or the recorded
+        // preview when the node saved one (the node's own tag selection is not
+        // reproduced here). ---
+        {
+            type: 'DanbooruPositivePromptEncode',
+            fields: ['quality_and_style', 'danbooru_tags'],
+            previewField: 'converted_prompt_preview',
+        },
 
         // --- wildcard: the expanded text is what actually got encoded ----
         { type: 'ImpactWildcardProcessor', fields: ['populated_text', 'wildcard_text'], prefer: true },
@@ -308,7 +320,7 @@
         else if (/KSamplerAdvanced/i.test(type)) names = ['add_noise', 'noise_seed', 'control_after_generate', 'steps', 'cfg', 'sampler_name', 'scheduler', 'start_at_step', 'end_at_step', 'return_with_leftover_noise'];
         else if (/KSampler/i.test(type)) names = ['seed', 'control_after_generate', 'steps', 'cfg', 'sampler_name', 'scheduler', 'denoise'];
         else if (/CLIPTextEncodeSDXL/i.test(type)) names = ['width', 'height', 'crop_w', 'crop_h', 'target_width', 'target_height', 'text_g', 'text_l'];
-        else if (TEXT_TYPE.test(type)) names = ['text'];
+        else if (TEXT_TYPE.test(type) && !LOADER_TYPE.test(type)) names = ['text'];
         else if (/VHS_VideoCombine|VideoCombine/i.test(type)) names = ['frame_rate', 'loop_count', 'filename_prefix', 'format', 'pingpong', 'save_output'];
         const result = {};
         names.forEach((name, index) => {
@@ -603,8 +615,15 @@
     // those names only; anything else stays unresolved.
     const LEGACY_ENCODER_FIELDS = ['text', 'prompt', 'text_g', 'clip_g', 'text_l', 'clip_l', 't5xxl'];
 
+    // Loader 系（text_encoder の読み込み等）は名前が TextEncode を含んでも
+    // プロンプト担体ではない。互換読み取りの対象から外す。
+    const LOADER_TYPE = /Loader/i;
+    // モデルファイル名をプロンプトとして採用しない（互換読み取り側のガード）。
+    const MODEL_FILE_VALUE = /^[^\n]+\.(?:safetensors|ckpt|pt|pth|bin|gguf|onnx|sft)$/i;
+
     function legacyEncoderFields(node) {
-        return TEXT_TYPE.test(node.type) ? LEGACY_ENCODER_FIELDS : null;
+        if (!TEXT_TYPE.test(node.type) || LOADER_TYPE.test(node.type)) return null;
+        return LEGACY_ENCODER_FIELDS;
     }
 
     function isTextCarrier(node) {
@@ -763,7 +782,7 @@
             const raw = inputs[key];
             if (raw == null || Array.isArray(raw)) continue;
             const value = display(raw);
-            if (value && !NON_TEXT_VALUE.test(value)) return value;
+            if (value && !NON_TEXT_VALUE.test(value) && !MODEL_FILE_VALUE.test(value)) return value;
         }
         return '';
     }
@@ -876,15 +895,25 @@
             }
             const values = [];
             let hasLinkedValue = false;
+            // 互換読み取り（名前に TextEncode を含むだけの型）では、モデルの
+            // ファイル名をプロンプトとして扱わない。
+            const shimRead = !resolver;
             for (const field of (resolver ? resolver.fields : fields)) {
                 const raw = node.inputs?.[field];
                 const value = resolveLinkedField(graph, node, field, ctx);
                 if (!value || values.includes(value)) continue;
+                if (shimRead && MODEL_FILE_VALUE.test(value)) continue;
                 values.push(value);
                 if (Array.isArray(raw) && raw.length >= 1) hasLinkedValue = true;
             }
-            if (values.length === 0) return '';
+            // 合成済みプレビューが記録されていれば、フィールドが空でもそちらを
+            // 優先する（素材が空のまま本文を落とさない）。
+            const previewText = resolver && resolver.previewField
+                ? display(resolveLinkedField(graph, node, resolver.previewField, ctx))
+                : '';
+            if (values.length === 0 && !previewText) return '';
             ctx.consumed.add(node.id);
+            if (previewText) return previewText;
             const joined = resolver && resolver.prefer
                 ? values[0]
                 : values.join(resolver ? resolver.join : '\n');
@@ -952,6 +981,10 @@
         ['easy fullLoader', ['other', 'other', 'other', 'other', 'positive', 'negative', 'other']],
         // CONDITIONING (positive), CONDITIONING (negative)
         ['ControlNetApplyAdvanced', ['positive', 'negative']],
+        // CONDITIONING (positive), CONDITIONING (negative)
+        ['LTXVConditioning', ['positive', 'negative']],
+        // CONDITIONING (positive), CONDITIONING (negative), LATENT
+        ['LTXVCropGuides', ['positive', 'negative', 'other']],
     ];
     BUILTIN_OUTPUT_SLOTS.forEach(([type, slots]) => registerOutputSlots(type, slots));
 
@@ -1096,6 +1129,209 @@
         return { entries: found, promptNodeIds };
     }
 
+    /**
+     * 名前テーブルに無くても、サンプラー相当の役割を持つノードか。
+     * 正負の両方にリンクが入り、seed / steps をスカラーで持つ形をアンカーとする
+     * （UltimateSDUpscale や FaceDetailer のように、サンプラーとして動くノード）。
+     * @param {Object} node
+     * @returns {boolean}
+     */
+    /**
+     * 正負の受け口にリンクが入っているか。
+     * 接続は API 形式（配列）と UI 形式（正規化済みの inbound）の両方を見る。
+     * @param {Object} node
+     * @param {Object} [graph]
+     * @returns {boolean}
+     */
+    function hasPromptPorts(node, graph) {
+        if (!node || typeof node !== 'object') return false;
+        const inputs = node.inputs || {};
+        const inbound = graph && graph.inbound ? graph.inbound.get(node.id) || [] : [];
+        const isLink = name => {
+            const raw = inputs[name];
+            if (Array.isArray(raw) && raw.length >= 1) return true;
+            return inbound.some(link => String(link.name || '').toLowerCase() === name);
+        };
+        return isLink('positive') && isLink('negative');
+    }
+
+    function isShapeAnchor(node, graph) {
+        if (!hasPromptPorts(node, graph)) return false;
+        const inputs = node.inputs || {};
+        const isScalar = name => inputs[name] != null && !Array.isArray(inputs[name]) && display(inputs[name]) !== '';
+        return isScalar('seed') || isScalar('noise_seed') || isScalar('steps');
+    }
+
+    function isSamplerLike(node, graph) {
+        return SAMPLER_TYPE.test(node.type) || isShapeAnchor(node, graph);
+    }
+
+    /**
+     * 正負のプロンプトを持つノード（形のアンカーを含む）。
+     * UI 形式では widget の位置から scalar を読めない型があるため、seed／steps が
+     * 取れなくても、出力に直結する末端ノードならプロンプトの帰属先として扱う。
+     * 中間の未知ノード（出力スロットが未登録のローダー等）は、これまでどおり
+     * 正負を推測しない。
+     * @param {Object} node
+     * @param {Object} graph
+     * @param {Set<string>} [outputConsumedIds] - 出力ノードが直接読むノードID
+     * @returns {boolean}
+     */
+    function isPromptAnchor(node, graph, outputConsumedIds) {
+        if (isShapeAnchor(node, graph)) return true;
+        if (!hasPromptPorts(node, graph)) return false;
+        return Boolean(outputConsumedIds) && outputConsumedIds.has(String(node.id));
+    }
+
+    /**
+     * ガイダー鎖を辿り、正／負の条件付けポートを集める。
+     * Director → Guide → Guider のように中継が続く形と、Director 自身が
+     * プロンプトを持つ形の両方を扱う。帰属できない中継は unattributed に回す。
+     * @param {Object} graph
+     * @param {string} originId
+     * @param {Object} budget
+     * @returns {{ports:Array, unattributed:Array}}
+     */
+    function collectGuiderPorts(graph, originId, budget) {
+        const ports = [];
+        const unattributed = [];
+        const visited = new Set();
+        // 接続先の出力スロットが検証済みなら、その側（0=正 / 1=負）を引き継ぐ。
+        const slotPortName = link => {
+            const target = graph.nodes.get(String(link.originId));
+            if (!target) return '';
+            const semantic = outputSlotSemantic(target, link.originSlot);
+            return semantic === 'positive' || semantic === 'negative' ? semantic : '';
+        };
+        const walk = (id, depth, inherit = { port: '', zeroed: false, side: '' }) => {
+            if (depth > 8 || visited.has(String(id)) || !consumeGraphWork(budget)) return;
+            const node = graph.nodes.get(String(id));
+            if (!node) return;
+            visited.add(String(id));
+            // ConditioningZeroOut は受け取った条件付けを捨てる。有効なプロンプト
+            // として帰属させず、呼び出し側が注記付きで残せるようにする。
+            const zeroed = inherit.zeroed === true || /^ConditioningZeroOut$/i.test(node.type);
+            if (isTextCarrier(node)) {
+                ports.push({ port: inherit.port || 'positive', link: { originId: node.id, originSlot: 0 }, zeroed });
+                return;
+            }
+            const conditioningLinks = [];
+            // positive／negative／guider のいずれかを持つノードは中継として扱う
+            // （プロンプト系フィールドを持っていても、辿れる間はそちらを正とする）。
+            let hasRelayInputs = false;
+            for (const link of graph.inbound.get(node.id) || []) {
+                if (!consumeGraphWork(budget)) return;
+                const name = String(link.name || '').toLowerCase();
+                if (name === 'positive' || name === 'negative') {
+                    hasRelayInputs = true;
+                    // 検証済みの出力スロットから入ってきた場合は、その側だけを辿る
+                    // （負側の出力を正として取り込まない）。
+                    if (inherit.side && name !== inherit.side) continue;
+                    ports.push({ port: name, link, zeroed });
+                } else if (name === 'guider') {
+                    hasRelayInputs = true;
+                    walk(link.originId, depth + 1, { port: '', zeroed, side: '' });
+                } else if (name === 'conditioning' || /^conditioning_\d+$/.test(name)) {
+                    conditioningLinks.push(link);
+                }
+            }
+            if (conditioningLinks.length === 0 && !hasRelayInputs) {
+                // 条件付け系の入力を持たない「出所」。下流のテキスト解決と同じ
+                // 汎用採用の条件（prompt／text／string のリテラル）を満たすなら、
+                // その本文を出所として登録する（単一 conditioning は正として扱う
+                // 既存規則に倣い、引き継いだ側があればそちらを使う）。
+                const text = genericTextField(node);
+                if (text) {
+                    ports.push({ port: inherit.port || 'positive', link: { originId: node.id, originSlot: 0 }, zeroed });
+                }
+                return;
+            }
+            if (conditioningLinks.length === 1) {
+                // 中継が続く場合は 1 段下まで辿る（Director → Guide 等）。
+                const link = conditioningLinks[0];
+                const slotPort = slotPortName(link);
+                walk(link.originId, depth + 1, {
+                    port: slotPort || inherit.port,
+                    zeroed,
+                    side: slotPort || inherit.side,
+                });
+            } else if (conditioningLinks.length > 1) {
+                // 中継ノードが複数の条件付けを持つ: どちらが正負か決めない。
+                // 未接続の下書きと混ぜず、帰属不明として残す。
+                for (const link of conditioningLinks) unattributed.push(link);
+            }
+        };
+        walk(originId, 0);
+        return { ports, unattributed };
+    }
+
+    // 後処理グラフ（検出・拡大・合成など）で意味のある事実だけを拾う表。
+    // 実例が増えたらこの表に足す（全ノードの列挙はしない）。
+    const POST_PROCESS_FACTS = [
+        {
+            key: 'Detector',
+            type: /(?:UltralyticsDetectorProvider|BboxDetector|SegmDetector|ImpactDetector)/i,
+            fields: ['model_name', 'bbox_detector', 'segm_detector', 'model'],
+        },
+        { key: 'Upscale model', type: /UpscaleModelLoader/i, fields: ['model_name'] },
+        {
+            key: 'Upscaler',
+            type: /(?:UltimateSDUpscale|ImageUpscaleWithModel|UpscaleImage|ImageScale|ImageScaleBy)/i,
+            fields: ['upscale_by', 'upscale_method', 'scale_by', 'megapixels'],
+            // 拡大先サイズは width と height の組で示す。
+            sizeFields: ['width', 'height'],
+        },
+        {
+            key: 'Input file',
+            type: /(?:LoadImage|LoadVideo|VHS_LoadVideo|SDBatchLoader)/i,
+            fields: ['image', 'video', 'path', 'filename'],
+        },
+        {
+            key: 'Output file',
+            type: /(?:SaveImage|PreviewImage|SaveVideo|VHS_VideoCombine|VideoCombine)/i,
+            fields: ['filename_prefix', 'filename'],
+        },
+    ];
+
+    /**
+     * 後処理グラフの事実（検出器モデル・拡大方法と倍率・入出力ファイル）を集める。
+     * @param {Object} graph
+     * @param {Set<string>} scope
+     * @param {Object} budget
+     * @returns {Array<{key:string, value:string}>}
+     */
+    function collectPostProcessFacts(graph, scope, budget) {
+        const facts = [];
+        const seen = new Set();
+        for (const entry of POST_PROCESS_FACTS) {
+            for (const id of scope) {
+                if (!consumeGraphWork(budget)) return facts;
+                const node = graph.nodes.get(String(id));
+                if (!node || !entry.type.test(node.type)) continue;
+                const pushFact = (key, text) => {
+                    const token = `${key}\0${text}`;
+                    if (!text || seen.has(token)) return false;
+                    seen.add(token);
+                    facts.push({ key, value: text });
+                    return true;
+                };
+                const value = inputValueFrom(graph, node, ...entry.fields);
+                if (value) pushFact(entry.key, value);
+                // 拡大先サイズのように 2 つの値で 1 つの事実になる項目。
+                if (Array.isArray(entry.sizeFields)) {
+                    const parts = entry.sizeFields
+                        .map(name => inputValueFrom(graph, node, name))
+                        .filter(part => part);
+                    if (parts.length === entry.sizeFields.length) {
+                        pushFact(`${entry.key} size`, parts.join(' × '));
+                    }
+                }
+                if (facts.length >= MAX_SUMMARY_ITEMS) return facts;
+            }
+        }
+        return facts;
+    }
+
     function analyzeGraph(graphValue, graphLabel) {
         const graph = normalizeGraph(graphValue);
         if (!graph) return null;
@@ -1103,7 +1339,7 @@
         // 生成アンカー: サンプラーかテキストエンコーダ。これが無いグラフは
         // 後処理グラフ（VHS_VideoCombine 等）であり、Unconnected を出さない。
         const hasGenerationAnchor = allNodes.some(node =>
-            SAMPLER_TYPE.test(node.type) || TEXT_TYPE.test(node.type));
+            SAMPLER_TYPE.test(node.type) || TEXT_TYPE.test(node.type) || isShapeAnchor(node, graph));
         // ガイダー鎖（Director／Guide／Guider）があるグラフだけ、サンプラーの
         // `guider` 入力から条件付けを辿る。無いグラフではコストを増やさない（D1）。
         const hasGuiderChain = allNodes.some(node => GUIDER_CHAIN_TYPE.test(node.type));
@@ -1111,9 +1347,38 @@
         if (outputs.length === 0) outputs = allNodes.filter(node => SAMPLER_TYPE.test(node.type));
         if (outputs.length === 0) outputs = [{ id: '__all__', title: 'Workflow', type: 'Workflow' }];
 
+        // 出力ノードが直接読むノード。UI 形式で widget を読めない型でも、末端の
+        // ノードは正負のプロンプトを持つ「アンカー」として扱える。
+        const outputConsumedIds = new Set();
+        for (const output of outputs) {
+            if (output.id === '__all__') continue;
+            for (const link of graph.inbound.get(output.id) || []) {
+                outputConsumedIds.add(String(link.originId));
+            }
+        }
+
+        // 出力から到達できる範囲に通常サンプラーがあるか。枯れ枝に残った
+        // サンプラーでアンカーの Grid を抑止しないよう、到達範囲で判定する。
+        const liveScope = new Set();
+        if (outputs.length === 0 || outputs.some(output => output.id === '__all__')) {
+            for (const id of graph.nodes.keys()) liveScope.add(id);
+        } else {
+            const liveBudget = { remaining: Math.min(MAX_GRAPH_WORK, 20000), exhausted: false };
+            for (const output of outputs.slice(0, MAX_SUMMARY_OUTPUTS)) {
+                for (const id of ancestors(graph, output.id, liveBudget)) liveScope.add(id);
+                if (liveBudget.exhausted) break;
+            }
+        }
+        const graphHasLiveSampler = Array.from(liveScope).some(id => {
+            const node = graph.nodes.get(id);
+            return Boolean(node) && SAMPLER_TYPE.test(node.type);
+        });
+
+
         const budget = { remaining: MAX_GRAPH_WORK, exhausted: false };
         const result = {
-            positive: [], negative: [], unconnected: [], models: [], loras: [], grid: [],
+            positive: [], negative: [], unconnected: [], unattributed: [],
+            models: [], loras: [], grid: [], facts: [],
             limited: graph.limited || outputs.length > MAX_SUMMARY_OUTPUTS,
             hasGenerationAnchor,
         };
@@ -1133,7 +1398,9 @@
             result.grid.push({ key, value: text });
         };
 
-        const resultSeen = Object.fromEntries(['positive', 'negative', 'unconnected', 'models', 'loras'].map(key => [key, new Set()]));
+        const resultSeen = Object.fromEntries(
+            ['positive', 'negative', 'unconnected', 'unattributed', 'models', 'loras'].map(key => [key, new Set()])
+        );
         // LoRAs are a set, not per-output data: the same loader can sit behind
         // several SaveImage/PreviewImage nodes.
         const loraTexts = new Set();
@@ -1143,22 +1410,32 @@
             const scope = output.id === '__all__' ? new Set(graph.nodes.keys()) : ancestors(graph, output.id, budget);
             const label = outputs.length > 1 ? (output.title || output.type || `Output ${outputIndex + 1}`) : (output.title || graphLabel || 'Workflow');
             const samplers = [];
+            const anchorOnly = [];
             for (const id of scope) {
                 if (!consumeGraphWork(budget)) break;
                 const node = graph.nodes.get(id);
-                if (node && SAMPLER_TYPE.test(node.type)) samplers.push(node);
+                if (!node) continue;
+                if (SAMPLER_TYPE.test(node.type)) samplers.push(node);
+                else if (isPromptAnchor(node, graph, outputConsumedIds)) anchorOnly.push(node);
             }
+            // 正負のテキストは、名前で分かるサンプラーと形で判定したアンカーの両方から
+            // 辿る（アンカーに接続されたテキストを Unconnected に出さない）。
+            const samplerSources = samplers.concat(anchorOnly);
+            // Grid の値は通常サンプラーを優先し、有効な経路に通常サンプラーが
+            // 無い場合だけアンカー由来の値を使う（枯れ枝のサンプラーは数えない）。
+            const gridSources = graphHasLiveSampler ? samplers : anchorOnly;
             const positive = [];
             const negative = [];
             const positiveSeen = new Set();
             const negativeSeen = new Set();
-            for (const sampler of samplers) {
+            for (const sampler of samplerSources) {
                 if (!consumeGraphWork(budget)) break;
                 const links = graph.inbound.get(sampler.id) || [];
                 // サンプラーが直接持つ positive／negative に加え、`guider` 入力の
                 // 先（BasicGuider 等）が持つ positive／negative／conditioning を
                 // 同じ組として扱う（Flux／SD3 の標準形を含む）。
                 const promptPorts = [];
+                const unattributedLinks = [];
                 for (const link of links) {
                     const name = link.name.toLowerCase();
                     if (name === 'positive' || name === 'negative') promptPorts.push({ port: name, link });
@@ -1167,32 +1444,36 @@
                     for (const link of links) {
                         if (!consumeGraphWork(budget)) break;
                         if (link.name.toLowerCase() !== 'guider') continue;
-                        const guider = graph.nodes.get(String(link.originId));
-                        if (!guider) continue;
-                        for (const guiderLink of graph.inbound.get(guider.id) || []) {
-                            if (!consumeGraphWork(budget)) break;
-                            const name = guiderLink.name.toLowerCase();
-                            if (name === 'positive' || name === 'negative') {
-                                promptPorts.push({ port: name, link: guiderLink });
-                            } else if (name === 'conditioning') {
-                                // 単一の conditioning ポートは正として扱う。
-                                promptPorts.push({ port: 'positive', link: guiderLink });
-                            }
-                        }
+                        const collected = collectGuiderPorts(graph, link.originId, budget);
+                        promptPorts.push(...collected.ports);
+                        unattributedLinks.push(...collected.unattributed);
                     }
                 }
+                for (const link of unattributedLinks) {
+                    if (!consumeGraphWork(budget)) break;
+                    const traversal = textNodesFrom(graph, link.originId, link.originSlot, budget, '', textState);
+                    for (const id of traversal.promptNodeIds) connectedPromptIds.add(id);
+                    for (const entry of traversal.entries) {
+                        if (!addUniqueBounded(result.unattributed, resultSeen.unattributed, {
+                            label: entry.label,
+                            text: entry.text,
+                        }, budget)) break;
+                    }
+                    if (budget.exhausted) break;
+                }
                 for (const port of ['positive', 'negative']) {
-                    for (const entry of promptPorts) {
+                    for (const portEntry of promptPorts) {
                         if (!consumeGraphWork(budget)) break;
-                        if (entry.port !== port) continue;
-                        const link = entry.link;
+                        if (portEntry.port !== port) continue;
+                        const link = portEntry.link;
+                        const portZeroed = portEntry.zeroed === true;
                         const traversal = textNodesFrom(graph, link.originId, link.originSlot, budget, port, textState);
                         for (const id of traversal.promptNodeIds) connectedPromptIds.add(id);
                         const entries = traversal.entries;
                         const destination = port === 'positive' ? positive : negative;
                         const destinationSeen = port === 'positive' ? positiveSeen : negativeSeen;
                         for (const entry of entries) {
-                            if (entry.zeroed) {
+                            if (entry.zeroed || portZeroed) {
                                 // ゼロ化された条件付けは有効なプロンプトではない。
                                 // 消さずに、ゼロ化されたことが分かる形で残す。
                                 if (!addUniqueBounded(result.unconnected, resultSeen.unconnected, {
@@ -1207,12 +1488,13 @@
                     }
                     if (budget.exhausted) break;
                 }
+                if (!gridSources.includes(sampler)) continue;
                 const addSamplerValue = (keys, label) => {
-                    for (const key of keys) {
-                        if (!consumeGraphWork(budget)) return;
-                        const value = inputValueFrom(graph, sampler, key);
-                        if (value) addGrid(label || key, value);
-                    }
+                    const value = keys.reduce((found, key) => {
+                        if (found || !consumeGraphWork(budget)) return found;
+                        return inputValueFrom(graph, sampler, key);
+                    }, '');
+                    if (value) addGrid(label || keys[0], value);
                 };
                 addSamplerValue(['seed', 'noise_seed'], 'Seed');
                 addSamplerValue(['steps'], 'Steps');
@@ -1223,12 +1505,19 @@
                 if (budget.exhausted) break;
             }
 
+            // 出力が 1 つだけのグラフは、どのノードが読んだテキストかをノード名で示す
+            // （合成ノードの素材を名指しできる）。複数出力では出力名で区別する。
+            const entryLabel = item => (outputs.length > 1 ? label : (item.label || label));
             for (const item of positive) {
-                addUniqueBounded(result.positive, resultSeen.positive, { label, text: item.text }, budget);
+                addUniqueBounded(result.positive, resultSeen.positive, {
+                    label: entryLabel(item), text: item.text,
+                }, budget);
                 if (budget.exhausted) break;
             }
             for (const item of negative) {
-                addUniqueBounded(result.negative, resultSeen.negative, { label, text: item.text }, budget);
+                addUniqueBounded(result.negative, resultSeen.negative, {
+                    label: entryLabel(item), text: item.text,
+                }, budget);
                 if (budget.exhausted) break;
             }
 
@@ -1293,6 +1582,13 @@
                 text = genericTextField(node);
             }
             if (text) addUniqueBounded(result.unconnected, resultSeen.unconnected, { label: node.title, text }, budget);
+        }
+        // 生成アンカーが無い後処理グラフは、意味のある事実だけを抽出する。
+        if (!hasGenerationAnchor) {
+            const factScope = new Set(graph.nodes.keys());
+            for (const fact of collectPostProcessFacts(graph, factScope, budget)) {
+                result.facts.push(fact);
+            }
         }
         if (budget.exhausted) result.limited = true;
         // 深さ上限などで本文の一部が欠けた場合も「上限に当たった」と伝える。
@@ -1469,13 +1765,32 @@
      * @returns {{positive:string,negative:string,grid:Array<{key:string,value:string}>,
      *   models:Array<{label:string,text:string}>, loras:Array<{label:string,text:string}>}|null}
      */
-    function parsePlatformRecord(value) {
+    /**
+     * NovelAI の Comment か（独自形式なので、この記録解釈の対象ではない）。
+     * `uc` / `v4_prompt` / `v4_negative_prompt` が NovelAI 固有の目印。
+     * @param {*} record
+     * @returns {boolean}
+     */
+    function looksLikeNovelAiRecord(record) {
+        if (!record || typeof record !== 'object' || Array.isArray(record)) return false;
+        const keys = Object.keys(record).map(key => key.toLowerCase());
+        if (keys.includes('uc') || keys.includes('v4_prompt') || keys.includes('v4_negative_prompt')) return true;
+        // V5 の記録は model_name / signed_hash / actual_prompts を持つ。
+        return keys.includes('signed_hash') || keys.includes('actual_prompts');
+    }
+
+    function parsePlatformRecord(value, options = {}) {
         const parsed = parseJson(value) || value;
         if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
         if (looksLikeGraphRecord(parsed)) return null;
+        // NovelAI の記録は UI 側の専用解釈に任せる。ただしその担体（Comment）だけ
+        // が対象で、`generation_data` などの担体はここで構造化して表示する。
+        const novelAiExcluded = options.allowNovelAi !== true;
+        if (novelAiExcluded && looksLikeNovelAiRecord(parsed)) return null;
         const record = unwrapPlatformRecord(parsed);
         if (!record || typeof record !== 'object' || Array.isArray(record)) return null;
         if (looksLikeGraphRecord(record)) return null;
+        if (novelAiExcluded && looksLikeNovelAiRecord(record)) return null;
         const positive = readPlatformField(record, 'positive');
         const negative = readPlatformField(record, 'negative');
         const grid = [];
@@ -1574,7 +1889,8 @@
     function summarize(sourceValue) {
         const source = sourceValue && typeof sourceValue === 'object' ? sourceValue : {};
         const summary = {
-            positive: [], negative: [], unconnected: [], models: [], loras: [], grid: [], limited: false,
+            positive: [], negative: [], unconnected: [], unattributed: [],
+            models: [], loras: [], grid: [], facts: [], limited: false,
             // Set only when the graph yields no prompt at all and the
             // `parameters` carrier can be read instead. Consumers must show its
             // origin explicitly instead of passing it off as graph prompts.
@@ -1583,8 +1899,12 @@
             platform: null,
             // Which record supplied the prompts: 'graph' | 'container' | 'record' | 'parameters' | 'none'
             primary: 'none',
+            // 表示に使った担体のキー（'prompt' | 'workflow' | 'parameters' | 'Comment' ...）。
+            primaryCarrier: '',
         };
-        const entrySeen = Object.fromEntries(['positive', 'negative', 'unconnected', 'models', 'loras'].map(key => [key, new Set()]));
+        const entrySeen = Object.fromEntries(
+            ['positive', 'negative', 'unconnected', 'unattributed', 'models', 'loras'].map(key => [key, new Set()])
+        );
         const appendEntries = (target, seen, items) => {
             for (const item of items || []) {
                 const token = `${item.label}\0${item.text}`;
@@ -1602,20 +1922,21 @@
         //（REQ-C1）。外側の Software 等の値は判定に影響させない。
         // `parameters` は最後に回す（担体の形が graph でも、生成記録としての
         // 優先は A: グラフ → B: 記録 → C: parameters の順）。
+        // 担体キーも持たせる（表示に使った担体を呼び出し側が知れるようにする）。
         const graphSources = [
-            ['API Prompt', source.prompt],
-            ['Workflow', source.workflow],
-            ['Generation Data', source.generation_data],
-            ['Extra Metadata', source.extraMetadata],
-            ['Parameters', looksStructured(source.parameters) ? source.parameters : null],
+            ['API Prompt', source.prompt, 'prompt'],
+            ['Workflow', source.workflow, 'workflow'],
+            ['Generation Data', source.generation_data, 'generation_data'],
+            ['Extra Metadata', source.extraMetadata, 'extraMetadata'],
+            ['Parameters', looksStructured(source.parameters) ? source.parameters : null, 'parameters'],
         ];
         const graphs = [];
-        for (const [label, value] of graphSources) {
+        for (const [label, value, carrier] of graphSources) {
             if (value == null || value === '') continue;
             const graphSummary = analyzeGraph(parseJson(value) || value, label);
             if (!graphSummary) continue;
             if (graphSummary.limited) summary.limited = true;
-            graphs.push({ label, summary: graphSummary });
+            graphs.push({ label, carrier, summary: graphSummary });
         }
 
         // (B) プラットフォーム記録（形で判定する。REQ-C3）。
@@ -1633,7 +1954,9 @@
             ['Comment', source.Comment],
         ]) {
             if (value == null || value === '') continue;
-            const record = parsePlatformRecord(value);
+            // Comment 担体の NovelAI 記録は UI 側の専用解釈が扱う。それ以外の
+            // 担体（generation_data / extraMetadata 等）はここで構造化する。
+            const record = parsePlatformRecord(value, { allowNovelAi: label !== 'Comment' });
             if (record) records.push({ label, record });
         }
 
@@ -1657,6 +1980,8 @@
         if (graphPrimary) {
             // (A) サンプラーに接続されたグラフが正。正／負は同一の記録から取る。
             summary.primary = 'graph';
+            // どの担体のグラフを表示に使ったか（担体キー）。
+            summary.primaryCarrier = graphPrimary.carrier || '';
             appendEntries(summary.positive, entrySeen.positive, graphPrimary.summary.positive);
             appendEntries(summary.negative, entrySeen.negative, graphPrimary.summary.negative);
         } else if (recordPrimary) {
@@ -1677,13 +2002,16 @@
                 label: recordPrimary.label,
                 reason: 'graph-prompts-unresolved',
             };
+            summary.primaryCarrier = recordPrimary.label || '';
         } else if (containerText || containerNegative) {
             summary.primary = 'container';
+            summary.primaryCarrier = containerText ? 'prompt' : 'negative_prompt';
             if (containerText) appendEntries(summary.positive, entrySeen.positive, [{ label: 'Prompt', text: containerText }]);
             if (containerNegative) appendEntries(summary.negative, entrySeen.negative, [{ label: 'Negative Prompt', text: containerNegative }]);
         } else if (a1111) {
             // (C) A1111 parameters。由来を明示する。
             summary.primary = 'parameters';
+            summary.primaryCarrier = 'parameters';
             summary.fallback = {
                 source: 'parameters',
                 format: 'a1111',
@@ -1730,9 +2058,44 @@
             appendEntries(summary.models, entrySeen.models, item.summary.models);
             appendEntries(summary.loras, entrySeen.loras, item.summary.loras);
         }
-        // Unconnected はグラフの表示補助。アンカーの無いグラフは自分で空を返す。
+        // Unconnected / 帰属不明 はグラフの表示補助。アンカーの無いグラフは空を返す。
+        // いずれかのグラフで正／負として解決済みの本文は、未接続として繰り返さない。
+        // ただし別々のノードが同じ本文を持つ場合まで畳むと、二重収集のような
+        // 上流の不具合が見えなくなるため、本文だけを理由にした重複除去はしない。
+        const resolvedPromptTexts = new Set(
+            [...summary.positive, ...summary.negative]
+                .map(entry => (entry && typeof entry.text === 'string' ? entry.text : ''))
+                .filter(Boolean)
+        );
+        const appendUnconnected = items => {
+            for (const item of items || []) {
+                const text = item && typeof item.text === 'string' ? item.text : '';
+                if (!text) continue;
+                // ゼロ化された分岐は「有効なプロンプトではない」ことを示す別項目
+                // なので、本文の重複畳み込みから外す。
+                const zeroed = typeof item.label === 'string' && /ConditioningZeroOut/.test(item.label);
+                // 解決済みの本文だけを外す（重複した下書きは別項目として残す）。
+                if (!zeroed && resolvedPromptTexts.has(text)) continue;
+                appendEntries(summary.unconnected, entrySeen.unconnected, [item]);
+            }
+        };
         for (const item of graphs) {
-            appendEntries(summary.unconnected, entrySeen.unconnected, item.summary.unconnected);
+            appendUnconnected(item.summary.unconnected);
+            appendEntries(summary.unattributed, entrySeen.unattributed, item.summary.unattributed);
+        }
+        // 後処理グラフの事実は、プロンプトの出所とは独立して集める。
+        const factSeen = new Set();
+        for (const item of graphs) {
+            for (const fact of item.summary.facts || []) {
+                const token = `${fact.key}\0${fact.value}`;
+                if (factSeen.has(token)) continue;
+                factSeen.add(token);
+                if (summary.facts.length >= MAX_SUMMARY_ITEMS) {
+                    summary.limited = true;
+                    break;
+                }
+                summary.facts.push({ key: fact.key, value: fact.value });
+            }
         }
 
         if (source.model != null) {

@@ -269,3 +269,124 @@ test('a refreshed badge reuses the same element instead of being replaced', asyn
     assert.equal(firstBadge._metadata.parameters, 'second');
     assert.equal(firstBadge._listenerCount, listenersBefore, 'listeners are not duplicated');
 });
+
+/* --------------------------------------- クリックを奪わない・失敗を黙らせない */
+
+test('the analyzing badge never swallows a click meant for the result badge', () => {
+    const css = fs.readFileSync(path.join(extensionDir, 'styles.css'), 'utf8');
+    // 解析中バッジは情報表示だけ。pointer-events を切らないと、同じ位置に
+    // 重なった「View Metadata」のクリックを奪ってしまう。
+    assert.match(css, /\.ai-meta-badge\.ai-meta-badge-analyzing \{\s*pointer-events: none;\s*\}/);
+});
+
+test('applying a result badge clears the analyzing badge for that element', () => {
+    assert.match(badgeSource, /if \(typeof clearImageAnalyzingBadge === 'function'\) clearImageAnalyzingBadge\(el\);/);
+    // 画像経路と要素経路の両方で片付ける。
+    const calls = badgeSource.match(/clearImageAnalyzingBadge\(el\)/g) || [];
+    assert.equal(calls.length >= 2, true, 'both badge paths clear it');
+});
+
+test('a failed click reports the error instead of doing nothing visible', () => {
+    const context = {
+        console,
+        setTimeout,
+        clearTimeout,
+        Map,
+        Set,
+        WeakMap,
+        Promise,
+        JSON,
+        Object,
+        Array,
+        String,
+        Number,
+        Boolean,
+        RegExp,
+        Error,
+        Date,
+        MutationObserver: class { observe() {} disconnect() {} takeRecords() { return []; } },
+        IntersectionObserver: class { observe() {} disconnect() {} },
+        ResizeObserver: class { observe() {} unobserve() {} disconnect() {} },
+        chrome: {
+            runtime: { onMessage: { addListener: () => {} }, sendMessage: () => {}, lastError: null },
+            storage: { local: { get: () => {}, set: () => {} }, sync: { get: () => {}, set: () => {} }, onChanged: { addListener: () => {} } },
+        },
+        document: {
+            body: { appendChild() {}, removeChild() {} },
+            addEventListener: () => {},
+            removeEventListener: () => {},
+            createElement: () => ({ classList: { add() {}, remove() {}, toggle() {}, contains: () => false }, style: {}, dataset: {}, setAttribute() {}, addEventListener() {}, appendChild() {} }),
+            documentElement: { style: {} },
+        },
+        navigator: { userAgent: 'node' },
+        location: { hostname: 'example.test', href: 'https://example.test/' },
+    };
+    context.window = context;
+    vm.createContext(context);
+    vm.runInContext(badgeSource, context, { filename: 'badge_controller.js' });
+
+    context.ensureLazyUiModule = async () => ({ success: true });
+    context.createModal = async () => { throw new Error('section build failed'); };
+    const notifications = [];
+    context.showErrorNotification = message => notifications.push(message);
+
+    const listeners = {};
+    const badge = {
+        _metadata: { parameters: 'steps: 20' },
+        _originalUrl: 'https://example.test/a.png',
+        _mediaType: 'image',
+        _postId: '',
+        addEventListener: (type, handler) => { listeners[type] = handler; },
+    };
+    context.attachBadgeClickHandler(badge);
+    return listeners.click({ preventDefault() {}, stopPropagation() {} })
+        .then(() => new Promise(resolve => setTimeout(resolve, 10)))
+        .then(() => {
+            assert.equal(notifications.length, 1, 'the user is told the window could not open');
+            assert.equal(badge._modalCreationInFlight, false, 'the guard is released');
+        });
+});
+
+test('the modal still opens when a section cannot be built, and the reason is kept', () => {
+    // 構築は個別に隔離し、失敗した内容はログと通知に残す（空のモーダルだけにしない）。
+    const start = uiSource.indexOf('function buildModalModel(metadata, notify)');
+    assert.ok(start > 0, 'buildModalModel is present');
+    let depth = 0;
+    let end = -1;
+    for (let index = uiSource.indexOf('{', start); index < uiSource.length; index += 1) {
+        if (uiSource[index] === '{') depth += 1;
+        else if (uiSource[index] === '}') {
+            depth -= 1;
+            if (depth === 0) { end = index + 1; break; }
+        }
+    }
+    assert.ok(end > start, 'buildModalModel is closed');
+    const logs = [];
+    const notices = [];
+    const context = {
+        console,
+        Object,
+        Array,
+        String,
+        Error,
+        buildSections: () => { throw new Error('bad record shape'); },
+        buildGrid: () => [{ key: 'Seed', value: '1' }],
+        attributionLabel: () => 'ComfyUI',
+        debugLog: (...args) => logs.push(args),
+    };
+    vm.createContext(context);
+    vm.runInContext(
+        `${uiSource.slice(start, end)}\nglobalThis.__build = buildModalModel;`,
+        context,
+        { filename: 'build-modal-model.js' }
+    );
+    const result = context.__build({ bad: true }, (message, type) => notices.push([message, type]));
+    assert.deepEqual(Array.from(result.sectionModel), [], 'the failed part falls back to empty');
+    assert.deepEqual(Array.from(result.gridRows), [{ key: 'Seed', value: '1' }], 'other parts still work');
+    assert.equal(result.generatorName, 'ComfyUI');
+    assert.equal(result.buildFailures.length, 1);
+    assert.equal(result.buildFailures[0].label, 'sections');
+    assert.equal(result.buildFailures[0].message, 'bad record shape');
+    assert.equal(logs.length, 1, 'the failure is logged');
+    assert.equal(notices.length, 1, 'the user is told');
+});

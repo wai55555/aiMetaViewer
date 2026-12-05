@@ -156,8 +156,72 @@ function createResidentBadge() {
     return badge;
 }
 
+/**
+ * Level 2（強制フル取得）で得た結果のバッジに印を付ける。
+ * 通常の検知（範囲取得・キャッシュ）と見分けられるよう、背景色を変える。
+ * 印が外れたら（通常解析で作り直されたら）属性も外す。
+ * @param {HTMLElement} badge
+ */
+function applyFullFetchBadgeMark(badge) {
+    if (!badge || typeof badge !== 'object') return;
+    const fullFetch = badge._fullFetch === true;
+    if (badge.dataset && typeof badge.dataset === 'object') {
+        if (fullFetch) badge.dataset.fullFetch = 'true';
+        else delete badge.dataset.fullFetch;
+        return;
+    }
+    if (typeof badge.removeAttribute === 'function' && !fullFetch) {
+        badge.removeAttribute('data-full-fetch');
+    }
+}
+
+/**
+ * 通常の表示ゲートでも出るメタデータか（生成／workflow シグナルがあるか）。
+ * @param {Object} metadata
+ * @returns {boolean}
+ */
+function hasNormalDisplaySignal(metadata) {
+    if (!metadata || typeof metadata !== 'object') return false;
+    // デバッグ時だけ付く検出の生ログは「通常の表示根拠」ではない。これを
+    // 数えると分類器が常に真を返し、抑止される結果まで通常表示になる。
+    const probe = { ...metadata };
+    delete probe.__debugDetection;
+    const classifier = typeof MetadataClassifier !== 'undefined'
+        ? MetadataClassifier
+        : window.MetadataClassifier;
+    if (classifier && typeof classifier.hasDisplaySignal === 'function') {
+        try {
+            return classifier.hasDisplaySignal(probe) === true;
+        } catch (error) {
+            return false;
+        }
+    }
+    return Object.keys(probe).length > 0;
+}
+
+/**
+ * デバッグモードのバッジ表示。
+ *
+ * Level 2（強制フル取得）では取得方法が変わるだけで、表示の可否は通常と同じ
+ * 判定にしたいので、通常のゲートでも出る結果は「View Metadata」のままにする
+ * （強制取得したことは背景色で分かる）。通常なら抑止される結果だけ DEBUG に
+ * する。Level 1（全検知）は従来どおりすべて DEBUG。
+ *
+ * 復帰の可否は、設定（Level 2 のみ）と結果そのもの（通常の表示シグナルの有無）
+ * だけで決める。取得経路がどうフラグを立てたかには依存しない。
+ * @param {HTMLElement} badge
+ */
 function applyDebugBadgeLabel(badge) {
-    if (window.settings?.debugAllDetections !== true && window.settings?.debugForceFullFetch !== true) return;
+    const debugAllDetections = window.settings?.debugAllDetections === true;
+    const fullFetchMode = window.settings?.debugForceFullFetch === true;
+    if (!debugAllDetections && !fullFetchMode) return;
+    if (fullFetchMode && !debugAllDetections && hasNormalDisplaySignal(badge && badge._metadata)) {
+        badge.textContent = 'View Metadata';
+        badge.title = 'Click to view image metadata';
+        if (badge.dataset && typeof badge.dataset === 'object') delete badge.dataset.debug;
+        else if (typeof badge.removeAttribute === 'function') badge.removeAttribute('data-debug');
+        return;
+    }
     badge.textContent = 'DEBUG';
     badge.title = 'Debug: all detections';
     badge.dataset.debug = 'true';
@@ -316,16 +380,18 @@ window.__aiMetaViewerSiteStatus = {
  * @param {string} postId - 保存名に使う投稿ID（不明なら空）
  * @returns {HTMLElement}
  */
-function createBadgeElement(metadata, originalUrl, mediaType = 'image', postId = '') {
+function createBadgeElement(metadata, originalUrl, mediaType = 'image', postId = '', fullFetch = false) {
     const badge = createResidentBadge();
     badge.style.zIndex = '2147483640';
     badge._metadata = metadata;
     badge._originalUrl = originalUrl;
     badge._postId = /^\d+$/.test(String(postId || '')) ? String(postId) : '';
     badge._mediaType = mediaType === 'video' ? 'video' : 'image';
+    badge._fullFetch = fullFetch === true;
     if (badge._mediaType === 'video') badge.setAttribute('aria-label', 'Click to view video metadata');
     applyRichBadgePresentation(badge);
     applyDebugBadgeLabel(badge);
+    applyFullFetchBadgeMark(badge);
     badge.addEventListener('mouseenter', () => requestUiForBadge(badge), { once: true });
     return badge;
 }
@@ -340,12 +406,13 @@ function createBadgeElement(metadata, originalUrl, mediaType = 'image', postId =
  * @param {string} mediaType
  * @param {string} postId
  */
-function updateBadgeInPlace(badge, metadata, originalUrl, mediaType, postId) {
+function updateBadgeInPlace(badge, metadata, originalUrl, mediaType, postId, fullFetch = false) {
     if (!badge || typeof badge !== 'object') return false;
     badge._metadata = metadata;
     badge._originalUrl = originalUrl;
     badge._postId = /^\d+$/.test(String(postId || '')) ? String(postId) : '';
     badge._mediaType = mediaType === 'video' ? 'video' : 'image';
+    badge._fullFetch = fullFetch === true;
     if (badge._mediaType === 'video') {
         badge.setAttribute('aria-label', 'Click to view video metadata');
     } else if (typeof badge.removeAttribute === 'function') {
@@ -353,6 +420,7 @@ function updateBadgeInPlace(badge, metadata, originalUrl, mediaType, postId) {
     }
     applyRichBadgePresentation(badge);
     applyDebugBadgeLabel(badge);
+    applyFullFetchBadgeMark(badge);
     return true;
 }
 
@@ -393,8 +461,15 @@ function attachBadgeClickHandler(badge) {
             }); // ui.js
             if (document.body) document.body.appendChild(modal);
         } catch (error) {
+            // 何も起きないと原因が分からないので、詳細を残して短く知らせる。
             if (typeof debugLog === 'function') {
-                debugLog('[AI Meta Viewer] Failed to create metadata modal.');
+                debugLog('[AI Meta Viewer] Failed to create metadata modal.', {
+                    name: typeof error?.name === 'string' ? error.name : 'Error',
+                    message: typeof error?.message === 'string' ? error.message.slice(0, 200) : '',
+                });
+            }
+            if (typeof window.showErrorNotification === 'function') {
+                try { window.showErrorNotification('Could not open the metadata window.'); } catch (_) { /* ignore */ }
             }
         } finally {
             clearTimeout(creationWatchdog);
@@ -625,12 +700,88 @@ function attachBadgeToWebPage(img, badge) {
 }
 
 /**
+ * 解析応答を分類する。取得経路（画像・動画・リンク・アダプター）に依らず
+ * 同じ規則で判定する。
+ * @param {Object} response - background の解析応答
+ * @returns {'resolved'|'confirmed-empty'|'unresolved'|'failure'}
+ */
+function classifyMetadataResponse(response) {
+    const explicitState = response?.analysisState;
+    if (['resolved', 'confirmed-empty', 'unresolved', 'failure'].includes(explicitState)) {
+        if (explicitState === 'resolved') {
+            const hasMetadata = response?.success === true && response.metadata &&
+                typeof response.metadata === 'object' && Object.keys(response.metadata).length > 0;
+            if (response?.metadataPartial === true || response?.metadata?.metadataPartial === true) {
+                return 'unresolved';
+            }
+            // 画素 LSB の署名だけを確認できた PNG は、通常メタデータが無くても
+            // バッジを出す（全文抽出はモーダルでオンデマンド）。
+            if (response?.stealthCandidate === true) return 'resolved';
+            return hasMetadata ? 'resolved' : 'failure';
+        }
+        if (explicitState === 'confirmed-empty') {
+            const hasUnexpectedMetadata = response?.metadata &&
+                typeof response.metadata === 'object' && Object.keys(response.metadata).length > 0;
+            return response?.success === true && !hasUnexpectedMetadata
+                ? 'confirmed-empty'
+                : 'failure';
+        }
+        return response?.success === false ? explicitState : 'failure';
+    }
+    // analysisState をまだ返さない既存 HTTP 応答との後方互換分類。
+    if (response?.success === true && response.metadata && typeof response.metadata === 'object') {
+        if (response.metadataPartial === true || response.metadata.metadataPartial === true) return 'unresolved';
+        if (response.stealthCandidate === true) return 'resolved';
+        return Object.keys(response.metadata).length > 0 ? 'resolved' : 'confirmed-empty';
+    }
+    return 'failure';
+}
+
+/**
+ * 解析応答をバッジへ反映する（4 経路の共通入口）。
+ *
+ * 分類・バッジの付与/除去・Level 2 の印はここだけで決める。呼び出し側は
+ * 取得エンジンと、その結果を渡すことだけを担う。
+ * @param {Element} el - バッジ対象（img / video / a）
+ * @param {Object} response - background の解析応答
+ * @param {{originalUrl?: string, mediaType?: string, kind?: 'element'|'image'}} [options]
+ * @returns {{state: string, added: boolean, fullFetch: boolean}}
+ */
+function applyMetadataResultToBadge(el, response, options = {}) {
+    const state = classifyMetadataResponse(response);
+    const fullFetch = response?.fullFetch === true;
+    const mediaType = options?.mediaType === 'video' ? 'video' : 'image';
+    const originalUrl = options?.originalUrl ||
+        (el && (el.currentSrc || el.src || el.href)) || '';
+    if (state === 'resolved') {
+        const metadata = response && response.metadata;
+        if (options?.kind === 'image') {
+            addBadgeToImage(el, metadata, originalUrl, { fullFetch });
+            if (typeof clearImageAnalyzingBadge === 'function') clearImageAnalyzingBadge(el);
+            return { state, added: true, fullFetch };
+        }
+        const added = addBadgeToElement(el, metadata, originalUrl, { mediaType, fullFetch }) === true;
+        // 結果のバッジを出したら、同じ位置に残っている解析中バッジは片付ける
+        // （残すとクリックを奪い、押しても何も起きないように見える）。
+        if (typeof clearImageAnalyzingBadge === 'function') clearImageAnalyzingBadge(el);
+        return { state, added, fullFetch };
+    }
+    if (state === 'confirmed-empty') {
+        removeBadge(el);
+        return { state, added: false, fullFetch };
+    }
+    return { state, added: false, fullFetch };
+}
+
+/**
  * バッジを画像に追加
  * @param {HTMLImageElement} img 
  * @param {Object} metadata 
  * @param {string} originalUrl
+ * @param {{fullFetch?: boolean}} [options] - Level 2（強制フル取得）の結果か
  */
-function addBadgeToImage(img, metadata, originalUrl) {
+function addBadgeToImage(img, metadata, originalUrl, options = {}) {
+    const fullFetch = options?.fullFetch === true;
     // 既にバッジがある場合はチェック
     if (processedImages.has(img)) {
         const existing = processedImages.get(img);
@@ -641,12 +792,12 @@ function addBadgeToImage(img, metadata, originalUrl) {
                 new: originalUrl
             });
             // 要素は使い回す（作り直すとクリックを取り落とす）。
-            updateBadgeInPlace(existing.badge, metadata, originalUrl, 'image', postIdFromElement(img));
+            updateBadgeInPlace(existing.badge, metadata, originalUrl, 'image', postIdFromElement(img), fullFetch);
             return;
         }
     }
 
-    const badge = createBadgeElement(metadata, originalUrl, 'image', postIdFromElement(img));
+    const badge = createBadgeElement(metadata, originalUrl, 'image', postIdFromElement(img), fullFetch);
 
     const imgRect = img.getBoundingClientRect();
     debugLog('[AI Meta Viewer] Badge created for image:', {
@@ -681,18 +832,19 @@ function addBadgeToImage(img, metadata, originalUrl) {
  */
 function addBadgeToElement(el, metadata, originalUrl, options = {}) {
     const mediaType = options?.mediaType === 'video' ? 'video' : 'image';
+    const fullFetch = options?.fullFetch === true;
     if (processedImages.has(el)) {
         const existing = processedImages.get(el);
         if (existing && existing.badge) {
             if (existing.badge._originalUrl === originalUrl && existing.badge._mediaType === mediaType) return true;
             // 動画バッジも同じ要素を使い回す。
-            return updateBadgeInPlace(existing.badge, metadata, originalUrl, mediaType, postIdFromElement(el));
+            return updateBadgeInPlace(existing.badge, metadata, originalUrl, mediaType, postIdFromElement(el), fullFetch);
         }
     }
 
     if (!document.body) return false;
 
-    const badge = createBadgeElement(metadata, originalUrl, mediaType, postIdFromElement(el));
+    const badge = createBadgeElement(metadata, originalUrl, mediaType, postIdFromElement(el), fullFetch);
     attachBadgeClickHandler(badge);
 
     badge.style.position = 'fixed';

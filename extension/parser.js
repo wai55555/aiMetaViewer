@@ -57,6 +57,10 @@ const PARSER_STATE_UNRESOLVED = 'unresolved';
 const PARSER_STATE_INVALID = 'invalid';
 const PARSER_STATE_UNSUPPORTED_FORMAT = 'unsupported-format';
 const WEBP_MAX_CONTAINER_SIZE_BYTES = 256 * 1024 * 1024;
+// WebP の EXIF/XMP を保持する上限。ComfyUI／A1111 の WebP は workflow を
+// EXIF に書くため、64KiB では足りないことがある（取り込みが切れたら complete を
+// false にして、呼び出し側の全取得・再解析へ回す）。
+const WEBP_MAX_METADATA_CAPTURE_BYTES = 2 * 1024 * 1024;
 
 /** 形式別metadata head budget */
 const JPEG_METADATA_HEAD_BUDGET_BYTES = 256 * 1024;
@@ -900,8 +904,8 @@ function extractWebpMetadata(buffer, options = {}) {
 function createWebpMetadataStreamScanner(options = {}) {
   const skipAnimated = options.skipAnimated === true;
   const maxMetadataBytes = Number.isSafeInteger(options.maxMetadataBytes) && options.maxMetadataBytes > 0
-    ? Math.min(options.maxMetadataBytes, 256 * 1024)
-    : 64 * 1024;
+    ? Math.min(options.maxMetadataBytes, WEBP_MAX_METADATA_CAPTURE_BYTES)
+    : WEBP_MAX_METADATA_CAPTURE_BYTES;
   const maxContainerBytes = Number.isSafeInteger(options.maxContainerBytes) && options.maxContainerBytes >= 12
     ? Math.min(options.maxContainerBytes, WEBP_MAX_CONTAINER_SIZE_BYTES)
     : WEBP_MAX_CONTAINER_SIZE_BYTES;
@@ -923,10 +927,14 @@ function createWebpMetadataStreamScanner(options = {}) {
   let metadataPartial = false;
   let resourceLimited = false;
   let animated = false;
+  // EXIF/XMP の取り込みが上限で切れたか（コンテナは読み切れていても、表現は
+  // 完全ではない。呼び出し側が全体を取り直せるよう complete を立てない）。
+  let captureTruncated = false;
 
   const parseCapture = (chunkComplete) => {
     if (!capture || capture.parsed) return;
     const payloadComplete = chunkComplete && capture.length >= capture.chunkSize;
+    if (!payloadComplete) captureTruncated = true;
     const payload = capture.bytes.subarray(0, capture.length);
     let parsed;
     if (capture.type === 'EXIF') {
@@ -1102,6 +1110,10 @@ function createWebpMetadataStreamScanner(options = {}) {
     if (!invalid && !resourceLimited && totalSize !== null && position >= totalSize &&
         nextChunkOffset === totalSize && !activeChunk && chunkHeaderLength === 0) {
       complete = true;
+      // メタデータの取り込みが上限で切れた場合、コンテナは読み切れていても
+      // 「完全な表現」ではない。呼び出し側が全取得・再解析できるよう complete を
+      // 立てない（立てると切り詰めた本文をそのまま表示してしまう）。
+      if (captureTruncated || incompleteMetadataChunk) complete = false;
       if (state !== PARSER_STATE_RESOLVED) {
         state = incompleteMetadataChunk
           ? PARSER_STATE_UNRESOLVED

@@ -190,21 +190,37 @@
 
 /*
  * raw 系セクション（Raw API Prompt / Raw Workflow / Raw Generation Data /
- * Other Settings）は折り返さない。長い1行は横スクロールで読む。
- * break-all のままだと、空白のない巨大トークン（Base64 埋め込み画像等）で
- * 行折り返し計算が破綻する。要約系セクションの折り返しは変えない。
+ * Other Settings）も折り返して読む。改行とインデントは保ちつつ、長い1行は
+ * 画面幅で折り返す（横スクロールを強いない）。
+ * `word-break: normal` + `overflow-wrap: anywhere` なので、単語の途中では
+ * 折らず、空白のない巨大トークン（Base64 埋め込み画像等）だけが必要に応じて
+ * 折れる。そうしたトークンは描画側で 2,000 文字を超えると省略される。
  */
 .ai-meta-text-area.ai-meta-text-area-raw {
-  white-space: pre;
+  white-space: pre-wrap;
   word-break: normal;
-  overflow-wrap: normal;
-  overflow-x: auto;
+  overflow-wrap: anywhere;
+  overflow-x: hidden;
   overflow-y: auto;
 }
 
 .ai-meta-text-area[contenteditable="true"]:focus {
   border-color: #4a9eff;
   box-shadow: inset 0 0 5px rgba(74, 158, 255, 0.2);
+}
+
+/* 部分復号の接頭辞は pre 形式で見せる（折り返しは保ち、高さだけ制限する）。 */
+.ai-meta-text-area.ai-meta-stealth-prefix {
+  white-space: pre-wrap;
+  word-break: break-word;
+  overflow-wrap: anywhere;
+  max-height: 320px;
+  overflow-y: auto;
+  border-color: #444;
+}
+
+.ai-meta-text-area.ai-meta-stealth-fields {
+  padding-top: 4px;
 }
 
 .ai-meta-text-area.empty {
@@ -459,4 +475,21 @@
   font-size: 13px;
   overflow-wrap: anywhere;
   user-select: text;
+}
+/*
+ * Stealth（画素 LSB）から復号した記録であることを示す見出しの印。
+ * テキストチャンクの記録と見た目が同じになるため、出所を明示する。
+ */
+.ai-meta-stealth-chip {
+  display: inline-block;
+  margin-left: 8px;
+  padding: 1px 6px;
+  border-radius: 8px;
+  font-size: 10px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  vertical-align: middle;
+  background-color: rgba(124, 58, 237, 0.85);
+  color: #fff;
+  cursor: help;
 }

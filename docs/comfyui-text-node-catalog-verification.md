@@ -151,7 +151,7 @@ LoRA は引き続き0件になる。
 回帰テスト追加: `tests/metadata/comfyui_prompt_fallback.test.cjs`
 「table keys are class_type strings, not Python class names」で
 `//Inspire` と `CLIPTextEncodeSDXL+` を解決し、Python クラス名が
-positive/negative に昇格しないことを確認。**569 pass / 0 fail**（スイート全体）。
+positive/negative に昇格しないことを確認。**731 pass / 0 fail**（スイート全体）。
 
 ## 5. 次段（P0）に必要なデータ仕様（実装は承認後）
 
@@ -161,7 +161,7 @@ positive/negative に昇格しないことを確認。**569 pass / 0 fail**（�
 
 | class_type | fields | join | 備考 |
 | --- | --- | --- | --- |
-| `PrimitiveString` / `PrimitiveStringMultiline` | `value` | – | core 既定の置き場 |
+| `PrimitiveString` / `PrimitiveStringMultiline` | `value` | – | core 既定の置き場。UI 形式は `widgets: ['value']` |
 | `Text Prompt (JPS)` | `text` | – | |
 | `Text Multiline` / `Text String`（WAS） | `text` | – | |
 | `StringConstant` / `StringConstantMultiline`（KJ） | `string` | – | 後者は改行除去に注意 |
@@ -173,6 +173,13 @@ positive/negative に昇格しないことを確認。**569 pass / 0 fail**（�
 | `CR Prompt Text` | `prompt` | – | 未検証 → 保留 |
 | `PromptBuilder //Inspire` | `text` | – | |
 | `CLIPTextEncode (NSP)`（WAS） | `text` | – | 原文＋unexpanded フラグ。`raw_text` は出力側 |
+
+互換読み取り（名前に `TextEncode` を含む未知の型を `LEGACY_ENCODER_FIELDS` で読む
+旧来の経路）は、Loader 系（型名に `Loader` を含むもの。例
+`LTXAVTextEncoderLoader`）と、`.safetensors` / `.ckpt` / `.pt` / `.pth` / `.bin` /
+`.gguf` / `.onnx` / `.sft` を拡張子に持つ値（モデルのファイル名）を対象外にする。
+ファイル名がプロンプト欄に現れる事故を防ぐためのもので、表に載っている正規の
+エンコーダ型の解決には影響しない。
 | `Text to Conditioning`（WAS） | `text` | – | |
 | `ImpactWildcardProcessor` | `populated_text` → 空なら `wildcard_text` | – | **条件分岐が要る**（§5.2） |
 | `ImpactWildcardEncode` | 同上 | – | 同上 |
@@ -242,7 +249,7 @@ Efficiency `LoRA Stacker`。作業ブランチ `comfyui-prompt-fallback`（workt
 | 純 STRING 保持者 | 14 | `PrimitiveString`(`value`), `PrimitiveStringMultiline`, `Text Prompt (JPS)`, `Text Multiline`, `StringConstant`, `StringConstantMultiline`, `DF_Text`(`Text`), `DF_Text_Box`, rgthree Power Prompt 群（4）, `PromptBuilder //Inspire`, `TextEncodeForSamplerParams` |
 | Wildcard（`prefer` = 展開結果優先） | 3 | `ImpactWildcardProcessor`, `ImpactWildcardEncode`, `WildcardEncode //Inspire` |
 | 連結（`role: concat`） | 5 | `Text Concatenate (JPS)`(named delimiter), `StringConcatenate`, `JoinStrings`, `JoinStringMulti`, WAS `Text Concatenate`(text_a..x) |
-| 出力スロット表（API形式） | 3 | `Efficient Loader`(1=+,2=−), `easy fullLoader`(4=+,5=−), `ControlNetApplyAdvanced`(0=+,1=−) |
+| 出力スロット表（API形式） | 5 | `Efficient Loader`(1=+,2=−), `easy fullLoader`(4=+,5=−), `ControlNetApplyAdvanced`(0=+,1=−), `LTXVConditioning`(0=+,1=−), `LTXVCropGuides`(0=+,1=−,2=latent) |
 | LoRA 表 | 3 | `Power Lora Loader (rgthree)`, `Lora Loader Stack (rgthree)`, `LoRA Stacker`(Efficiency) |
 
 数え方: 「純 STRING 保持者」は `fields` か `join` を持つ STRING 担体（`SDPromptMerger` は
@@ -259,6 +266,11 @@ Efficiency `LoRA Stacker`。作業ブランチ `comfyui-prompt-fallback`（workt
 - 数値・真偽値（`1.5`, `true`）はプロンプトとみなさない。
   対象PNGでは `DF_Float` / `JWFloat` の `value: 1.5` が誤って unconnected に出るのを防いだ。
 - 役割が決まらないテキストは従来どおり `unconnected`。
+- ガイダー辿り（`SamplerCustomAdvanced → BasicGuider → …`）では、`conditioning` の先の
+  ノードが表に無いテキスト担体でなくても、`prompt` / `text` / `string` のリテラルだけを持ち
+  `positive` / `negative` / `conditioning` / `guider` の入力を持たないなら、その本文を
+  正の出所として採用する（`MiniMaxH3ImageToVideo` のような条件付け生成ノード）。
+  条件付け系の入力を持つノードは従来どおり中継として辿り、フィールド側は採用しない。
 
 ### 8.3 発見1: ComfyUI の API prompt は素の `NaN` を含みうる（重要）
 
@@ -307,7 +319,7 @@ parameters フォールバック = 発動せず（グラフから正負が取れ
 
 ### 8.7 テスト
 
-`node --test tests/metadata/*.test.cjs` → **569 pass / 0 fail**。
+`node --test tests/metadata/*.test.cjs` → **731 pass / 0 fail**。
 P0 用に `tests/metadata/comfyui_prompt_resolution.test.cjs`（19ケース）を追加:
 JPS連結、wildcard の populated 優先、連結4形状と delimiter、`easy fullLoader` スロット、
 LoRA 3種と除外規則、汎用規則、NaN/Infinity 耐性、mode 2/4 除外、数値 widget の除外、

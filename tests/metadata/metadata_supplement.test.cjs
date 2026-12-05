@@ -437,11 +437,15 @@ test('追補5: the display gate keeps a stealth candidate visible', () => {
 });
 
 test('追補5: the badge gate accepts a candidate response with no metadata', () => {
-    // content.js と ui.js の応答分類は、署名候補だけの応答でもバッジを出す。
+    // 応答分類はバッジ側の共通規則に一本化してあり、署名候補だけの応答でも
+    // バッジを出す。各経路は複製を持たず、その規則を呼ぶ。
+    const badgeSource = fs.readFileSync(path.join(REPO, 'extension/badge_controller.js'), 'utf8');
+    assert.match(badgeSource, /response\?\.stealthCandidate === true\) return 'resolved'/);
+    assert.match(badgeSource, /response\.stealthCandidate === true\) return 'resolved'/);
     const contentSource = fs.readFileSync(path.join(REPO, 'extension/content.js'), 'utf8');
     for (const source of [uiSource, contentSource]) {
-        assert.match(source, /response\?\.stealthCandidate === true\) return 'resolved'/);
-        assert.match(source, /response\.stealthCandidate === true\) return 'resolved'/);
+        assert.match(source, /classifyMetadataResponse/);
+        assert.doesNotMatch(source, /stealthCandidate === true\) return 'resolved'/);
     }
 });
 

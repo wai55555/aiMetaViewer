@@ -1,5 +1,35 @@
 // scanner/utils.js - ユーティリティ関数
 
+// スキャナは常駐 content script が入っていないページにも注入される（任意のタブで
+// 「ページをスキャン」した場合）。常駐側が用意するヘルパーが無い環境でもスキャンを
+// 止めないよう、最小限の代替をここで用意する。既にあれば何もしない。
+(function installScannerFallbacks(globalObject) {
+    'use strict';
+
+    if (typeof globalObject.debugLog !== 'function') {
+        globalObject.debugLog = function debugLog() {};
+    }
+
+    if (typeof globalObject.sendMessageToBrave !== 'function') {
+        globalObject.sendMessageToBrave = function sendMessageToBrave(message) {
+            return new Promise((resolve, reject) => {
+                try {
+                    chrome.runtime.sendMessage(message, (response) => {
+                        const lastError = chrome.runtime.lastError;
+                        if (lastError) {
+                            reject(new Error(lastError.message || 'Extension message failed'));
+                        } else {
+                            resolve(response);
+                        }
+                    });
+                } catch (error) {
+                    reject(error);
+                }
+            });
+        };
+    }
+})(typeof window !== 'undefined' ? window : globalThis);
+
 /**
  * 画像要素から元のURLを解決
  * SiteAdapters を使用してサイト別の解決ロジックを適用

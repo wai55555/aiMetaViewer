@@ -469,6 +469,20 @@ class PersistentLRUCache {
                             configurable: true,
                         });
                     }
+                    if (cachedValue.stealthState) {
+                        Object.defineProperty(metadata, 'cacheEntryStealthState', {
+                            value: cachedValue.stealthState,
+                            enumerable: false,
+                            configurable: true,
+                        });
+                    }
+                    if (cachedValue.stealthSignature) {
+                        Object.defineProperty(metadata, 'cacheEntryStealthSignature', {
+                            value: cachedValue.stealthSignature,
+                            enumerable: false,
+                            configurable: true,
+                        });
+                    }
                 }
                 return metadata;
             }
@@ -517,7 +531,8 @@ class PersistentLRUCache {
             this.index.set(url, { t: Date.now(), s: size });
             this.totalBytes += size;
             const cacheValue = options.scannerVersion || options.parserVersion || options.videoParserVersion ||
-                options.parserState || typeof options.animatedWebp === 'boolean' || options.parserReason
+                options.parserState || typeof options.animatedWebp === 'boolean' || options.parserReason ||
+                options.stealthState || options.stealthSignature
                 ? {
                     [CACHE_ENTRY_MARKER]: true,
                     ...(options.scannerVersion ? { scannerVersion: options.scannerVersion } : {}),
@@ -526,6 +541,8 @@ class PersistentLRUCache {
                     ...(options.parserState ? { parserState: options.parserState } : {}),
                     ...(typeof options.animatedWebp === 'boolean' ? { animatedWebp: options.animatedWebp } : {}),
                     ...(options.parserReason ? { parserReason: options.parserReason } : {}),
+                    ...(options.stealthState ? { stealthState: options.stealthState } : {}),
+                    ...(options.stealthSignature ? { stealthSignature: options.stealthSignature } : {}),
                     metadata,
                 }
                 : metadata;
@@ -939,6 +956,10 @@ chrome.downloads.onChanged.addListener((delta) => {
 // JPEG、AVIF、WebP、Safetensorsは形式別head budgetを優先し、
 // PNGはこの上限を適用せずscannerの集約gateで同時性を制御する。
 const FULL_FETCH_SIZE_LIMIT = 2 * 1024 * 1024; // 2MiB
+// Level 2（強制フル取得）専用の非 PNG 全取得上限。通常経路の 2MiB とは別に、
+// 「通常の上限で見えていないだけ」を切り分けられる大きさにする。バッファを
+// 一括保持する経路なので、上限自体は残す。
+const FULL_FETCH_LEVEL2_SIZE_LIMIT = 64 * 1024 * 1024; // 64MiB
 // bodyなしResponseはarrayBuffer全量取得しかできないため、既知長のfallbackだけ許可する。
 const BODYLESS_PNG_FALLBACK_LIMIT = 16 * 1024 * 1024; // 16MiB
 const FILE_BODYLESS_FALLBACK_LIMIT = 16 * 1024 * 1024; // 16MiB
@@ -972,6 +993,11 @@ const PNG_FULL_STREAM_INFLIGHT_BUDGET_BYTES = 64 * 1024 * 1024;
 
 // Content-Range の total が不明なときに仮計上するサイズ。
 const PNG_FULL_STREAM_UNKNOWN_SIZE_CHARGE_BYTES = 32 * 1024 * 1024;
+
+// Level 2 の非 PNG 全取得は本体を丸ごと保持するため、PNG の stream gate と
+// 同じ考え方で同時保持量を予算内に収める（1 本ぶんを上限として直列化する）。
+const MAX_CONCURRENT_FULL_FETCH_BODIES = 1;
+const FULL_FETCH_BODY_INFLIGHT_BUDGET_BYTES = 64 * 1024 * 1024;
 
 // 全body stream の停滞タイムアウト。
 // 経過時間ではなく read pending 時間に適用する。40MB を 5MB/s で引くと
@@ -1455,6 +1481,8 @@ async function runGatedPngStreamScan({ charge, context, openStream }) {
                 signal: controller.signal,
                 debugAllDetections: context?.debugAllDetections === true,
                 forceStealth: context?.forceStealth === true,
+                salvage: context?.forceStealth === true || context?.debugForceFullFetch === true,
+                ...(level2PngScanLimits(context?.debugForceFullFetch === true) || {}),
             }
         );
         if (result && typeof result === 'object') {
@@ -1504,6 +1532,8 @@ async function runGatedPngBufferScan({ buffer, charge, context }) {
             signal: context?.signal ?? null,
             debugAllDetections: context?.debugAllDetections === true,
             forceStealth: context?.forceStealth === true,
+            salvage: context?.forceStealth === true || context?.debugForceFullFetch === true,
+            ...(level2PngScanLimits(context?.debugForceFullFetch === true) || {}),
         });
         if (context?.signal?.aborted) throw createAnalysisAbortError();
         return result;
@@ -1512,10 +1542,78 @@ async function runGatedPngBufferScan({ buffer, charge, context }) {
     }
 }
 
+/**
+ * Level 2 でだけ広げる PNG の走査範囲。通常経路は null（既定値のまま）。
+ * 入力は既に取得済みなので、追加の通信は発生しない。
+ * @param {boolean} fullFetch
+ * @returns {{maxTrailingBytes:number, maxExifChunkBytes:number}|null}
+ */
+function level2PngScanLimits(fullFetch) {
+    if (fullFetch !== true) return null;
+    return {
+        maxTrailingBytes: Number.MAX_SAFE_INTEGER,
+        maxExifChunkBytes: Number.MAX_SAFE_INTEGER,
+    };
+}
+
+/**
+ * 1 件の解析がゲートを握ってよい時間の上限。
+ *
+ * 応答が返らない要求が集約ゲートを握り続けると、後続の解析が一斉に滞留する。
+ * 時間で打ち切って「未確定」の応答を返し、呼び出し側が再試行できるようにする。
+ * 根拠: 1 回の Range 取得は 10 秒（RANGE_REQUEST_TIMEOUT_MS）、PNG の stream
+ * 停滞は 15 秒（PNG_STREAM_STALL_TIMEOUT_MS）で打ち切られる。1 枚の解析は
+ * 数回の取得で終わるため、正当な最長処理は 1 分程度。3 分は通常の遅延では
+ * 発火せず、content 側の見切り（4 分）より先に応答を返す値。
+ */
+const ANALYSIS_REQUEST_TIMEOUT_MS = 3 * 60 * 1000;
+
+/**
+ * 解析の実行時間に上限を設ける。時間になったら controller を abort し、
+ * 呼び出し側が「未確定（再試行可）」として扱える結果を返す。
+ * @param {AbortController} controller
+ * @param {number} timeoutMs
+ * @returns {{timedOut: () => boolean, clear: () => void, result: () => Object}}
+ */
+function createAnalysisTimeout(controller, timeoutMs) {
+    let timedOut = false;
+    const timer = setTimeout(() => {
+        timedOut = true;
+        try {
+            controller.abort();
+        } catch (error) {
+            // abort できなくても、呼び出し側は上限で抜ける。
+        }
+    }, timeoutMs);
+    return {
+        timedOut: () => timedOut,
+        clear: () => clearTimeout(timer),
+        result: () => ({
+            success: false,
+            analysisState: 'unresolved',
+            timedOut: true,
+            diagnostics: {
+                category: 'acquisition',
+                phase: 'background',
+                errorType: 'timeout',
+                retryable: true,
+            },
+        }),
+    };
+}
+
 // metadata head 取得のゲート。軽いので比較的広く取る。
 const metadataHeadGate = new ConcurrencyGate({
     name: 'metadata-head',
     maxConcurrent: MAX_CONCURRENT_METADATA_HEAD_FETCHES,
+});
+
+// Level 2 の非 PNG 全取得のゲート。本体を丸ごと保持するので、保持量が
+// 予算を超えないよう本数を絞る。
+const fullFetchBodyGate = new ConcurrencyGate({
+    name: 'full-fetch-body',
+    maxConcurrent: MAX_CONCURRENT_FULL_FETCH_BODIES,
+    budgetBytes: FULL_FETCH_BODY_INFLIGHT_BUDGET_BYTES,
 });
 
 // 全body stream のゲート。本数と in-flight byte 予算の両方を適用する。
@@ -1749,6 +1847,8 @@ function requestImageMetadata(imageUrl, { tabId = null, priority = ANALYSIS_PRIO
     inFlightAnalyses.set(imageUrl, entry);
     entry.promise = (async () => {
         let release = null;
+        let releaseFullFetchBody = null;
+        let analysisTimeout = null;
         try {
             release = await metadataHeadGate.acquire({
                 priority: () => entry.priority,
@@ -1756,7 +1856,29 @@ function requestImageMetadata(imageUrl, { tabId = null, priority = ANALYSIS_PRIO
                 order: entry.order,
                 signal: entry.signal,
             });
-            return applyMetadataDisplayGate(await handleFetchImageMetadata(imageUrl));
+            // 応答が返らない要求がゲートを握り続けないよう、実行時間に上限を置く。
+            analysisTimeout = createAnalysisTimeout(entry.controller, ANALYSIS_REQUEST_TIMEOUT_MS);
+            // Level 2 の非 PNG 全取得は本体を丸ごと保持する。合計の保持量が
+            // 予算を超えないよう、この経路だけ直列化する。
+            if (entry.debugForceFullFetch === true && !looksLikePngUrl(imageUrl)) {
+                releaseFullFetchBody = await fullFetchBodyGate.acquire({
+                    priority: () => entry.priority,
+                    tabId: entry.tabId,
+                    order: entry.order,
+                    signal: entry.signal,
+                    charge: fullFetchSizeLimit(true),
+                });
+            }
+            const rawResult = await handleFetchImageMetadata(imageUrl);
+            if (analysisTimeout.timedOut()) return analysisTimeout.result();
+            const gatedResult = applyMetadataDisplayGate(rawResult);
+            // Level 2（強制フル取得）で解析した結果は、通常の検知と区別できるよう
+            // 印を付ける（バッジの色分けに使う）。Level 2 はキャッシュを使わない
+            // ため、印が付く結果はすべて今回の取得で得たもの。
+            if (entry.debugForceFullFetch === true && gatedResult && typeof gatedResult === 'object') {
+                gatedResult.fullFetch = true;
+            }
+            return gatedResult;
         } catch (error) {
             debugLog('[AI Meta Viewer] Analysis rejected before completion:', {
                 url: imageUrl,
@@ -1765,6 +1887,8 @@ function requestImageMetadata(imageUrl, { tabId = null, priority = ANALYSIS_PRIO
             });
             return { success: false, error: error.message, aborted: error.name === 'AbortError' };
         } finally {
+            if (analysisTimeout) analysisTimeout.clear();
+            if (releaseFullFetchBody) releaseFullFetchBody();
             if (release) release();
             entry.settled = true;
             entry.activeRefs = 0;
@@ -1778,8 +1902,22 @@ function requestImageMetadata(imageUrl, { tabId = null, priority = ANALYSIS_PRIO
     return entry.promise;
 }
 
-function requestVideoMetadata(videoUrl, { tabId = null } = {}) {
-    const cacheUrl = `video-metadata-v2:${videoUrl}`;
+/**
+ * URL から PNG と分かるか。分からない場合もゲート対象側に倒す（安全側）。
+ * @param {string} imageUrl
+ * @returns {boolean}
+ */
+function looksLikePngUrl(imageUrl) {
+    try {
+        const pathname = new URL(imageUrl).pathname || '';
+        return /\.png$/i.test(pathname);
+    } catch (_) {
+        return /\.png(?:[?#]|$)/i.test(String(imageUrl || ''));
+    }
+}
+
+function requestVideoMetadata(videoUrl, { tabId = null, fullFetch = false } = {}) {
+    const cacheUrl = videoMetadataCacheUrl(videoUrl, fullFetch);
     const existing = inFlightVideoAnalyses.get(cacheUrl);
     if (existing && !existing.settled && !existing.signal?.aborted) {
         existing.activeRefs += 1;
@@ -1793,11 +1931,13 @@ function requestVideoMetadata(videoUrl, { tabId = null } = {}) {
         activeRefs: 1,
         settled: false,
         tabId,
+        fullFetch: fullFetch === true,
         promise: null,
     };
     inFlightVideoAnalyses.set(cacheUrl, entry);
     entry.promise = (async () => {
         let release = null;
+        let analysisTimeout = null;
         try {
             release = await metadataHeadGate.acquire({
                 priority: ANALYSIS_PRIORITY_VIEWPORT,
@@ -1805,7 +1945,17 @@ function requestVideoMetadata(videoUrl, { tabId = null } = {}) {
                 order: ANALYSIS_ORDER_LIFO,
                 signal: entry.signal,
             });
-            return await handleFetchVideoMetadata(videoUrl, entry.signal, cacheUrl);
+            // 画像経路と同じく、ゲートを握る時間に上限を置く。
+            analysisTimeout = createAnalysisTimeout(entry.controller, ANALYSIS_REQUEST_TIMEOUT_MS);
+            const result = await handleFetchVideoMetadata(videoUrl, entry.signal, cacheUrl, {
+                fullFetch: entry.fullFetch === true,
+            });
+            if (analysisTimeout.timedOut()) return analysisTimeout.result();
+            // 強制フル取得で得た結果であることを、画像経路と同じ印で示す。
+            if (entry.fullFetch === true && result && typeof result === 'object') {
+                result.fullFetch = true;
+            }
+            return result;
         } catch (error) {
             return {
                 success: false,
@@ -1818,6 +1968,7 @@ function requestVideoMetadata(videoUrl, { tabId = null } = {}) {
                 },
             };
         } finally {
+            if (analysisTimeout) analysisTimeout.clear();
             if (release) release();
             entry.settled = true;
             entry.activeRefs = 0;
@@ -1829,8 +1980,16 @@ function requestVideoMetadata(videoUrl, { tabId = null } = {}) {
     return entry.promise;
 }
 
-function cancelVideoMetadata(videoUrl) {
-    const entry = inFlightVideoAnalyses.get(`video-metadata-v2:${videoUrl}`);
+function videoMetadataCacheUrl(videoUrl, fullFetch) {
+    // Level 2 の結果は取得範囲も抑制の有無も違うため、通常取得と共有しない。
+    return `video-metadata-v2:${fullFetch === true ? 'full:' : ''}${videoUrl}`;
+}
+
+function cancelVideoMetadata(videoUrl, { fullFetch = false } = {}) {
+    // 開始時と同じモードのキーを先に見る（同じ URL でも Level 2 は別エントリ）。
+    const entry = inFlightVideoAnalyses.get(videoMetadataCacheUrl(videoUrl, fullFetch)) ||
+        inFlightVideoAnalyses.get(videoMetadataCacheUrl(videoUrl, false)) ||
+        inFlightVideoAnalyses.get(videoMetadataCacheUrl(videoUrl, true));
     if (!entry || entry.settled || entry.activeRefs <= 0) return false;
     entry.activeRefs -= 1;
     if (entry.activeRefs > 0 || !entry.controller) return false;
@@ -1885,6 +2044,9 @@ const METADATA_HEAD_BUDGET_ERROR_NAME = 'MetadataHeadBudgetError';
 const METADATA_JPEG_HEAD_BUDGET_BYTES = 256 * 1024;
 const METADATA_AVIF_HEAD_BUDGET_BYTES = 256 * 1024;
 const METADATA_WEBP_HEAD_BUDGET_BYTES = 64 * 1024;
+// WebP の EXIF/XMP 取り込み上限。ヘッド取得（先頭 64KiB）とは別で、scanner が
+// 保持してよいメタデータ量。workflow 入りの WebP を取りこぼさない大きさにする。
+const MAX_WEBP_METADATA_BYTES = 2 * 1024 * 1024;
 const MAX_WEBP_RIFF_SIZE_BYTES = 256 * 1024 * 1024;
 const MAX_WEBP_STREAM_SCAN_BYTES = 2 * 1024 * 1024;
 const MAX_WEBP_DEEP_SCAN_BYTES = MAX_WEBP_RIFF_SIZE_BYTES;
@@ -1993,6 +2155,25 @@ function applyMetadataDisplayGate(result) {
  *   cachedStateBeforeScan:(string|undefined), cache:(Object|null)}} options
  * @returns {Promise<boolean>} 書いたら true
  */
+/**
+ * 強制 stealth 走査で partial / undecodable だったときに、キャッシュへ残す
+ * メタデータを選ぶ。状態だけを覚えたい場面でも、既存の実メタデータ
+ * （parameters / workflow）を空で上書きしない。
+ * @param {Object|null} cachedBeforeScan - 走査前のキャッシュ内容
+ * @param {Object|null} scanMetadata - 今回の走査で読めた通常メタデータ
+ * @returns {Object}
+ */
+function preservedSalvageMetadata(cachedBeforeScan, scanMetadata) {
+    const fromCache = cachedBeforeScan && typeof cachedBeforeScan === 'object'
+        ? Object.entries(cachedBeforeScan)
+        : [];
+    if (fromCache.length > 0) return Object.fromEntries(fromCache);
+    const fromScan = scanMetadata && typeof scanMetadata === 'object'
+        ? Object.entries(scanMetadata)
+        : [];
+    return Object.fromEntries(fromScan);
+}
+
 async function cachePngNotFoundState(imageUrl, options = {}) {
     const { forcedStealthScan, stealthCandidate, cachedStateBeforeScan } = options;
     const cache = options.cache === undefined ? metadataCache : options.cache;
@@ -2109,13 +2290,58 @@ function mergeWebpStreamMetadata(metadata, result) {
     return merged;
 }
 
-function getMetadataHeadBudget(format) {
+/**
+ * 非 PNG の全取得上限。通常経路と Level 2 で切り替える。
+ * @param {boolean} fullFetch - Level 2（強制フル取得）か
+ * @returns {number}
+ */
+/**
+ * 動画メタデータ取得の範囲。Level 2（強制フル取得）のときだけ広げる。
+ * 通常時は従来の上限をそのまま返す（ベースライン不変）。
+ * @param {boolean} fullFetch
+ * @returns {{maxBytes:number, headBytes:number, maxReads:number,
+ *   maxTagBytes:number, maxBoxes:number, debugAllDetections:boolean}}
+ */
+function videoMetadataLimits(fullFetch) {
+    if (fullFetch !== true) {
+        return {
+            maxBytes: VIDEO_METADATA_MAX_BYTES,
+            headBytes: VIDEO_METADATA_HEAD_BYTES,
+            maxReads: WEBM_MAX_RANGE_READS,
+            maxTagBytes: WEBM_MAX_TAG_BYTES,
+            maxBoxes: 64,
+            debugAllDetections: false,
+        };
+    }
+    return {
+        maxBytes: VIDEO_METADATA_LEVEL2_MAX_BYTES,
+        headBytes: VIDEO_METADATA_LEVEL2_HEAD_BYTES,
+        maxReads: WEBM_LEVEL2_MAX_RANGE_READS,
+        maxTagBytes: WEBM_LEVEL2_MAX_TAG_BYTES,
+        maxBoxes: VIDEO_LEVEL2_MAX_BOXES,
+        debugAllDetections: true,
+    };
+}
+
+function fullFetchSizeLimit(fullFetch) {
+    return fullFetch === true ? FULL_FETCH_LEVEL2_SIZE_LIMIT : FULL_FETCH_SIZE_LIMIT;
+}
+
+/**
+ * 形式ごとの取得上限。Level 2 では JPEG／AVIF の head budget を外し、
+ * 取得済みバッファ全体をパーサへ渡す（パーサ側の仕様は変えない）。
+ * @param {string|null} format
+ * @param {{fullFetch?: boolean}} [options]
+ * @returns {number}
+ */
+function getMetadataHeadBudget(format, options = {}) {
+    const fullFetch = options.fullFetch === true;
     switch (format) {
-        case 'jpeg': return METADATA_JPEG_HEAD_BUDGET_BYTES;
-        case 'avif': return METADATA_AVIF_HEAD_BUDGET_BYTES;
+        case 'jpeg': return fullFetch ? FULL_FETCH_LEVEL2_SIZE_LIMIT : METADATA_JPEG_HEAD_BUDGET_BYTES;
+        case 'avif': return fullFetch ? FULL_FETCH_LEVEL2_SIZE_LIMIT : METADATA_AVIF_HEAD_BUDGET_BYTES;
         case 'webp': return METADATA_WEBP_HEAD_BUDGET_BYTES;
         case 'safetensors': return METADATA_SAFETENSORS_HEAD_BUDGET_BYTES;
-        default: return FULL_FETCH_SIZE_LIMIT;
+        default: return fullFetchSizeLimit(fullFetch);
     }
 }
 
@@ -2675,7 +2901,10 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
             sendResponse({ success: false, analysisState: 'failure', diagnostics: { category: 'message', phase: 'background', errorType: 'invalid-response' } });
             return false;
         }
-        requestVideoMetadata(request.videoUrl, { tabId: sender?.tab?.id ?? null })
+        requestVideoMetadata(request.videoUrl, {
+            tabId: sender?.tab?.id ?? null,
+            fullFetch: settings?.debugForceFullFetch === true,
+        })
             .then(sendResponse)
             .catch(() => sendResponse({
                 success: false,
@@ -2731,7 +2960,9 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
     }
 
     if (request.action === 'cancelVideoMetadata') {
-        const cancelled = cancelVideoMetadata(request.videoUrl);
+        const cancelled = cancelVideoMetadata(request.videoUrl, {
+            fullFetch: settings?.debugForceFullFetch === true,
+        });
         debugLog({
             category: 'cancelled',
             phase: 'background',
@@ -3191,7 +3422,7 @@ async function handleCivitaiZipDownload(images, context) {
  * @param {AbortSignal|null} signal
  * @param {string} cacheUrl
  */
-async function handleFetchVideoMetadata(videoUrl, signal, cacheUrl) {
+async function handleFetchVideoMetadata(videoUrl, signal, cacheUrl, options = {}) {
     if (typeof initializationState !== 'undefined' &&
         typeof INITIALIZATION_STATES !== 'undefined' &&
         initializationState === INITIALIZATION_STATES.FATAL) {
@@ -3219,6 +3450,14 @@ async function handleFetchVideoMetadata(videoUrl, signal, cacheUrl) {
     }
 
     debugLog({ category: 'acquisition', phase: 'background', event: 'request-start', urlId });
+    // Level 2 では画像経路と同じく取得範囲を広げ、検知抑制を外す。
+    const limits = videoMetadataLimits(options.fullFetch === true);
+    const parserOptions = extra => ({
+        maxBytesCap: limits.maxBytes,
+        maxTagBytesCap: limits.maxTagBytes,
+        debugAllDetections: limits.debugAllDetections,
+        ...extra,
+    });
     const isFile = parsedUrl.protocol === 'file:';
     let totalSize = null;
     let totalFetched = 0;
@@ -3240,7 +3479,7 @@ async function handleFetchVideoMetadata(videoUrl, signal, cacheUrl) {
     const fetchBytes = async (offset, length) => {
         if (aborted()) throw createAnalysisAbortError();
         if (!Number.isSafeInteger(offset) || !Number.isSafeInteger(length) || offset < 0 || length < 1) return null;
-        if (length > VIDEO_METADATA_MAX_BYTES) {
+        if (length > limits.maxBytes) {
             fetchBudgetBlocked = true;
             return null;
         }
@@ -3258,7 +3497,7 @@ async function handleFetchVideoMetadata(videoUrl, signal, cacheUrl) {
             // バリデータが無い CDN でも取得を続ける（total の不一致で改変は検出できる）。
             rangeIdentityUnavailable = true;
         }
-        if (totalFetched + length > VIDEO_METADATA_MAX_BYTES) {
+        if (totalFetched + length > limits.maxBytes) {
             fetchBudgetBlocked = true;
             return null;
         }
@@ -3348,7 +3587,7 @@ async function handleFetchVideoMetadata(videoUrl, signal, cacheUrl) {
             }
             // A server can ignore a later Range request after earlier 206 responses.
             // Count that full-body fallback against the bytes already fetched.
-            const remainingBytes = VIDEO_METADATA_MAX_BYTES - totalFetched;
+            const remainingBytes = limits.maxBytes - totalFetched;
             const body = await readVideoResponsePrefix(response, remainingBytes, controller.signal);
             if (controller.signal.aborted) throw createAnalysisAbortError();
             rangeIgnoredBody = body.bytes;
@@ -3426,16 +3665,16 @@ async function handleFetchVideoMetadata(videoUrl, signal, cacheUrl) {
             return { success: false, analysisState: 'failure', diagnostics: { category: 'parser', phase: 'background', errorType: 'import' } };
         }
 
-        const head = await fetchBytes(0, VIDEO_METADATA_HEAD_BYTES);
+        const head = await fetchBytes(0, limits.headBytes);
         const wholeResourceAvailable = rangeIgnoredComplete ||
             (!rangeIgnoredOverLimit && head && Number.isSafeInteger(totalSize) && head.length >= totalSize);
         if (!head || head.length < 4) {
             if (rangeIgnoredComplete && rangeIgnoredBody) {
                 const fullFormat = detectVideoContainer(rangeIgnoredBody);
-                return buildResult(extractVideoMetadata(rangeIgnoredBody, { format: fullFormat || undefined, inputComplete: true, totalSize }));
+                return buildResult(extractVideoMetadata(rangeIgnoredBody, parserOptions({ format: fullFormat || undefined, inputComplete: true, totalSize })));
             }
             if (wholeResourceAvailable && head) {
-                return buildResult(extractVideoMetadata(head, { inputComplete: true, totalSize }));
+                return buildResult(extractVideoMetadata(head, parserOptions({ inputComplete: true, totalSize })));
             }
             return buildResult({ parserState: rangeIgnoredOverLimit ? 'resource-limit' : 'unresolved', reason: 'head-unavailable' });
         }
@@ -3443,41 +3682,45 @@ async function handleFetchVideoMetadata(videoUrl, signal, cacheUrl) {
         if (!format) return buildResult({ parserState: wholeResourceAvailable ? 'unsupported-format' : 'unresolved', format: 'unknown' });
 
         if (rangeIgnoredComplete && rangeIgnoredBody) {
-            return buildResult(extractVideoMetadata(rangeIgnoredBody, {
+            return buildResult(extractVideoMetadata(rangeIgnoredBody, parserOptions({
                 format,
                 inputComplete: true,
                 totalSize: rangeIgnoredBody.length,
-            }));
+            })));
         }
 
         if (format === 'webm') {
             const result = await scanWebmVideoMetadata(fetchBytes, totalSize, {
-                maxBytes: VIDEO_METADATA_MAX_BYTES,
-                maxReads: WEBM_MAX_RANGE_READS,
-                maxTagBytes: WEBM_MAX_TAG_BYTES,
+                maxBytes: limits.maxBytes,
+                maxReads: limits.maxReads,
+                maxTagBytes: limits.maxTagBytes,
+                maxBytesCap: limits.maxBytes,
+                maxReadsCap: limits.maxReads,
+                maxTagBytesCap: limits.maxTagBytes,
+                debugAllDetections: limits.debugAllDetections,
             });
             return buildResult(result);
         }
 
         const headComplete = totalSize !== null && head.length >= totalSize;
-        let result = extractVideoMetadata(head, { format, inputComplete: headComplete, totalSize });
+        let result = extractVideoMetadata(head, parserOptions({ format, inputComplete: headComplete, totalSize }));
         if (result.parserState === 'resolved') return buildResult(result);
         if (headComplete && result.parserState === 'empty-confirmed') return buildResult(result);
 
         // If a moov atom begins in the head but exceeds it, fetch that atom exactly.
-        if (result.moovStart !== undefined && result.moovSize > 0 && result.moovSize > VIDEO_METADATA_MAX_BYTES - totalFetched) {
+        if (result.moovStart !== undefined && result.moovSize > 0 && result.moovSize > limits.maxBytes - totalFetched) {
             return buildResult({ parserState: 'resource-limit', reason: 'moov-byte-budget' });
         }
         if (result.moovStart !== undefined && result.moovSize > 0) {
             const moovBytes = await fetchBytes(result.moovStart, result.moovSize);
             if (moovBytes) {
-                const moovResult = extractVideoMetadata(moovBytes, {
+                const moovResult = extractVideoMetadata(moovBytes, parserOptions({
                     format,
                     startOffset: result.moovStart,
                     inputComplete: true,
                     totalSize,
                     atBoxBoundary: true,
-                });
+                }));
                 if (['resolved', 'empty-confirmed', 'resource-limit'].includes(moovResult.parserState)) return buildResult(moovResult);
                 result = moovResult;
             }
@@ -3485,7 +3728,7 @@ async function handleFetchVideoMetadata(videoUrl, signal, cacheUrl) {
 
         if (rangeIgnoredBody) {
             if (rangeIgnoredComplete) {
-                return buildResult(extractVideoMetadata(rangeIgnoredBody, { format, inputComplete: true, totalSize }));
+                return buildResult(extractVideoMetadata(rangeIgnoredBody, parserOptions({ format, inputComplete: true, totalSize })));
             }
             return buildResult({ parserState: 'unresolved', reason: rangeIgnoredOverLimit ? 'resource-limit' : 'head-incomplete' });
         }
@@ -3493,8 +3736,11 @@ async function handleFetchVideoMetadata(videoUrl, signal, cacheUrl) {
         if (Number.isSafeInteger(totalSize) && totalSize > 0 && Number.isSafeInteger(result.nextBoxOffset)) {
             const scanResult = await scanMp4VideoMetadata(fetchBytes, totalSize, {
                 startOffset: result.nextBoxOffset,
-                maxBytes: Math.max(0, VIDEO_METADATA_MAX_BYTES - totalFetched),
-                maxBoxes: 64,
+                maxBytes: Math.max(0, limits.maxBytes - totalFetched),
+                maxBoxes: limits.maxBoxes,
+                maxBytesCap: limits.maxBytes,
+                maxBoxesCap: limits.maxBoxes,
+                debugAllDetections: limits.debugAllDetections,
             });
             if (['resolved', 'empty-confirmed', 'resource-limit'].includes(scanResult.parserState)) return buildResult(scanResult);
             result = scanResult;
@@ -3607,7 +3853,10 @@ async function handleFetchImageMetadata(imageUrl) {
 
         if (cachedMetadata.cacheEntryState === STEALTH_CANDIDATE_STATE) {
             // 署名プローブの候補。通常メタデータは無い（来歴が同居していれば
-            // そのまま返す）が、表示は成立させる。
+            // そのまま返す）が、表示は成立させる。部分復号・復号不能の状態も
+            // 覚えていれば一緒に返す。
+            const candidateState = cachedMetadata.cacheEntryStealthState || undefined;
+            const candidateSignature = cachedMetadata.cacheEntryStealthSignature || undefined;
             return isFileScheme
                 ? {
                     analysisState: 'resolved',
@@ -3615,6 +3864,8 @@ async function handleFetchImageMetadata(imageUrl) {
                     metadata: cachedMetadata,
                     parserState: 'resolved',
                     stealthCandidate: true,
+                    ...(candidateState ? { stealthState: candidateState } : {}),
+                    ...(candidateSignature ? { stealthSignature: candidateSignature } : {}),
                     cached: true,
                 }
                 : {
@@ -3622,6 +3873,8 @@ async function handleFetchImageMetadata(imageUrl) {
                     metadata: cachedMetadata,
                     analysisState: 'resolved',
                     stealthCandidate: true,
+                    ...(candidateState ? { stealthState: candidateState } : {}),
+                    ...(candidateSignature ? { stealthSignature: candidateSignature } : {}),
                     cached: true,
                 };
         }
@@ -3903,7 +4156,9 @@ async function handleFetchImageMetadata(imageUrl) {
                 const bodylessPng = contentType.includes('image/png');
                 const bodylessLimit = allowBodylessFileFallback
                     ? FILE_BODYLESS_FALLBACK_LIMIT
-                    : bodylessPng ? BODYLESS_PNG_FALLBACK_LIMIT : FULL_FETCH_SIZE_LIMIT;
+                    : bodylessPng
+                        ? BODYLESS_PNG_FALLBACK_LIMIT
+                        : fullFetchSizeLimit(debugForceFullFetch);
                 if (!hasDeclaredLength || declaredLength > bodylessLimit) {
                     throw createMetadataSizeLimitError(
                         hasDeclaredLength ? declaredLength : bodylessLimit + 1,
@@ -3933,7 +4188,7 @@ async function handleFetchImageMetadata(imageUrl) {
                 const format = detectImageFormat(fullBuffer);
                 if (format === 'webp' && typeof createWebpMetadataStreamScanner === 'function') {
                     const scanner = createWebpMetadataStreamScanner({ skipAnimated: skipAnimatedWebp,
-                        maxMetadataBytes: METADATA_WEBP_HEAD_BUDGET_BYTES,
+                        maxMetadataBytes: MAX_WEBP_METADATA_BYTES,
                         maxContainerBytes: MAX_WEBP_RIFF_SIZE_BYTES,
                     });
                     scanner.push(new Uint8Array(fullBuffer, 0, Math.min(fullBuffer.byteLength, webpScanLimitBytes)));
@@ -3952,7 +4207,7 @@ async function handleFetchImageMetadata(imageUrl) {
                         totalFileSizeKnown: true,
                     };
                 }
-                const budget = getMetadataHeadBudget(format);
+                const budget = getMetadataHeadBudget(format, { fullFetch: debugForceFullFetch });
                 if (isBoundedMetadataFormat(format) && fullBuffer.byteLength > budget) {
                     const limited = fullBuffer.slice(0, budget);
                     const boundedMetadata = extractMetadata(limited, { skipAnimated: skipAnimatedWebp,
@@ -3967,8 +4222,9 @@ async function handleFetchImageMetadata(imageUrl) {
                     }
                     throw createMetadataHeadBudgetError(fullBuffer.byteLength, budget, format);
                 }
-                if (!format && fullBuffer.byteLength > FULL_FETCH_SIZE_LIMIT) {
-                    throw createMetadataSizeLimitError(fullBuffer.byteLength, FULL_FETCH_SIZE_LIMIT);
+                const unknownFormatLimit = fullFetchSizeLimit(debugForceFullFetch);
+                if (!format && fullBuffer.byteLength > unknownFormatLimit) {
+                    throw createMetadataSizeLimitError(fullBuffer.byteLength, unknownFormatLimit);
                 }
                 return { kind: 'buffer', buffer: fullBuffer };
             }
@@ -4103,7 +4359,7 @@ async function handleFetchImageMetadata(imageUrl) {
                     if (format === 'webp' && typeof createWebpMetadataStreamScanner === 'function') {
                         if (!webpScanner) {
                             webpScanner = createWebpMetadataStreamScanner({ skipAnimated: skipAnimatedWebp,
-                                maxMetadataBytes: METADATA_WEBP_HEAD_BUDGET_BYTES,
+                                maxMetadataBytes: MAX_WEBP_METADATA_BYTES,
                                 maxContainerBytes: MAX_WEBP_RIFF_SIZE_BYTES,
                             });
                             const priorBytes = materialize();
@@ -4124,7 +4380,7 @@ async function handleFetchImageMetadata(imageUrl) {
                             webpBytesScanned += scanLength;
                         }
                     }
-                    const budget = getMetadataHeadBudget(format);
+                    const budget = getMetadataHeadBudget(format, { fullFetch: debugForceFullFetch });
                     const remaining = budget - totalLength;
                     if (remaining <= 0 && format !== 'webp') {
                         await cancelReader();
@@ -4244,12 +4500,13 @@ async function handleFetchImageMetadata(imageUrl) {
                     format,
                     inputComplete: true,
                 });
+                const finalBudget = getMetadataHeadBudget(format, { fullFetch: debugForceFullFetch });
                 if (getMetadataState(finalMetadata) === 'unresolved' &&
-                    isBoundedMetadataFormat(format) && totalLength >= getMetadataHeadBudget(format)) {
-                    throw createMetadataHeadBudgetError(totalLength, getMetadataHeadBudget(format), format);
+                    isBoundedMetadataFormat(format) && totalLength >= finalBudget) {
+                    throw createMetadataHeadBudgetError(totalLength, finalBudget, format);
                 }
-            } else if (totalLength > FULL_FETCH_SIZE_LIMIT) {
-                throw createMetadataSizeLimitError(totalLength, FULL_FETCH_SIZE_LIMIT);
+            } else if (totalLength > fullFetchSizeLimit(debugForceFullFetch)) {
+                throw createMetadataSizeLimitError(totalLength, fullFetchSizeLimit(debugForceFullFetch));
             }
             assertReaderActive();
             return { kind: 'buffer', buffer };
@@ -4291,11 +4548,13 @@ async function handleFetchImageMetadata(imageUrl) {
                                 ? 'safetensors'
                                 : null;
             const localPngLimit = PNG_FULL_STREAM_INFLIGHT_BUDGET_BYTES;
+            // Level 2 では HTTP(S) 経路と同じ範囲まで読む（形式別 head budget を外す）。
+            const localLevel2Limit = fullFetchSizeLimit(debugForceFullFetch);
             const getLocalLimit = (format) => {
                 switch (format) {
                     case 'jpeg':
                     case 'avif':
-                        return METADATA_JPEG_HEAD_BUDGET_BYTES;
+                        return debugForceFullFetch ? localLevel2Limit : METADATA_JPEG_HEAD_BUDGET_BYTES;
                     case 'webp':
                         return MAX_WEBP_BODYLESS_BUFFER_BYTES;
                     case 'safetensors':
@@ -4305,20 +4564,20 @@ async function handleFetchImageMetadata(imageUrl) {
                     default:
                         // Bodyless応答は読み込み前にsignatureを調べられないため、
                         // 形式不明時は対応形式の最大上限まで検出用に読む。
-                        return METADATA_SAFETENSORS_HEAD_BUDGET_BYTES;
+                        return debugForceFullFetch ? localLevel2Limit : METADATA_SAFETENSORS_HEAD_BUDGET_BYTES;
                 }
             };
             const localHeadLimit = (format) => {
                 switch (format) {
                     case 'jpeg':
                     case 'avif':
-                        return METADATA_JPEG_HEAD_BUDGET_BYTES;
+                        return debugForceFullFetch ? localLevel2Limit : METADATA_JPEG_HEAD_BUDGET_BYTES;
                     case 'webp':
                         return METADATA_WEBP_HEAD_BUDGET_BYTES;
                     case 'safetensors':
                         return METADATA_SAFETENSORS_HEAD_BUDGET_BYTES;
                     default:
-                        return METADATA_SAFETENSORS_HEAD_BUDGET_BYTES;
+                        return debugForceFullFetch ? localLevel2Limit : METADATA_SAFETENSORS_HEAD_BUDGET_BYTES;
                 }
             };
 
@@ -4360,7 +4619,7 @@ async function handleFetchImageMetadata(imageUrl) {
                 }
                 if (format === 'webp' && typeof createWebpMetadataStreamScanner === 'function') {
                     const scanner = createWebpMetadataStreamScanner({ skipAnimated: skipAnimatedWebp,
-                        maxMetadataBytes: METADATA_WEBP_HEAD_BUDGET_BYTES,
+                        maxMetadataBytes: MAX_WEBP_METADATA_BYTES,
                         maxContainerBytes: MAX_WEBP_RIFF_SIZE_BYTES,
                     });
                     scanner.push(bytes.subarray(0, Math.min(bytes.byteLength, webpScanLimitBytes)));
@@ -4533,7 +4792,7 @@ async function handleFetchImageMetadata(imageUrl) {
                 };
                 if (!webpScanner) {
                     webpScanner = createWebpMetadataStreamScanner({ skipAnimated: skipAnimatedWebp,
-                        maxMetadataBytes: METADATA_WEBP_HEAD_BUDGET_BYTES,
+                        maxMetadataBytes: MAX_WEBP_METADATA_BYTES,
                         maxContainerBytes: MAX_WEBP_RIFF_SIZE_BYTES,
                     });
                     const priorPrefix = materialize(prefixChunks, prefixLength);
@@ -4617,7 +4876,9 @@ async function handleFetchImageMetadata(imageUrl) {
                         checkWebpDeclaredSize(prefix.subarray(0, prefixLength));
                         feedWebpScanner(chunk, copiedFromChunk);
                     }
-                    const storageLimit = format ? localHeadLimit(format) : METADATA_SAFETENSORS_HEAD_BUDGET_BYTES;
+                    const storageLimit = format
+                        ? localHeadLimit(format)
+                        : (debugForceFullFetch ? localLevel2Limit : METADATA_SAFETENSORS_HEAD_BUDGET_BYTES);
                     if (format === 'webp') {
                         appendHead(chunk, storageLimit);
                         if (!webpHeadFinalized && headLength >= METADATA_WEBP_HEAD_BUDGET_BYTES) {
@@ -5271,6 +5532,8 @@ async function handleFetchImageMetadata(imageUrl) {
                     signal: analysisSignal,
                     debugAllDetections,
                     forceStealth: requestContext?.forceStealth === true,
+                    salvage: requestContext?.forceStealth === true || debugForceFullFetch,
+                    ...(level2PngScanLimits(debugForceFullFetch) || {}),
                 });
             } else {
                 // partial headは後続断片へ接続せず、byte 0からのstreamだけを解析する。
@@ -5283,6 +5546,24 @@ async function handleFetchImageMetadata(imageUrl) {
                 scanResult.debug.forcedFullFetch = true;
             }
             const forcedStealthScan = requestContext?.forceStealth === true;
+            // 明示操作の走査で部分復号・復号不能になった場合、候補の状態として
+            // 覚えておく（バッジを格下げせず、次回も状態を出せるようにする）。
+            const salvagedState = scanResult.stealth && typeof scanResult.stealth === 'object'
+                ? scanResult.stealth.state
+                : null;
+            if (forcedStealthScan && (salvagedState === 'partial' || salvagedState === 'undecodable')) {
+                // 状態だけを覚えたいが、空のメタデータで上書きはしない。強制走査
+                // でも通常のメタデータ（parameters / workflow）はそのまま残し、
+                // 次回のモーダルで消えないようにする。
+                const preserved = preservedSalvageMetadata(cachedBeforeScan, scanResult.metadata);
+                await metadataCache.set(imageUrl, preserved, {
+                    scannerVersion: PNG_SCANNER_CACHE_VERSION,
+                    parserState: STEALTH_CANDIDATE_STATE,
+                    stealthState: salvagedState,
+                    stealthSignature: scanResult.stealth.signature,
+                    animatedWebp: false,
+                });
+            }
             // 追補5 A': 通常抽出で生成／workflow シグナルが得られなかった PNG に
             // 限り、既に取得済みのヘッドバイトだけで stealth 署名を確認する。
             // 追加の取得はせず、判定できなければ何もしない。
@@ -5380,6 +5661,11 @@ async function handleFetchImageMetadata(imageUrl) {
                             diagnostics: scanResult.diagnostics,
                         };
                     candidateResult.stealthCandidate = true;
+                    if (stealthProbe) {
+                        candidateResult.stealthSignature = stealthProbe.signature;
+                        candidateResult.stealthMode = stealthProbe.mode;
+                        candidateResult.stealthCompressed = stealthProbe.compressed === true;
+                    }
                     return candidateResult;
                 }
                 // IENDまで到達したnot-foundだけを、版数付きnegative cacheへ保存する。
@@ -5545,9 +5831,10 @@ async function handleFetchImageMetadata(imageUrl) {
                     const requestedRetryEnd = Number.isSafeInteger(metadata.suggestedSize) && metadata.suggestedSize > 0
                         ? metadata.suggestedSize
                         : 131072;
+                    const retryBudget = getMetadataHeadBudget(detectedFormat, { fullFetch: debugForceFullFetch });
                     const maxRetryEnd = isBoundedMetadataFormat(detectedFormat)
-                        ? getMetadataHeadBudget(detectedFormat) - 1
-                        : FULL_FETCH_SIZE_LIMIT - 1;
+                        ? retryBudget - 1
+                        : fullFetchSizeLimit(debugForceFullFetch) - 1;
                     const retrySize = Math.min(Math.max(0, requestedRetryEnd), maxRetryEnd);
                     debugLog(`[AI Meta Viewer] ⚠ Metadata is incomplete. Retrying with larger range: 0-${retrySize}`);
 
@@ -5606,7 +5893,9 @@ async function handleFetchImageMetadata(imageUrl) {
                                 });
                                 const retryState = getMetadataState(nextMetadata);
                                 const budgetReached = isBoundedMetadataFormat(detectedFormat) &&
-                                    newBuffer.byteLength >= getMetadataHeadBudget(detectedFormat);
+                                    newBuffer.byteLength >= getMetadataHeadBudget(detectedFormat, {
+                                        fullFetch: debugForceFullFetch,
+                                    });
                                 if (retryState === 'unresolved' && !budgetReached &&
                                     !fullFetchFallbackAttempted) {
                                     debugLog('[AI Meta Viewer] ⚠ Still incomplete. Falling back to safe full fetch.');
@@ -5859,8 +6148,25 @@ async function handleFetchImageMetadata(imageUrl) {
         debugLog('[AI Meta Viewer] handleFetchImageMetadata error:', error.message);
         const result = { success: false, error: error.message };
         if (Array.isArray(error.diagnostics)) result.diagnostics = error.diagnostics;
+        if (debugForceFullFetch) {
+            const limited = level2LimitReason(error);
+            if (limited) result.debug = { enabled: true, carriers: [], limited };
+        }
         return result;
     }
+}
+
+/**
+ * Level 2 で上限に当たった失敗を、理由つきで記録するための名前。
+ * @param {Error} error
+ * @returns {string} 理由。上限以外は空文字
+ */
+function level2LimitReason(error) {
+    const name = error && typeof error.name === 'string' ? error.name : '';
+    if (name === METADATA_SIZE_LIMIT_ERROR_NAME) return 'level2-size-limit';
+    if (name === METADATA_HEAD_BUDGET_ERROR_NAME) return 'level2-head-budget';
+    if (name === 'MetadataResourceLimitError') return 'level2-resource-limit';
+    return '';
 }
 
 // Service Worker起動時にライブラリを読み込む

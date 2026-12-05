@@ -3,13 +3,34 @@
  * all offsets are relative to the original media resource unless noted.
  */
 
-const VIDEO_METADATA_MAX_BYTES = 2 * 1024 * 1024;
+// 動画メタデータの取得上限。ComfyUI の workflow は COMMENT/PROMPT タグに
+// 数 MiB で入ることがあるため、タグ 1 本と合計の両方に余裕を持たせる。
+const VIDEO_METADATA_MAX_BYTES = 8 * 1024 * 1024;
 const VIDEO_METADATA_HEAD_BYTES = 256 * 1024;
 const WEBM_MAX_RANGE_READS = 64;
-const WEBM_MAX_TAG_BYTES = 256 * 1024;
+const WEBM_MAX_TAG_BYTES = 4 * 1024 * 1024;
+// Level 2（強制フル取得）でだけ広げる上限。通常時は上の値のまま。
+const VIDEO_METADATA_LEVEL2_MAX_BYTES = 64 * 1024 * 1024;
+const VIDEO_METADATA_LEVEL2_HEAD_BYTES = 2 * 1024 * 1024;
+const WEBM_LEVEL2_MAX_TAG_BYTES = 32 * 1024 * 1024;
+const WEBM_LEVEL2_MAX_RANGE_READS = 256;
+const VIDEO_LEVEL2_MAX_BOXES = 256;
 const VIDEO_MAX_BOXES = 20000;
 const WEBM_MAX_ELEMENTS = 50000;
 const WEBM_MAX_DEPTH = 16;
+
+/**
+ * 走査に使える上限を決める。`maxBytesCap` などは Level 2 だけが渡し、
+ * 未指定なら従来の上限（＝通常経路のベースライン）に固定する。
+ * @param {number} requested
+ * @param {number} fallback
+ * @param {number} hardLimit
+ * @returns {number}
+ */
+function videoBudgetCap(requested, fallback, hardLimit) {
+    if (!Number.isSafeInteger(requested) || requested <= 0) return fallback;
+    return Math.max(0, Math.min(requested, hardLimit));
+}
 
 function videoBytes(input) {
     if (input instanceof Uint8Array) return input;
@@ -392,8 +413,11 @@ function videoEmptyStateAfterGate(complete, reason) {
  * @param {Object} metadata
  * @returns {boolean} 中身を捨てた場合 true
  */
-function finalizeVideoMetadata(metadata) {
+function finalizeVideoMetadata(metadata, options = {}) {
     dedupeWebmTags(metadata);
+    // 強制取得（Level 2）では検知抑制を外す。来歴だけの動画も、通常時に
+    // 抑止される中身をそのまま返す（表示の可否はバッジ側が決める）。
+    if (options?.debugAllDetections === true) return false;
     return dropEncoderOnlyVideoMetadata(metadata);
 }
 
@@ -557,7 +581,8 @@ function findMp4Moov(bytes, startOffset, totalSize, inputComplete, atBoxBoundary
 
 function extractMp4VideoMetadata(input, options = {}) {
     const bytes = videoBytes(input);
-    if (bytes.length > VIDEO_METADATA_MAX_BYTES) {
+    const maxBytes = videoBudgetCap(options.maxBytesCap, VIDEO_METADATA_MAX_BYTES, VIDEO_METADATA_LEVEL2_MAX_BYTES);
+    if (bytes.length > maxBytes) {
         return videoParserResult({}, 'resource-limit', { format: 'mp4', reason: 'byte-budget' });
     }
     const inputComplete = options.inputComplete === true;
@@ -588,7 +613,7 @@ function extractMp4VideoMetadata(input, options = {}) {
         return videoParserResult(metadata, 'unresolved', { format: 'mp4', reason: 'incomplete-moov' });
     }
     // エンコーダタグ（©too 等）だけなら生成情報ではないので空として扱う。
-    const suppressedMetadata = finalizeVideoMetadata(metadata) ? metadata.suppressedMetadata : null;
+    const suppressedMetadata = finalizeVideoMetadata(metadata, options) ? metadata.suppressedMetadata : null;
     if (Object.keys(metadata).length > 0) return videoParserResult(metadata, 'resolved', { format: 'mp4' });
     return videoParserResult({}, inputComplete ? 'empty-confirmed' : 'unresolved', {
         format: 'mp4',
@@ -597,10 +622,12 @@ function extractMp4VideoMetadata(input, options = {}) {
 }
 
 async function scanMp4VideoMetadata(readRange, totalSize, options = {}) {
-    const requestedBudget = Number.isSafeInteger(options.maxBytes) ? Math.max(0, options.maxBytes) : VIDEO_METADATA_MAX_BYTES;
-    const requestedBoxes = Number.isSafeInteger(options.maxBoxes) ? Math.max(0, options.maxBoxes) : 64;
-    const maxBytes = Math.min(requestedBudget, VIDEO_METADATA_MAX_BYTES);
-    const maxBoxes = Math.min(requestedBoxes, 64);
+    const byteLimit = videoBudgetCap(options.maxBytesCap, VIDEO_METADATA_MAX_BYTES, VIDEO_METADATA_LEVEL2_MAX_BYTES);
+    const boxLimit = videoBudgetCap(options.maxBoxesCap, VIDEO_MAX_BOXES, VIDEO_LEVEL2_MAX_BOXES);
+    const requestedBudget = Number.isSafeInteger(options.maxBytes) ? Math.max(0, options.maxBytes) : byteLimit;
+    const requestedBoxes = Number.isSafeInteger(options.maxBoxes) ? Math.max(0, options.maxBoxes) : Math.min(64, boxLimit);
+    const maxBytes = Math.min(requestedBudget, byteLimit);
+    const maxBoxes = Math.min(requestedBoxes, boxLimit);
     const startOffset = Number.isSafeInteger(options.startOffset) && options.startOffset >= 0 ? options.startOffset : 0;
     if (!Number.isSafeInteger(totalSize) || totalSize < startOffset) {
         return videoParserResult({}, 'unresolved', { format: 'mp4', reason: 'file-size-unknown' });
@@ -635,6 +662,8 @@ async function scanMp4VideoMetadata(readRange, totalSize, options = {}) {
                 totalSize,
                 inputComplete: true,
                 atBoxBoundary: true,
+                debugAllDetections: options.debugAllDetections === true,
+                maxBytesCap: byteLimit,
             });
         }
         offset = atom.end;
@@ -722,7 +751,8 @@ function flattenWebmTag(tag, prefix = '', output = []) {
 
 function parseWebmTagsElement(input, options = {}) {
     const bytes = videoBytes(input);
-    if (bytes.length > WEBM_MAX_TAG_BYTES) return videoParserResult({}, 'resource-limit', { format: 'webm', reason: 'tag-byte-budget' });
+    const maxTagBytes = videoBudgetCap(options.maxTagBytesCap, WEBM_MAX_TAG_BYTES, WEBM_LEVEL2_MAX_TAG_BYTES);
+    if (bytes.length > maxTagBytes) return videoParserResult({}, 'resource-limit', { format: 'webm', reason: 'tag-byte-budget' });
     const metadata = {};
     const tags = [];
     let offset = 0;
@@ -772,7 +802,11 @@ function parseWebmTagsElement(input, options = {}) {
     if (tags.length > 0) metadata['WebM Tags'] = tags;
     // ENCODER 等の来歴タグだけなら空として扱う（呼び出し側は resolved の結果だけを
     // マージし、empty-confirmed はスキップする）。
-    const suppressedMetadata = dropEncoderOnlyVideoMetadata(metadata) ? metadata.suppressedMetadata : null;
+    // ここでは統合前のタグを捨てるだけで、重複整理は外側の最終判定に任せる
+    // （名前付きフィールドへの昇格を早めると、呼び出し側のマージが値を失う）。
+    const suppressedMetadata = (options.debugAllDetections === true
+        ? false
+        : dropEncoderOnlyVideoMetadata(metadata)) ? metadata.suppressedMetadata : null;
     if (Object.keys(metadata).length > 0) return videoParserResult(metadata, 'resolved', { format: 'webm' });
     return videoParserResult({}, options.inputComplete === true ? 'empty-confirmed' : 'unresolved', {
         format: 'webm',
@@ -846,9 +880,12 @@ async function scanWebmVideoMetadata(readRange, totalSize, options = {}) {
     const boundedOption = (value, fallback, limit) => Number.isSafeInteger(value)
         ? Math.max(0, Math.min(value, limit))
         : fallback;
-    const maxBytes = boundedOption(options.maxBytes, VIDEO_METADATA_MAX_BYTES, VIDEO_METADATA_MAX_BYTES);
-    const maxReads = boundedOption(options.maxReads, WEBM_MAX_RANGE_READS, WEBM_MAX_RANGE_READS);
-    const maxTagBytes = boundedOption(options.maxTagBytes, WEBM_MAX_TAG_BYTES, maxBytes);
+    const byteLimit = videoBudgetCap(options.maxBytesCap, VIDEO_METADATA_MAX_BYTES, VIDEO_METADATA_LEVEL2_MAX_BYTES);
+    const readLimit = videoBudgetCap(options.maxReadsCap, WEBM_MAX_RANGE_READS, WEBM_LEVEL2_MAX_RANGE_READS);
+    const tagLimit = videoBudgetCap(options.maxTagBytesCap, WEBM_MAX_TAG_BYTES, WEBM_LEVEL2_MAX_TAG_BYTES);
+    const maxBytes = boundedOption(options.maxBytes, byteLimit, byteLimit);
+    const maxReads = boundedOption(options.maxReads, readLimit, readLimit);
+    const maxTagBytes = boundedOption(options.maxTagBytes, tagLimit, Math.min(tagLimit, maxBytes));
     if (maxBytes === 0 || maxReads === 0) {
         return videoParserResult({}, 'resource-limit', { format: 'webm', reason: 'range-budget' });
     }
@@ -926,7 +963,11 @@ async function scanWebmVideoMetadata(readRange, totalSize, options = {}) {
                     tagHeader.end <= maxTagBytes && tagHeader.end <= segmentEnd - tagOffset) {
                     const tagBytes = await readAt(tagOffset, tagHeader.end);
                     if (tagBytes) {
-                        const tagResult = parseWebmTagsElement(tagBytes, { inputComplete: true });
+                        const tagResult = parseWebmTagsElement(tagBytes, {
+            inputComplete: true,
+            debugAllDetections: options.debugAllDetections === true,
+            maxTagBytesCap: maxTagBytes,
+        });
                         if (tagResult.parserState === 'resolved') mergeWebmTagMetadata(collectedMetadata, tagResult);
                         else if (tagResult.parserState !== 'empty-confirmed') return tagResult;
                     }
@@ -953,7 +994,11 @@ async function scanWebmVideoMetadata(readRange, totalSize, options = {}) {
             }
             const tagBytes = await readAt(offset, header.end);
             if (!tagBytes) return videoParserResult({}, 'unresolved', { format: 'webm', reason: 'tag-unavailable' });
-            const tagResult = parseWebmTagsElement(tagBytes, { inputComplete: true });
+            const tagResult = parseWebmTagsElement(tagBytes, {
+            inputComplete: true,
+            debugAllDetections: options.debugAllDetections === true,
+            maxTagBytesCap: maxTagBytes,
+        });
             if (tagResult.parserState === 'resolved') {
                 mergeWebmTagMetadata(collectedMetadata, tagResult);
             } else if (tagResult.parserState === 'empty-confirmed') {
@@ -977,7 +1022,7 @@ async function scanWebmVideoMetadata(readRange, totalSize, options = {}) {
         offset = next; // skip Cluster payloads using their validated EBML size
     }
     if (Object.keys(collectedMetadata).length > 0) {
-        if (!finalizeVideoMetadata(collectedMetadata)) {
+        if (!finalizeVideoMetadata(collectedMetadata, options)) {
             return videoParserResult(collectedMetadata, 'resolved', { format: 'webm' });
         }
         suppressedMetadata = collectedMetadata.suppressedMetadata || null;
@@ -997,7 +1042,9 @@ async function scanWebmVideoMetadata(readRange, totalSize, options = {}) {
 function extractWebmVideoMetadata(input, options = {}) {
     const bytes = videoBytes(input);
     const inputComplete = options.inputComplete === true;
-    if (bytes.length > VIDEO_METADATA_MAX_BYTES) return videoParserResult({}, 'resource-limit', { format: 'webm', reason: 'byte-budget' });
+    const maxBytes = videoBudgetCap(options.maxBytesCap, VIDEO_METADATA_MAX_BYTES, VIDEO_METADATA_LEVEL2_MAX_BYTES);
+    const maxTagBytes = videoBudgetCap(options.maxTagBytesCap, WEBM_MAX_TAG_BYTES, WEBM_LEVEL2_MAX_TAG_BYTES);
+    if (bytes.length > maxBytes) return videoParserResult({}, 'resource-limit', { format: 'webm', reason: 'byte-budget' });
     let offset = 0;
     let segmentFound = false;
     let elementsVisited = 0;
@@ -1011,8 +1058,12 @@ function extractWebmVideoMetadata(input, options = {}) {
             if (child.state === 'unknown-size') return videoParserResult({}, 'unresolved', { format: 'webm', reason: 'unknown-segment-child-size' });
             if (child.state !== 'complete') return videoParserResult({}, 'unresolved', { format: 'webm', reason: 'truncated-segment-child' });
             if (child.id === 0x1254C367) {
-                if (child.size > WEBM_MAX_TAG_BYTES) return videoParserResult({}, 'resource-limit', { format: 'webm', reason: 'tag-byte-budget' });
-                const tagsResult = parseWebmTagsElement(bytes.subarray(child.offset, child.end), { inputComplete: true });
+                if (child.size > maxTagBytes) return videoParserResult({}, 'resource-limit', { format: 'webm', reason: 'tag-byte-budget' });
+                const tagsResult = parseWebmTagsElement(bytes.subarray(child.offset, child.end), {
+                    inputComplete: true,
+                    debugAllDetections: options.debugAllDetections === true,
+                    maxTagBytesCap: maxTagBytes,
+                });
                 if (tagsResult.parserState === 'resolved') {
                     mergeWebmTagMetadata(collectedMetadata, tagsResult);
                 } else if (tagsResult.parserState === 'empty-confirmed') {
@@ -1028,7 +1079,7 @@ function extractWebmVideoMetadata(input, options = {}) {
             childOffset = child.end;
         }
         if (Object.keys(collectedMetadata).length === 0) return null;
-        if (!finalizeVideoMetadata(collectedMetadata)) {
+        if (!finalizeVideoMetadata(collectedMetadata, options)) {
             return videoParserResult(collectedMetadata, 'resolved', { format: 'webm' });
         }
         // 来歴のみ。区間は最後まで読めているので、入力が完全なら「なし確定」。

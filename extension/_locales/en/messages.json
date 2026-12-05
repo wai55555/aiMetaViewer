@@ -30,13 +30,13 @@
     "message": "Show Analyzing Badge"
   },
   "descShowAnalyzingBadge": {
-    "message": "Display \"Analyzing...\" badge while checking metadata (Pixiv only)"
+    "message": "Display \"Analyzing...\" badge while checking metadata (Pixiv, local files, and sites where the extension resolves the original)"
   },
   "labelAnalyzeEverywhere": {
     "message": "Show Analyzing Badge Everywhere"
   },
   "descAnalyzeEverywhere": {
-    "message": "Display \"Analyzing...\" badge on all sites (Default: Pixiv & Local only)"
+    "message": "Display \"Analyzing...\" badge on every site, including pages where the extension does not resolve an original (Default: Pixiv, local files and adapter targets only)"
   },
   "sectionScanner": {
     "message": "Extension Button"
@@ -129,7 +129,7 @@
       "message": "Force Full Fetch (Level 2)"
   },
   "descDebugForceFullFetch": {
-      "message": "Skip the initial Range request and acquire from byte 0. Includes Level 1 full-detection debug. This is heavier than normal: every analysed image is downloaded in full (no Range, no cache reuse) and the full-body PNG gate throttles how many run at once, so pages with many large images get noticeably slower."
+      "message": "Skip the initial Range request and acquire from byte 0. Includes Level 1 full-detection debug. This is heavier than normal: every analysed image is downloaded in full (no Range, no cache reuse) and the full-body PNG gate throttles how many run at once, so pages with many large images get noticeably slower. Badges for images fetched in this mode use a different background colour so they can be told apart from normal detections."
   },
   "btnSave": {
     "message": "💾 Save"
