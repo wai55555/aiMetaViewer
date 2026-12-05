@@ -386,7 +386,7 @@ test('a record decoded from stealth is marked as such in the modal', () => {
 
 test('the modal header carries a stealth marker only for stealth records', () => {
     assert.match(uiSource, /class="?ai-meta-stealth-chip"?|className = 'ai-meta-stealth-chip'/);
-    assert.match(uiSource, /const stealthKeyForTitle = stealthInterpretedKey\(metadata\);/);
+    assert.match(uiSource, /const stealthKeyForTitle = displayPlan && displayPlan\.origin !== 'real' \? displayPlan\.key : '';/);
     assert.match(uiSource, /chip\.title = `Decoded from the PNG pixel LSBs \(\$\{stealthKeyForTitle\}\)`;/);
     const css = fs.readFileSync(path.join(REPO, 'extension/ui.css'), 'utf8');
     assert.match(css, /\.ai-meta-stealth-chip \{/);
@@ -395,8 +395,8 @@ test('the modal header carries a stealth marker only for stealth records', () =>
 test('the stealth marker follows the source the modal actually displays', () => {
     const ui = loadUi();
     const marked = metadata => ui.buildSections(metadata).some(section => section.id === 'stealthOrigin');
-    // 見出しのチップも同じ判定を使う（同じ担体名で出る）。
-    assert.match(uiSource, /const stealthKeyForTitle = stealthInterpretedKey\(metadata\);/);
+    // 見出しのチップも同じ決定（displayPlan）だけを見る。
+    assert.match(uiSource, /const stealthKeyForTitle = displayPlan && displayPlan\.origin !== 'real' \? displayPlan\.key : '';/);
 
     // 記録形の JSON でも、Comment／Description が表示に使われるなら Stealth 由来ではない。
     assert.equal(marked({ Comment: NOVELAI, 'Stealth PNG Info (Alpha)': NOVELAI }), false);
@@ -550,8 +550,48 @@ test('graph carriers are weighed in the order the modal reads them', () => {
     const setPrompt = { workflow: workflowGraph, 'Stealth PNG Info (Alpha)': STEALTH_CHUNK_SET({ prompt: apiGraph, Software: 'NovelAI' }) };
     assert.equal(marked(setPrompt), true);
 
-    // 集合だけがグラフを持つ場合も従来どおり。
-    assert.equal(marked({ 'Stealth PNG Info (Alpha)': STEALTH_CHUNK_SET({ workflow: workflowGraph }) }), true);
+    // 集合だけがグラフを持つ場合も従来どおり（プロンプトを持つグラフ）。
+    assert.equal(marked({ 'Stealth PNG Info (Alpha)': STEALTH_CHUNK_SET({ workflow: apiGraph }) }), true);
     // 実チャンクだけがグラフを持ち、集合が記録を持たない場合は展開されない（従来どおり）。
     assert.equal(marked({ prompt: apiGraph, 'Stealth PNG Info (Alpha)': STEALTH_CHUNK_SET({ Software: 'NovelAI' }) }), false);
+});
+
+test('the marker follows the graph carrier the summary actually picked', () => {
+    const ui = loadUi();
+    const marked = metadata => ui.buildSections(metadata).some(section => section.id === 'stealthOrigin');
+    const singleSide = JSON.stringify({
+        '1': { class_type: 'CLIPTextEncode', inputs: { text: 'single positive' } },
+        '2': { class_type: 'KSampler', inputs: { seed: 1, steps: 20, cfg: 7, positive: ['1', 0] } },
+        '3': { class_type: 'SaveImage', inputs: { images: ['2', 0] } },
+    });
+    const pair = JSON.stringify({
+        '10': { class_type: 'CLIPTextEncode', inputs: { text: 'set positive' } },
+        '11': { class_type: 'CLIPTextEncode', inputs: { text: 'set negative' } },
+        '12': { class_type: 'KSampler', inputs: { seed: 1, positive: ['10', 0], negative: ['11', 0] } },
+    });
+
+    // 先順位の実 prompt は片側だけ。ペアを持つ集合側の workflow が表示を担う。
+    const metadata = { prompt: singleSide, 'Stealth PNG Info (Alpha)': STEALTH_CHUNK_SET({ workflow: pair, Software: 'NovelAI' }) };
+    assert.equal(marked(metadata), true);
+    const positive = ui.buildSections(metadata).find(section => section.id === 'comfySummaryPositive');
+    assert.equal(positive.children[0].text, 'set positive');
+
+    // 逆に、実 prompt がペアを持てばそちらが表示を担い、印は出さない。
+    const realPair = { prompt: pair, 'Stealth PNG Info (Alpha)': STEALTH_CHUNK_SET({ workflow: singleSide, Software: 'NovelAI' }) };
+    assert.equal(marked(realPair), false);
+    assert.equal(ui.buildSections(realPair).find(section => section.id === 'comfySummaryPositive').children[0].text, 'set positive');
+});
+
+test('the marker decision does not re-analyse graphs on ordinary images', () => {
+    const ui = loadUi();
+    let summarizeCalls = 0;
+    const original = ComfyUIParser.summarize;
+    const spyContext = { window: { ComfyUIParser, MetadataClassifier }, console };
+    spyContext.window.ComfyUIParser = { ...ComfyUIParser, summarize: (...args) => { summarizeCalls += 1; return original(...args); } };
+    vm.runInNewContext(uiSource, spyContext);
+    const spied = spyContext.window;
+    // Stealth の無い通常画像（A1111 と来歴のみ）ではグラフ解析を呼ばない。
+    spied.buildSections({ parameters: 'a fox\nSteps: 20, Sampler: Euler a' });
+    spied.buildSections({ Software: 'ezgif.com', Comment: 'edited' });
+    assert.equal(summarizeCalls, 0);
 });

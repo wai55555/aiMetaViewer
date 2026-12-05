@@ -1899,6 +1899,8 @@
             platform: null,
             // Which record supplied the prompts: 'graph' | 'container' | 'record' | 'parameters' | 'none'
             primary: 'none',
+            // 表示に使った担体のキー（'prompt' | 'workflow' | 'parameters' | 'Comment' ...）。
+            primaryCarrier: '',
         };
         const entrySeen = Object.fromEntries(
             ['positive', 'negative', 'unconnected', 'unattributed', 'models', 'loras'].map(key => [key, new Set()])
@@ -1920,20 +1922,21 @@
         //（REQ-C1）。外側の Software 等の値は判定に影響させない。
         // `parameters` は最後に回す（担体の形が graph でも、生成記録としての
         // 優先は A: グラフ → B: 記録 → C: parameters の順）。
+        // 担体キーも持たせる（表示に使った担体を呼び出し側が知れるようにする）。
         const graphSources = [
-            ['API Prompt', source.prompt],
-            ['Workflow', source.workflow],
-            ['Generation Data', source.generation_data],
-            ['Extra Metadata', source.extraMetadata],
-            ['Parameters', looksStructured(source.parameters) ? source.parameters : null],
+            ['API Prompt', source.prompt, 'prompt'],
+            ['Workflow', source.workflow, 'workflow'],
+            ['Generation Data', source.generation_data, 'generation_data'],
+            ['Extra Metadata', source.extraMetadata, 'extraMetadata'],
+            ['Parameters', looksStructured(source.parameters) ? source.parameters : null, 'parameters'],
         ];
         const graphs = [];
-        for (const [label, value] of graphSources) {
+        for (const [label, value, carrier] of graphSources) {
             if (value == null || value === '') continue;
             const graphSummary = analyzeGraph(parseJson(value) || value, label);
             if (!graphSummary) continue;
             if (graphSummary.limited) summary.limited = true;
-            graphs.push({ label, summary: graphSummary });
+            graphs.push({ label, carrier, summary: graphSummary });
         }
 
         // (B) プラットフォーム記録（形で判定する。REQ-C3）。
@@ -1977,6 +1980,8 @@
         if (graphPrimary) {
             // (A) サンプラーに接続されたグラフが正。正／負は同一の記録から取る。
             summary.primary = 'graph';
+            // どの担体のグラフを表示に使ったか（担体キー）。
+            summary.primaryCarrier = graphPrimary.carrier || '';
             appendEntries(summary.positive, entrySeen.positive, graphPrimary.summary.positive);
             appendEntries(summary.negative, entrySeen.negative, graphPrimary.summary.negative);
         } else if (recordPrimary) {
@@ -1997,13 +2002,16 @@
                 label: recordPrimary.label,
                 reason: 'graph-prompts-unresolved',
             };
+            summary.primaryCarrier = recordPrimary.label || '';
         } else if (containerText || containerNegative) {
             summary.primary = 'container';
+            summary.primaryCarrier = containerText ? 'prompt' : 'negative_prompt';
             if (containerText) appendEntries(summary.positive, entrySeen.positive, [{ label: 'Prompt', text: containerText }]);
             if (containerNegative) appendEntries(summary.negative, entrySeen.negative, [{ label: 'Negative Prompt', text: containerNegative }]);
         } else if (a1111) {
             // (C) A1111 parameters。由来を明示する。
             summary.primary = 'parameters';
+            summary.primaryCarrier = 'parameters';
             summary.fallback = {
                 source: 'parameters',
                 format: 'a1111',

@@ -199,111 +199,6 @@ function stealthPayloadEntry(metadata) {
 }
 
 /**
- * 表示中のセクションが Stealth の本文から組まれた場合、その担体名を返す。
- * 解釈できない本文（生テキスト表示）や、`parameters` が本物の記録を持つ場合は
- * 空を返す（表示の出所が Stealth ではないため）。
- * @param {Object|null} metadata
- * @returns {string}
- */
-function stealthInterpretedKey(metadata) {
-    const chunkSet = stealthChunkSet(metadata);
-    if (chunkSet) {
-        const entry = stealthPayloadEntry(metadata);
-        if (!entry) return '';
-        // 集合が上書きしない実チャンクが表示を担うなら、Stealth 由来ではない。
-        return realChunksOutrankChunkSet(metadata, chunkSet) ? '' : entry.key;
-    }
-    const source = metadata && typeof metadata === 'object' ? metadata : {};
-    const existing = typeof source.parameters === 'string' ? source.parameters.trim() : '';
-    if (existing) return '';
-    const entry = stealthPayloadEntry(source);
-    if (!entry) return '';
-    return isStealthDisplaySource(source, entry.text) ? entry.key : '';
-}
-
-/**
- * グラフ担体のうち、表示に使われるものをどちらが持つか。
- *
- * 表示側（`summarize`）は prompt → workflow → generation_data →
- * extraMetadata → parameters の順に担体を集め、最初のものを主担体にする。
- * ここでも同じ順序で最初に在る担体を見て、集合側か実チャンク側かを返す。
- * @param {Object} source - 元のメタデータ（実チャンク）
- * @param {Object} set - 展開した集合
- * @returns {'set'|'real'|''}
- */
-function graphCarrierOrigin(source, set) {
-    const order = ['prompt', 'workflow', 'generation_data', 'extraMetadata', 'parameters'];
-    for (const key of order) {
-        const isGraph = value => looksLikeGraphPayload(value);
-        const setHas = isGraph(set[key]);
-        if (setHas) return 'set';
-        if (isGraph(source[key])) return 'real';
-    }
-    return '';
-}
-
-/**
- * チャンク集合を展開しても、実チャンクの担体が表示に使われるか。
- *
- * 集合は実チャンクを上書きするが、集合に無い担体（本物の `parameters` や
- * グラフ）は展開後もそのまま残り、既存の経路はそちらを先に読む。その場合は
- * 表示がテキストチャンク由来になるため、Stealth の印を出さない。
- * @param {Object} metadata
- * @param {Object} chunkSet
- * @returns {boolean}
- */
-function realChunksOutrankChunkSet(metadata, chunkSet) {
-    const source = metadata && typeof metadata === 'object' ? metadata : {};
-    const set = chunkSet && typeof chunkSet === 'object' ? chunkSet : {};
-    const hasValue = value => value != null && value !== '';
-
-    // グラフ担体は表示側と同じ順（prompt → workflow → generation_data →
-    // extraMetadata → parameters）で、先に在る担体が表示を担う。
-    const graphOrigin = graphCarrierOrigin(source, set);
-    if (graphOrigin === 'set') return false;
-    if (graphOrigin === 'real') return true;
-
-    // `parameters` は A1111 の担体として読まれる。集合が持てば集合、無ければ実チャンク。
-    if (hasValue(set.parameters)) return false;
-    if (hasValue(source.parameters)) return true;
-
-    // NovelAI／記述の経路。正文の優先は actual_prompts → Description → v4 caption で、
-    // この順で「どちらの担体が表示を担うか」を決める。
-    const mergedComment = hasValue(set.Comment) ? set.Comment : source.Comment;
-    const actualPrompts = novelAiActualPrompts(parseCommentObject(mergedComment));
-    if (actualPrompts.positive) {
-        // actual_prompts を持つ Comment が正文を決める。
-        return !hasValue(set.Comment);
-    }
-    if (hasValue(set.Description)) return false;
-    if (hasValue(source.Description)) return true;
-    if (hasValue(mergedComment)) return !hasValue(set.Comment);
-    return false;
-}
-
-/**
- * 表示されるセクションが Stealth の本文から組まれるか。
- *
- * 担体の優先順を実際の経路に合わせて判定する。A1111 本文（非 JSON）は
- * `parameters` 担体として最初に読まれ、グラフは ComfyUI 経路へ回るので
- * Stealth 由来になる。一方、記録形の JSON は NovelAI／記述の経路に入り、
- * そこでは `Comment` が `parameters` より、正文が `Description` より優先される
- * ため、それらがある画像では表示はテキストチャンク由来になる。
- * @param {Object} source
- * @param {string} payload
- * @returns {boolean}
- */
-function isStealthDisplaySource(source, payload) {
-    if (!isInterpretableStealthPayload(payload)) return false;
-    const structured = /^[{[]/.test(String(payload).trim());
-    if (!structured) return true;
-    if (looksLikeGraphPayload(payload)) return true;
-    const hasChunkCarrier = (typeof source.Comment === 'string' && source.Comment.trim() !== '') ||
-        (typeof source.Description === 'string' && source.Description.trim() !== '');
-    return !hasChunkCarrier;
-}
-
-/**
  * Stealth ペイロードがテキストチャンク集合（値がすべて文字列の JSON
  * オブジェクト）なら、1 段だけ展開して返す。
  *
@@ -403,17 +298,42 @@ function isInterpretableStealthPayload(text) {
     return /^[{[]/.test(value);
 }
 
+/**
+ * チャンク集合を展開したとき、帰属を読む対象を選ぶ。
+ *
+ * 帰属（モーダル見出しの生成元）は表示の担体に合わせる必要があるため、
+ * 表示側の担体順（グラフ → `parameters` → 正文）で「どちら側の担体が使われるか」
+ * を決めてから読む。印の判定には使わない（印は表示の plan だけで決める）。
+ * @param {Object} metadata
+ * @param {Object} chunkSet
+ * @returns {Object}
+ */
+function chunkSetAttributionSource(metadata, chunkSet) {
+    const source = metadata && typeof metadata === 'object' ? metadata : {};
+    const set = chunkSet && typeof chunkSet === 'object' ? chunkSet : {};
+    const hasValue = value => value != null && value !== '';
+    const merged = { ...source, ...set };
+    for (const key of ['prompt', 'workflow', 'generation_data', 'extraMetadata', 'parameters']) {
+        if (looksLikeGraphPayload(set[key])) return merged;
+        if (looksLikeGraphPayload(source[key])) return { ...source };
+    }
+    if (hasValue(set.parameters)) return merged;
+    if (hasValue(source.parameters)) return { ...source };
+    const mergedComment = hasValue(set.Comment) ? set.Comment : source.Comment;
+    const actualPrompts = novelAiActualPrompts(parseCommentObject(mergedComment));
+    if (actualPrompts.positive) return hasValue(set.Comment) ? merged : { ...source };
+    if (hasValue(set.Description)) return merged;
+    if (hasValue(source.Description)) return { ...source };
+    return merged;
+}
+
 function detectGenerator(metadata, allowChunkSet = true) {
     // チャンク集合の形なら、展開した集合を通常のテキストチャンクとして読む。
     // 集合に無いキーは実チャンクのまま残す（Software 等の来歴を落とさない）。
     const chunkSet = allowChunkSet ? stealthChunkSet(metadata) : null;
     if (chunkSet) {
-        // 実チャンクの担体が表示を担う場合は、その担体で帰属する
-        // （セクションの出所と名前が食い違わないようにする）。
-        const source = realChunksOutrankChunkSet(metadata, chunkSet)
-            ? { ...(metadata || {}) }
-            : { ...(metadata || {}), ...chunkSet };
-        return detectGenerator(source, false);
+        // 帰属は表示の担体に合わせる（既存の規則を変えない）。
+        return detectGenerator(chunkSetAttributionSource(metadata, chunkSet), false);
     }
     const source = withStealthCarrier(metadata);
 
@@ -1160,14 +1080,36 @@ function metadataRoute(source, generatorName) {
  * @param {Object|null} metadata - 生のメタデータ
  * @returns {Array<Object>} - 表示セクション
  */
-function buildSectionsInternal(metadata, allowChunkSet = true) {
+/**
+ * セクションを組み、表示に使った担体とその出所を plan に書き戻す。
+ *
+ * plan（呼び出し側が渡す）:
+ *   carrier - 表示の本文を担った担体のキー（'parameters' / 'Comment' / 'prompt' など）
+ *   origin  - その担体の出所（'real' 実チャンク / 'set' 集合の展開 / 'stealth' 復号本文）
+ *   key     - Stealth の担体名（印と注記に使う）
+ * 印の判定はこの plan だけを見る（担体ごとの近似判定は行わない）。
+ * @param {Object|null} metadata
+ * @param {Object} [options]
+ * @returns {Array<Object>}
+ */
+function buildSectionsInternal(metadata, options = {}) {
+    const allowChunkSet = options.allowChunkSet !== false;
+    const plan = options.plan || { carrier: '', origin: 'real', key: '' };
+    let provenance = options.provenance || null;
     // チャンク集合の形なら、1 段だけ展開して各値を通常の担体として解釈する。
     if (allowChunkSet) {
         const chunkSet = stealthChunkSet(metadata);
         if (chunkSet) {
             // 解釈は復号した集合（Stealth の記録）を優先し、集合に無いキーは
-            // 実チャンクのまま残す。
-            const sections = buildSectionsInternal({ ...(metadata || {}), ...chunkSet }, false);
+            // 実チャンクのまま残す。どのキーがどちら由来かも持ち回る。
+            const mergedProvenance = {};
+            for (const key of Object.keys(metadata || {})) mergedProvenance[key] = 'real';
+            for (const key of Object.keys(chunkSet)) mergedProvenance[key] = 'set';
+            const sections = buildSectionsInternal({ ...(metadata || {}), ...chunkSet }, {
+                allowChunkSet: false,
+                plan,
+                provenance: mergedProvenance,
+            });
             // 集合で置き換わる実チャンクは、生の内容として併記する
             // （Other Settings が展開後の集合だけにならないようにする）。
             const remainder = stealthChunkSetRemainder(metadata, chunkSet);
@@ -1193,6 +1135,37 @@ function buildSectionsInternal(metadata, allowChunkSet = true) {
     // 生ダンプ側では二重に出さない（元からあった parameters は残す）。
     const stealthParametersInjected = originalParameters === '' &&
         typeof source.parameters === 'string' && source.parameters !== '';
+    if (stealthParametersInjected) {
+        provenance = { ...(provenance || {}), parameters: 'stealth' };
+    }
+    if (!provenance) provenance = {};
+    // 担体名の大小は経路ごとに揺れる（'comment' / 'Comment'）ため、
+    // 出所の照合は大文字小文字を無視する。
+    const provenanceOf = carrier => {
+        if (!carrier) return 'real';
+        if (Object.prototype.hasOwnProperty.call(provenance, carrier)) return provenance[carrier];
+        const lower = String(carrier).toLowerCase();
+        for (const [key, value] of Object.entries(provenance)) {
+            if (String(key).toLowerCase() === lower) return value;
+        }
+        return 'real';
+    };
+    // 表示の本文を担った担体を記録する（印の判定はこの記録だけを見る）。
+    const setPlan = carrier => {
+        plan.carrier = carrier || '';
+        plan.origin = provenanceOf(plan.carrier);
+    };
+    const setPlanFromSections = list => {
+        const rootOf = field => String(field || '').split('.')[0];
+        for (const section of list || []) {
+            if (section.id !== 'positive' && section.id !== 'negative') continue;
+            const root = rootOf((section.dataFields || [])[0]);
+            if (root) {
+                setPlan(root);
+                return;
+            }
+        }
+    };
     const generatorName = detectGenerator(source);
     const sections = [];
     const parametersText = typeof source.parameters === 'string' ? source.parameters.trim() : '';
@@ -1203,13 +1176,16 @@ function buildSectionsInternal(metadata, allowChunkSet = true) {
     const route = metadataRoute(source, generatorName);
     if (route === 'other' && !structuredParameters &&
         (parametersText !== '' || source.parameters_settings)) {
+        setPlan(parametersText !== '' ? 'parameters' : 'parameters_settings');
         return buildA1111Sections(source);
     }
 
     if (route === 'invokeai') {
+        setPlan('invokeai_metadata');
         return buildInvokeAiSections(source);
     }
     if (route === 'swarmui') {
+        setPlan('sui_image_params');
         return buildSwarmUiSections(source);
     }
 
@@ -1221,6 +1197,7 @@ function buildSectionsInternal(metadata, allowChunkSet = true) {
             !generatorName.startsWith('NovelAI'))
     );
     if (isDescriptionFallback) {
+        setPlan(source.Description ? 'description' : 'prompt');
         return buildDescriptionSections(source, generatorName);
     }
 
@@ -1239,6 +1216,8 @@ function buildSectionsInternal(metadata, allowChunkSet = true) {
         const summary = window.ComfyUIParser?.summarize(source) || {
             positive: [], negative: [], unconnected: [], models: [], loras: [], grid: []
         };
+        // 表示に使った担体は表示側の選択結果（担体順＋ペア優先）をそのまま受け取る。
+        setPlan(summary.primaryCarrier || '');
         const makeChildren = entries => entries.map((entry, index) => ({
             label: entry.label || `Item ${index + 1}`,
             text: entry.text,
@@ -1383,7 +1362,9 @@ function buildSectionsInternal(metadata, allowChunkSet = true) {
         // V5 の記録は v4_prompt を持たないが、actual_prompts に実際に使われた
         // 本文がある。旧形式の分岐へ流すとテンプレート側の prompt を出してしまう。
         if (comment && !hasNovelAiV4Prompt && !hasV4LikeCaptions && !actualPrompts.positive) {
-            return buildNovelAiLegacySections(source, comment, carrierPrefix);
+            const legacySections = buildNovelAiLegacySections(source, comment, carrierPrefix);
+            setPlanFromSections(legacySections);
+            return legacySections;
         }
         const v4Base = safeGet(comment, 'v4_prompt.caption.base_caption');
         const legacyBase = safeGet(comment, 'prompt');
@@ -1495,9 +1476,11 @@ function buildSectionsInternal(metadata, allowChunkSet = true) {
                 ));
             }
         }
+        setPlanFromSections(sections);
         return sections;
     }
 
+    setPlan(source.Description ? 'description' : 'prompt');
     return buildDescriptionSections(source, generatorName);
 }
 
@@ -1506,10 +1489,11 @@ function buildSectionsInternal(metadata, allowChunkSet = true) {
  * @param {Object|null} metadata - 生のメタデータ
  * @returns {Array<Object>} - 表示セクション
  */
-function buildSections(metadata) {
+function buildSections(metadata, displayPlan = null) {
+    const plan = displayPlan || { carrier: '', origin: 'real', key: '' };
     let sections;
     try {
-        sections = buildSectionsInternal(metadata);
+        sections = buildSectionsInternal(metadata, { plan });
     } catch (error) {
         const source = metadata && typeof metadata === 'object' ? { ...metadata } : {};
         delete source.__debugDetection;
@@ -1521,7 +1505,12 @@ function buildSections(metadata) {
     }
     // Stealth の本文から組んだ場合は、その出所を本文の末尾に明記する
     // （テキストチャンクと同じ見た目になるため、出所が分からないと混乱する）。
-    const stealthKey = stealthInterpretedKey(metadata);
+    // 出所の判定は表示を組んだ結果（plan）だけを見る。
+    if (plan.origin !== 'real' && !plan.key) {
+        const entry = stealthPayloadEntry(metadata);
+        if (entry) plan.key = entry.key;
+    }
+    const stealthKey = plan.origin !== 'real' ? plan.key : '';
     if (stealthKey && Array.isArray(sections) && !sections.some(section => section.id === 'stealthOrigin')) {
         sections.push(createSectionModel(
             'stealthOrigin',
@@ -2831,6 +2820,8 @@ function buildSectionDisplayText(text, cap = SECTION_TEXT_RENDER_LIMIT) {
  */
 function buildModalModel(metadata, notify) {
     const buildFailures = [];
+    // 印・注記の判定は、セクションを組んだ結果（担体と出所）だけで決める。
+    const displayPlan = { carrier: '', origin: 'real', key: '' };
     const attempt = (label, build, fallback) => {
         try {
             return build();
@@ -2843,7 +2834,7 @@ function buildModalModel(metadata, notify) {
             return fallback;
         }
     };
-    const sectionModel = attempt('sections', () => buildSections(metadata), []);
+    const sectionModel = attempt('sections', () => buildSections(metadata, displayPlan), []);
     const gridRows = attempt('grid', () => buildGrid(metadata), []);
     const generatorName = attempt('generator', () => attributionLabel(metadata || {}), '');
     if (buildFailures.length > 0) {
@@ -2854,7 +2845,7 @@ function buildModalModel(metadata, notify) {
             notify('Some metadata sections could not be rendered.', 'error');
         }
     }
-    return { sectionModel, gridRows, generatorName, buildFailures };
+    return { sectionModel, gridRows, generatorName, buildFailures, displayPlan };
 }
 
 async function createModal(metadata, imageUrl = null, options = {}) {
@@ -2867,7 +2858,7 @@ async function createModal(metadata, imageUrl = null, options = {}) {
     }
 
     // 記録の形が想定外でも、モーダル自体は必ず開く（ボタンが無反応になるのを防ぐ）。
-    const { sectionModel, gridRows, generatorName, buildFailures } = buildModalModel(metadata, showNotification);
+    const { sectionModel, gridRows, generatorName, buildFailures, displayPlan } = buildModalModel(metadata, showNotification);
     const modalSettings = window.settings && typeof window.settings === 'object'
         ? window.settings
         : {};
@@ -2916,7 +2907,7 @@ async function createModal(metadata, imageUrl = null, options = {}) {
     title.textContent = `${mediaType === 'video' ? 'Video' : 'Image'} Metadata${titleSuffix}`;
     // Stealth（画素 LSB）から復号した記録は、テキストチャンクの記録と同じ見た目に
     // なるため、見出しの隣に出所を示す小さな印を付ける。
-    const stealthKeyForTitle = stealthInterpretedKey(metadata);
+    const stealthKeyForTitle = displayPlan && displayPlan.origin !== 'real' ? displayPlan.key : '';
     if (stealthKeyForTitle) {
         const chip = document.createElement('span');
         chip.className = 'ai-meta-stealth-chip';
