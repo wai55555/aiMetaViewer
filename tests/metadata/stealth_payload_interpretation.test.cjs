@@ -479,3 +479,53 @@ test('a real parameters carrier keeps the stealth marker off the chunk-set recor
     assert.equal(marked({ parameters: A1111, 'Stealth PNG Info (Alpha)': STEALTH_CHUNK_SET({ parameters: A1111 }) }), true);
     assert.equal(marked({ 'Stealth PNG Info (Alpha)': STEALTH_CHUNK_SET({ parameters: A1111 }) }), true);
 });
+
+test('real Comment or Description keeps the marker off a chunk-set payload', () => {
+    const ui = loadUi();
+    const marked = metadata => ui.buildSections(metadata).some(section => section.id === 'stealthOrigin');
+
+    // 実 Comment が V5 記録（actual_prompts あり）で、集合が Comment を持たない。
+    // 表示は実 Comment の actual_prompts が担うので、印は出さない。
+    const v5 = JSON.stringify({
+        model_name: 'NovelAI Diffusion V5',
+        signed_hash: 'hash',
+        prompt: 'template',
+        uc: 'template negative',
+        steps: 28,
+        seed: 5,
+        actual_prompts: { positive: 'used positive', negative: 'used negative' },
+    });
+    const setWithoutComment = STEALTH_CHUNK_SET({
+        Software: 'NovelAI',
+        Source: 'NovelAI Diffusion V5',
+        prompt: A1111,
+    });
+    const realCommentRecord = { Comment: v5, 'Stealth PNG Info (Alpha)': setWithoutComment };
+    assert.equal(marked(realCommentRecord), false);
+    assert.equal(
+        ui.buildSections(realCommentRecord).find(section => section.id === 'positive').text,
+        'used positive'
+    );
+
+    // 実 Description が正文を持ち、集合の Comment が actual_prompts の無い V4 記録。
+    // 表示は実 Description が担うので、印は出さない。
+    const v4 = JSON.stringify({
+        model_name: 'NovelAI Diffusion V4',
+        prompt: 'template',
+        uc: 'template negative',
+        steps: 28,
+        seed: 5,
+        v4_prompt: { caption: { base_caption: 'v4 caption' } },
+    });
+    const setWithV4 = STEALTH_CHUNK_SET({ Software: 'NovelAI', Comment: v4 });
+    const realDescription = { Description: 'description text', 'Stealth PNG Info (Alpha)': setWithV4 };
+    assert.equal(marked(realDescription), false);
+    assert.equal(
+        ui.buildSections(realDescription).find(section => section.id === 'positive').text,
+        'description text'
+    );
+
+    // 集合の Comment が actual_prompts を持つなら、表示は集合側なので印を出す。
+    const setWithV5 = STEALTH_CHUNK_SET({ Comment: v5 });
+    assert.equal(marked({ Description: 'description text', 'Stealth PNG Info (Alpha)': setWithV5 }), true);
+});

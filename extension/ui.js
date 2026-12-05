@@ -235,11 +235,30 @@ function realChunksOutrankChunkSet(metadata, chunkSet) {
     const source = metadata && typeof metadata === 'object' ? metadata : {};
     const set = chunkSet && typeof chunkSet === 'object' ? chunkSet : {};
     const hasValue = value => value != null && value !== '';
-    if (hasValue(source.parameters) && !hasValue(set.parameters)) return true;
-    if (looksLikeGraphPayload(source.prompt) && !looksLikeGraphPayload(set.prompt)) return true;
-    if (hasValue(source.workflow) && !hasValue(set.workflow)) return true;
-    if (hasValue(source.generation_data) && !hasValue(set.generation_data)) return true;
-    if (hasValue(source.extraMetadata) && !hasValue(set.extraMetadata)) return true;
+
+    // グラフは担体の優先順より先に読まれる。
+    const setGraph = looksLikeGraphPayload(set.prompt) || hasValue(set.workflow) ||
+        hasValue(set.generation_data) || hasValue(set.extraMetadata);
+    if (setGraph) return false;
+    const realGraph = looksLikeGraphPayload(source.prompt) || hasValue(source.workflow) ||
+        hasValue(source.generation_data) || hasValue(source.extraMetadata);
+    if (realGraph) return true;
+
+    // `parameters` は A1111 の担体として読まれる。集合が持てば集合、無ければ実チャンク。
+    if (hasValue(set.parameters)) return false;
+    if (hasValue(source.parameters)) return true;
+
+    // NovelAI／記述の経路。正文の優先は actual_prompts → Description → v4 caption で、
+    // この順で「どちらの担体が表示を担うか」を決める。
+    const mergedComment = hasValue(set.Comment) ? set.Comment : source.Comment;
+    const actualPrompts = novelAiActualPrompts(parseCommentObject(mergedComment));
+    if (actualPrompts.positive) {
+        // actual_prompts を持つ Comment が正文を決める。
+        return !hasValue(set.Comment);
+    }
+    if (hasValue(set.Description)) return false;
+    if (hasValue(source.Description)) return true;
+    if (hasValue(mergedComment)) return !hasValue(set.Comment);
     return false;
 }
 
