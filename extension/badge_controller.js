@@ -546,6 +546,42 @@ function attachBadgeClickHandler(badge) {
  * @param {Object} options - { isDiscord, isPixiv }
  * @returns {{ updatePosition: Function, onScroll: Function }}
  */
+// ツールチップの想定幅・高さ（CSS の max-width / 行数と揃える）。
+const TOOLTIP_ESTIMATED_WIDTH = 320;
+const TOOLTIP_ESTIMATED_HEIGHT = 44;
+
+/**
+ * ツールチップを画面内に収めるための水平位置。
+ *
+ * バッジは画像の左上に置かれるため、画像がページ左端にあると中央寄せの
+ * ツールチップが画面外へはみ出して見切れる。余白の少ない側へ寄せる。
+ * @param {number} left - バッジの左端（ビューポート座標）
+ * @param {number} width - バッジの幅
+ * @param {number} viewportWidth
+ * @returns {'left'|'center'|'right'}
+ */
+function tooltipAlignment(left, width, viewportWidth) {
+    const margin = 8;
+    const half = TOOLTIP_ESTIMATED_WIDTH / 2;
+    const spaceLeft = Number.isFinite(left) ? left : 0;
+    const spaceRight = Number.isFinite(viewportWidth)
+        ? viewportWidth - ((Number.isFinite(left) ? left : 0) + (Number.isFinite(width) ? width : 0))
+        : Number.POSITIVE_INFINITY;
+    if (spaceLeft < half + margin && spaceRight >= half + margin) return 'left';
+    if (spaceRight < half + margin && spaceLeft >= half + margin) return 'right';
+    return 'center';
+}
+
+/**
+ * ツールチップをバッジの上に出すか下に出すか（画面上端では上が見切れる）。
+ * @param {number} top - バッジの上端（ビューポート座標）
+ * @returns {'above'|'below'}
+ */
+function tooltipPlacement(top) {
+    if (!Number.isFinite(top)) return 'above';
+    return top < (TOOLTIP_ESTIMATED_HEIGHT + 12) ? 'below' : 'above';
+}
+
 function createPositionUpdater(el, badge, { isDiscord = false, isPixiv = false } = {}) {
     let ticking = false;
     let occlusionCheckCounter = 0;
@@ -571,6 +607,11 @@ function createPositionUpdater(el, badge, { isDiscord = false, isPixiv = false }
             const badgeHeight = 20;
             badge.style.left = `${rect.left}px`;
             badge.style.top = `${rect.top - badgeHeight}px`;
+            // ツールチップが画面外へはみ出さないよう、寄せ方と上下を決める。
+            if (badge.dataset && typeof badge.dataset === 'object') {
+                badge.dataset.tooltipAlign = tooltipAlignment(rect.left, rect.width, window.innerWidth);
+                badge.dataset.tooltipPlacement = tooltipPlacement(rect.top - badgeHeight);
+            }
 
             // 遮蔽検知 (Discord, Pixiv では無効化)
             if (!isDiscord && !isPixiv) {

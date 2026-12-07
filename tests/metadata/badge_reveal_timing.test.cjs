@@ -282,3 +282,64 @@ test('Level 2 keeps the normal badge label for results the gate would show', () 
     const styles = fs.readFileSync(path.join(REPO, 'extension/styles.css'), 'utf8');
     assert.match(styles, /\.ai-meta-badge\[data-debug="true"\]\s*\{[^}]*background-color:/);
 });
+
+/* ---------------------------------------------- ツールチップの見切れ */
+
+test('the tooltip shifts to the side that has room', () => {
+    const { context } = loadBadgeController();
+    // 画像がページ左端: バッジの左端に揃えて右へ伸ばす。
+    assert.equal(context.tooltipAlignment(0, 90, 1280), 'left');
+    assert.equal(context.tooltipAlignment(20, 90, 1280), 'left');
+    // 右端: 右端に揃えて左へ伸ばす。
+    assert.equal(context.tooltipAlignment(1180, 90, 1280), 'right');
+    // 中央: 従来どおり中央寄せ。
+    assert.equal(context.tooltipAlignment(600, 90, 1280), 'center');
+    // 幅が分からない場合も落ちない。
+    assert.equal(typeof context.tooltipAlignment(undefined, undefined, 1280), 'string');
+});
+
+test('the tooltip flips below the badge near the top of the viewport', () => {
+    const { context } = loadBadgeController();
+    assert.equal(context.tooltipPlacement(0), 'below');
+    assert.equal(context.tooltipPlacement(30), 'below');
+    assert.equal(context.tooltipPlacement(400), 'above');
+});
+
+test('the position updater records the tooltip placement on the badge', () => {
+    const { context } = loadBadgeController();
+    const body = { children: [], appendChild(node) { this.children.push(node); node.isConnected = true; return node; }, removeChild() {} };
+    context.document.body = body;
+    context.innerWidth = 1280;
+    context.innerHeight = 800;
+
+    const badge = {
+        style: {},
+        dataset: {},
+        classList: { add() {}, remove() {}, contains: () => false },
+        addEventListener() {},
+        removeAttribute() {},
+        setAttribute() {},
+    };
+    const el = {
+        isConnected: true,
+        getBoundingClientRect: () => ({ left: 0, top: 200, width: 90, height: 120, right: 90, bottom: 320 }),
+    };
+    context.getComputedStyle = () => ({ display: 'block' });
+    const { updatePosition } = context.createPositionUpdater(el, badge, {});
+    updatePosition();
+
+    assert.equal(badge.dataset.tooltipAlign, 'left');
+    assert.equal(badge.dataset.tooltipPlacement, 'above');
+    assert.equal(badge.style.left, '0px');
+});
+
+test('the tooltip wraps instead of being clipped by the viewport', () => {
+    const css = fs.readFileSync(path.join(REPO, 'extension/styles.css'), 'utf8');
+    const rule = css.slice(css.indexOf('[data-tooltip]:hover::after {'), css.indexOf('/* 左端の画像'));
+    assert.match(rule, /white-space: pre-line;/);
+    assert.match(rule, /overflow-wrap: anywhere;/);
+    assert.match(rule, /max-width: min\(320px, calc\(100vw - 24px\)\);/);
+    assert.match(css, /\[data-tooltip\]\[data-tooltip-align="left"\]:hover::after \{\s*left: 0;\s*transform: none;\s*\}/);
+    assert.match(css, /\[data-tooltip\]\[data-tooltip-align="right"\]:hover::after \{\s*left: auto;\s*right: 0;\s*transform: none;\s*\}/);
+    assert.match(css, /\[data-tooltip\]\[data-tooltip-placement="below"\]:hover::after \{/);
+});

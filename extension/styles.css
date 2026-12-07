@@ -77,7 +77,11 @@
   cursor: wait;
 }
 
-/* ツールチップ */
+/*
+ * ツールチップ。バッジは画像の左上に出るため、画像がページ左端にあると
+ * 中央寄せのままでは画面外へはみ出して文字が見切れる。折り返しを許可し、
+ * はみ出す側では左／右へ寄せる（寄せ方は badge_controller.js が決める）。
+ */
 [data-tooltip]:hover::after {
   content: attr(data-tooltip);
   position: absolute;
@@ -89,12 +93,38 @@
   padding: 4px 8px;
   border-radius: 4px;
   font-size: 10px;
-  white-space: nowrap;
+  line-height: 1.4;
+  white-space: pre-line;
+  overflow-wrap: anywhere;
+  width: max-content;
+  max-width: min(320px, calc(100vw - 24px));
+  text-align: left;
   margin-bottom: 5px;
   pointer-events: none;
   opacity: 0.9;
   z-index: 2147483647;
   box-shadow: 0 2px 5px rgba(0, 0, 0, 0.5);
+}
+
+/* 左端の画像: バッジの左端に揃えて右へ伸ばす。 */
+[data-tooltip][data-tooltip-align="left"]:hover::after {
+  left: 0;
+  transform: none;
+}
+
+/* 右端の画像: バッジの右端に揃えて左へ伸ばす。 */
+[data-tooltip][data-tooltip-align="right"]:hover::after {
+  left: auto;
+  right: 0;
+  transform: none;
+}
+
+/* 画面上端の画像: ツールチップをバッジの下に出す。 */
+[data-tooltip][data-tooltip-placement="below"]:hover::after {
+  top: 100%;
+  bottom: auto;
+  margin-top: 5px;
+  margin-bottom: 0;
 }
 
 /* サイト状態（レート制限で待機中など）。右上に控えめに出す。 */
