@@ -425,6 +425,59 @@ function updateBadgeInPlace(badge, metadata, originalUrl, mediaType, postId, ful
 }
 
 /**
+ * 常駐側だけで出せる最小限の通知。ui.js が未ロードでも失敗を画面に出す。
+ * フォーカスは奪わず、数秒で自動的に消える。
+ * @param {string} message
+ */
+function showResidentNotification(message) {
+    if (!document.body || typeof document.createElement !== 'function') return null;
+    const text = typeof message === 'string' && message ? message : 'Something went wrong.';
+    try {
+        const notice = document.createElement('div');
+        notice.className = 'ai-meta-resident-notice';
+        notice.setAttribute('role', 'status');
+        notice.textContent = text;
+        document.body.appendChild(notice);
+        setTimeout(() => {
+            try { notice.remove(); } catch (error) { /* ignore */ }
+        }, 4000);
+        return notice;
+    } catch (error) {
+        return null;
+    }
+}
+
+/**
+ * クリック直後の処理中表示。解析中バッジとは別の見た目にする。
+ * @param {HTMLElement} badge
+ * @returns {() => void} 元に戻す関数
+ */
+function markBadgeBusy(badge) {
+    if (!badge || typeof badge !== 'object') return () => {};
+    const previousText = badge.textContent;
+    const previousBusy = badge.dataset ? badge.dataset.busy : undefined;
+    try {
+        badge.textContent = 'Opening…';
+        if (badge.dataset) badge.dataset.busy = 'true';
+        if (typeof badge.setAttribute === 'function') badge.setAttribute('aria-busy', 'true');
+    } catch (error) {
+        // 表示の変更に失敗しても処理は続ける。
+    }
+    return () => {
+        try {
+            badge.textContent = previousText;
+            if (badge.dataset) {
+                if (previousBusy === undefined) delete badge.dataset.busy;
+                else badge.dataset.busy = previousBusy;
+            }
+            if (typeof badge.removeAttribute === 'function') badge.removeAttribute('aria-busy');
+        } catch (error) {
+            // ignore
+        }
+    };
+}
+
+/**
  * バッジにクリックイベント（モーダル表示）を登録する
  * @param {HTMLElement} badge
  */
@@ -444,6 +497,7 @@ function attachBadgeClickHandler(badge) {
         if (!currentMetadata || !document.body) return;
 
         badge._modalCreationInFlight = true;
+        const restoreBadge = markBadgeBusy(badge);
         // 生成が返ってこない（拡張のコンテキスト無効化など）場合でも、
         // 次のクリックを永久に塞がないよう必ず解除する。
         const watchdogMs = Number(window.__aiMetaViewerModalWatchdogMs) > 0
@@ -453,7 +507,9 @@ function attachBadgeClickHandler(badge) {
             badge._modalCreationInFlight = false;
         }, watchdogMs);
         try {
-            await ensureLazyUiModule();
+            // ユーザーの明示操作は、自動呼び出しの失敗回数やクールダウンで
+            // 抑制されない（必ず送信を試みる）。
+            await ensureLazyUiModule({ userInitiated: true });
             applyRichBadgePresentation(badge);
             const modal = await createModal(currentMetadata, originalUrl, {
                 mediaType,
@@ -468,11 +524,16 @@ function attachBadgeClickHandler(badge) {
                     message: typeof error?.message === 'string' ? error.message.slice(0, 200) : '',
                 });
             }
+            // ui.js が読めていない場合は通知関数も無い。常駐側の通知で必ず知らせる
+            // （ロード済みなら既存の通知だけを出し、二重に出さない）。
             if (typeof window.showErrorNotification === 'function') {
                 try { window.showErrorNotification('Could not open the metadata window.'); } catch (_) { /* ignore */ }
+            } else {
+                showResidentNotification('Could not open the metadata window.');
             }
         } finally {
             clearTimeout(creationWatchdog);
+            restoreBadge();
             badge._modalCreationInFlight = false;
         }
     });

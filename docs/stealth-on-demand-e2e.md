@@ -151,7 +151,7 @@
 
 ## 6. 自動化の状況
 
-- ユニット/統合: `node --test tests/metadata/*.test.cjs` → **731 pass / 0 fail**
+- ユニット/統合: `node --test tests/metadata/*.test.cjs` → **742 pass / 0 fail**
   （`stealth_on_demand.test.cjs` 5 件、`stealth_modal.test.cjs` 10 件、ComfyUI P0 19 件を含む）。
 - ブラウザ E2E の自動化: **未実施**。WSL2 から Windows Chrome の CDP ポートへ到達できないため
   （`docs/stealth-on-demand.md` §7 と同じ制約）。到達できない場合の代替は 2 つ:

@@ -42,10 +42,21 @@ const lazyUiModule = createLazyModuleClient({
     moduleName: 'ui',
     sendMessage: (message) => sendMessageToBrave(message),
     isReady: () => window.__aiMetaViewerUiModuleReady === true,
+    // フラグだけ立って実体が無い（初期化が途中で止まった）状態を検出する。
+    isModuleUsable: () => typeof window.createModal === 'function',
+    markNotReady: () => {
+        window.__aiMetaViewerUiModuleReady = false;
+    },
 });
 
-function ensureLazyUiModule() {
-    return lazyUiModule.ensure().catch((error) => {
+/**
+ * 遅延 UI モジュールの注入を確実にする。
+ * @param {{userInitiated?: boolean}} [options] - ユーザー操作起点なら true
+ *   （失敗回数・クールダウンで抑制せず、必ず送信を試みる）
+ * @returns {Promise<Object>}
+ */
+function ensureLazyUiModule(options = {}) {
+    return lazyUiModule.ensure(options).catch((error) => {
         debugLog({
             category: 'message',
             phase: 'content',
@@ -1363,15 +1374,29 @@ function startSpaUrlTracking() {
  * 詰まった running／pending やペーシングタイマーも一緒に戻ってくる。
  */
 let queueLifecycleRegistered = false;
+/**
+ * ページのライフサイクル契機で、解析キューと遅延 UI モジュールの状態を棚卸しする。
+ * （bfcache 復活・可視化のどちらでも同じ考え方で回復させる）
+ * @param {string} reason
+ */
+function runLifecycleHealthCheck(reason) {
+    viewportAnalysisQueue.healthCheck(reason);
+    try {
+        lazyUiModule.healthCheck(reason);
+    } catch (error) {
+        debugLog({ category: 'message', phase: 'content', errorType: 'unknown', retryable: true });
+    }
+}
+
 function startQueueLifecycleWatch() {
     if (queueLifecycleRegistered || typeof window.addEventListener !== 'function') return;
     queueLifecycleRegistered = true;
     window.addEventListener('pageshow', () => {
-        viewportAnalysisQueue.healthCheck('pageshow');
+        runLifecycleHealthCheck('pageshow');
     });
     document.addEventListener('visibilitychange', () => {
         if (document.visibilityState !== 'visible') return;
-        viewportAnalysisQueue.healthCheck('visible');
+        runLifecycleHealthCheck('visible');
     });
 }
 

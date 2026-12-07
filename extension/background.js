@@ -2636,24 +2636,32 @@ async function injectLazyModule(moduleName, sender) {
         // 不一致のまま注入すると（ui_guard.js が abort するので）未捕捉エラーが
         // ページのコンソールに溜まる。content 側は次のバッジ操作で再試行するため、
         // ここで何も注入せずに返せば失うものは無い。
+        // 照合のための読み取りだけを行う（ページ側の状態は書き換えない）。
+        // 不一致のまま状態を倒すと、別フレームの ready フラグを消してしまう。
         const urlProbe = await chrome.scripting.executeScript({
             target,
             world: 'ISOLATED',
-            func: (expected) => {
+            func: () => {
                 const href = String(window.location.href || '');
                 const hashIndex = href.indexOf('#');
-                const actual = hashIndex === -1 ? href : href.slice(0, hashIndex);
-                window.__aiMetaViewerExpectedLazyUrl = expected;
-                window.__aiMetaViewerAbortUiModule = actual !== expected;
-                window.__aiMetaViewerUiModuleReady = false;
-                return actual;
+                return hashIndex === -1 ? href : href.slice(0, hashIndex);
             },
-            args: [expectedUrl],
         });
         const probedUrl = Array.isArray(urlProbe) && urlProbe.length > 0 ? urlProbe[0]?.result : null;
         if (typeof probedUrl !== 'string' || probedUrl !== expectedUrl) {
             return { success: false, error: 'navigation-mismatch' };
         }
+        // 一致したときだけ、ui_guard.js が使う期待 URL と状態を書き込む。
+        await chrome.scripting.executeScript({
+            target,
+            world: 'ISOLATED',
+            func: (expected) => {
+                window.__aiMetaViewerExpectedLazyUrl = expected;
+                window.__aiMetaViewerAbortUiModule = false;
+                window.__aiMetaViewerUiModuleReady = false;
+            },
+            args: [expectedUrl],
+        });
         await chrome.scripting.executeScript({
             target,
             world: 'ISOLATED',

@@ -115,3 +115,32 @@
   pointer-events: none;
   transition: opacity 0.3s;
 }
+
+/*
+ * 常駐側だけで出す失敗通知。ui.js が読めていない場合でも失敗を画面に伝える。
+ * フォーカスは奪わず、数秒で自動的に消える。
+ */
+.ai-meta-resident-notice {
+  position: fixed;
+  right: 16px;
+  bottom: 16px;
+  z-index: 2147483646;
+  max-width: 320px;
+  padding: 10px 14px;
+  border-radius: 6px;
+  background-color: rgba(180, 30, 30, 0.95);
+  color: #fff;
+  font-family: sans-serif;
+  font-size: 12px;
+  line-height: 1.4;
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.35);
+  pointer-events: none;
+  animation: fadeIn 0.0s forwards;
+}
+
+/* クリック直後の処理中表示（解析中バッジとは別の見た目）。 */
+.ai-meta-badge[data-busy="true"] {
+  background-color: rgba(37, 99, 235, 0.9);
+  color: #fff;
+  opacity: 1;
+}
