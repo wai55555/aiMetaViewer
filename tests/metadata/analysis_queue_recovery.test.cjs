@@ -290,8 +290,11 @@ test('the content watchdog waits longer than the background cutoff', () => {
 });
 
 test('the lifecycle hooks run the health check', () => {
-    assert.match(contentSource, /window\.addEventListener\('pageshow', \(\) => \{\s*viewportAnalysisQueue\.healthCheck\('pageshow'\);/);
-    assert.match(contentSource, /viewportAnalysisQueue\.healthCheck\('visible'\)/);
+    assert.match(contentSource, /window\.addEventListener\('pageshow', \(\) => \{\s*runLifecycleHealthCheck\('pageshow'\);/);
+    assert.match(contentSource, /runLifecycleHealthCheck\('visible'\)/);
+    // 契機は解析キューと遅延注入クライアントで共通。
+    assert.match(contentSource, /viewportAnalysisQueue\.healthCheck\(reason\);/);
+    assert.match(contentSource, /lazyUiModule\.healthCheck\(reason\);/);
     assert.match(contentSource, /startQueueLifecycleWatch\(\);/);
     assert.match(contentSource, /viewportAnalysisQueue\.resetForNavigation\('spa-url-change'\);/);
 });

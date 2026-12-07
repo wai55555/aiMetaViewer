@@ -13,6 +13,10 @@
     const LAZY_MODULE_RETRY_DEFAULTS = Object.freeze({
         maxConsecutiveFailures: 3,
         failureCooldownMs: 30000,
+        // 上限判定に数える失敗の有効期間。クールダウン（30 秒）より十分長く、
+        // 通常の操作間隔（数分〜数時間）では「短時間の連続失敗」だけが上限に
+        // 届く 5 分にする。古い失敗は数え直す。
+        failureDecayMs: 5 * 60 * 1000,
         // Service Worker が応答しない場合に永久待ちしないための上限。
         requestTimeoutMs: 8000,
     });
@@ -118,12 +122,61 @@
         const requestTimeoutMs = Number.isFinite(options.requestTimeoutMs)
             ? Math.max(0, options.requestTimeoutMs)
             : LAZY_MODULE_RETRY_DEFAULTS.requestTimeoutMs;
+        const failureDecayMs = Number.isFinite(options.failureDecayMs)
+            ? Math.max(0, options.failureDecayMs)
+            : LAZY_MODULE_RETRY_DEFAULTS.failureDecayMs;
+        // ready フラグが立っているのに実体が無い状態を検出するための任意の判定。
+        const isModuleUsable = typeof options.isModuleUsable === 'function'
+            ? options.isModuleUsable
+            : () => true;
+        // 未ロード扱いに戻すとき、ページ側の状態も戻してもらう。
+        const markNotReady = typeof options.markNotReady === 'function' ? options.markNotReady : null;
         let loaded = false;
         let inFlight = null;
         let inFlightUrl = '';
+        let inFlightStartedAt = -1;
+        let currentRequest = null;
+        let requestSequence = 0;
         let failures = 0;
         let lastFailureAt = 0;
         let failureUrl = getUrl();
+
+        function readyNow() {
+            try {
+                return isReady() === true;
+            } catch (error) {
+                return false;
+            }
+        }
+
+        function usableNow() {
+            try {
+                return isModuleUsable() !== false;
+            } catch (error) {
+                return true;
+            }
+        }
+
+        /** 期限切れの要求を、タイマーの発火を待たずに切り離す。 */
+        function abandonInFlight() {
+            if (currentRequest) currentRequest.abandoned = true;
+            if (inFlight && typeof inFlight.catch === 'function') {
+                // 遅れて届く失敗が未処理のままにならないようにする。
+                inFlight.catch(() => {});
+            }
+            inFlight = null;
+            inFlightUrl = '';
+            inFlightStartedAt = -1;
+            currentRequest = null;
+        }
+
+        /** 古い失敗は上限判定に数えない（時間減衰）。 */
+        function pruneFailures() {
+            if (failures <= 0) return;
+            if ((now() - lastFailureAt) < failureDecayMs) return;
+            failures = 0;
+            lastFailureAt = 0;
+        }
 
         function injectionFailedError() {
             const error = new Error('Lazy module injection failed');
@@ -140,12 +193,22 @@
                 failures = 0;
                 lastFailureAt = 0;
             }
+            pruneFailures();
             if (failures < maxConsecutiveFailures) return true;
             return (now() - lastFailureAt) >= failureCooldownMs;
         }
 
-        function ensure() {
-            if (loaded || isReady()) {
+        /**
+         * モジュールの注入を確実にする。
+         *
+         * `userInitiated: true` はユーザーの明示操作（バッジのクリック）から呼ばれ、
+         * 失敗回数やクールダウンで抑制しない（試行回数を自動呼び出しと共有しない）。
+         * @param {{userInitiated?: boolean}} [ensureOptions]
+         * @returns {Promise<Object>}
+         */
+        function ensure(ensureOptions = {}) {
+            const userInitiated = Boolean(ensureOptions && ensureOptions.userInitiated === true);
+            if (loaded || readyNow()) {
                 loaded = true;
                 return Promise.resolve({ success: true, cached: true });
             }
@@ -153,15 +216,23 @@
             // 旧 URL の要求が navigation-mismatch で失敗するため、新しい URL の
             // 呼び出しにその失敗を引き継がない。
             const currentUrl = getUrl();
-            if (inFlight && inFlightUrl === currentUrl) return inFlight;
-            if (!retryAllowed()) {
+            if (inFlight && inFlightUrl === currentUrl) {
+                // タイマーの発火を待たず、期限切れの要求はここで切り離す。
+                if (inFlightStartedAt >= 0 && (now() - inFlightStartedAt) < requestTimeoutMs) {
+                    return inFlight;
+                }
+                abandonInFlight();
+            }
+            // 自動呼び出しだけを抑制する（ユーザーの操作は必ず試す）。
+            if (!userInitiated && !retryAllowed()) {
                 const suppressed = injectionFailedError();
                 suppressed.suppressed = true;
                 return Promise.reject(suppressed);
             }
             // 失敗回数は「要求を始めたときの URL」に紐づける。ナビゲーション後に
-            // 旧 URL の要求が失敗しても、新 URL の失敗回数へは引き継がれない。
+            // 旧 URL の要求が失敗しても、新 URL の失敗回数へは引き継がない。
             const requestUrl = currentUrl;
+            const requestState = { url: requestUrl, startedAt: now(), abandoned: false, sequence: ++requestSequence };
             let timeoutId = null;
             let request = null;
             request = Promise.resolve()
@@ -187,9 +258,12 @@
                     // タイムアウトと sendMessage 自体の reject も失敗として数える。
                     // 数えないとクールダウンに到達せず、応答しない Service Worker
                     // に対して毎回タイムアウト分待ち続けることになる。
-                    failures += 1;
-                    lastFailureAt = now();
-                    failureUrl = requestUrl;
+                    // 見切られた要求（abandoned）と、ユーザー起点の失敗は数えない。
+                    if (!requestState.abandoned && !userInitiated && requestState.sequence === requestSequence) {
+                        failures += 1;
+                        lastFailureAt = now();
+                        failureUrl = requestUrl;
+                    }
                     throw error instanceof Error ? error : injectionFailedError();
                 })
                 .finally(() => {
@@ -199,16 +273,62 @@
                     if (inFlight === request) {
                         inFlight = null;
                         inFlightUrl = '';
+                        inFlightStartedAt = -1;
+                        currentRequest = null;
                     }
                 });
             inFlight = request;
             inFlightUrl = requestUrl;
+            inFlightStartedAt = requestState.startedAt;
+            currentRequest = requestState;
             return request;
+        }
+
+        /**
+         * 遅延注入クライアントの棚卸し（pageshow・可視化の契機で呼ぶ）。
+         *
+         * - 期限切れの進行中要求を破棄して、次の ensure が新しい要求を始められるようにする
+         * - 古い失敗を数え直す（時間減衰）
+         * - ready フラグと実体（createModal 等）が食い違う場合は未ロード扱いへ戻す
+         * @param {string} [reason]
+         * @returns {{discardedRequest: boolean, clearedFailures: boolean, markedUnready: boolean}}
+         */
+        function healthCheck(reason = 'lifecycle') {
+            const before = failures;
+            const hadStaleRequest = Boolean(inFlight && inFlightStartedAt >= 0 &&
+                (now() - inFlightStartedAt) >= requestTimeoutMs);
+            if (hadStaleRequest) abandonInFlight();
+            pruneFailures();
+            let markedUnready = false;
+            if (readyNow() && !usableNow()) {
+                // フラグだけ立って実体が無い（初期化が途中で止まった）状態。
+                loaded = false;
+                markedUnready = true;
+                if (markNotReady) {
+                    try { markNotReady(reason); } catch (error) { /* ignore */ }
+                }
+            } else if (loaded && !readyNow()) {
+                loaded = false;
+            }
+            return {
+                discardedRequest: hadStaleRequest,
+                clearedFailures: failures !== before,
+                markedUnready,
+            };
+        }
+
+        /** 失敗の記録を明示的に捨てる（回復用）。 */
+        function resetFailures() {
+            failures = 0;
+            lastFailureAt = 0;
+            failureUrl = getUrl();
         }
 
         return {
             ensure,
-            isLoaded: () => loaded || isReady(),
+            healthCheck,
+            resetFailures,
+            isLoaded: () => loaded || readyNow(),
             failureCount: () => failures,
         };
     }

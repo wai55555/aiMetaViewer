@@ -111,7 +111,7 @@ test('source contract disables video editing and metadata-writing while image fl
     // モーダルに渡す4点は await の前にまとめて読む（待機中の更新で
     // metadata と URL／種別の組が食い違わないようにする）。
     const snapshotStart = badgeSource.indexOf('const currentMetadata = badge._metadata;');
-    const awaitIndex = badgeSource.indexOf('await ensureLazyUiModule();');
+    const awaitIndex = badgeSource.indexOf('await ensureLazyUiModule({ userInitiated: true });');
     assert.ok(snapshotStart >= 0, 'the click handler reads the metadata');
     assert.ok(awaitIndex > snapshotStart, 'the lazy module is awaited after the snapshot');
     const snapshot = badgeSource.slice(snapshotStart, awaitIndex);

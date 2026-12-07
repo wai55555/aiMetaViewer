@@ -77,7 +77,11 @@
   cursor: wait;
 }
 
-/* ツールチップ */
+/*
+ * ツールチップ。バッジは画像の左上に出るため、画像がページ左端にあると
+ * 中央寄せのままでは画面外へはみ出して文字が見切れる。折り返しを許可し、
+ * はみ出す側では左／右へ寄せる（寄せ方は badge_controller.js が決める）。
+ */
 [data-tooltip]:hover::after {
   content: attr(data-tooltip);
   position: absolute;
@@ -89,12 +93,38 @@
   padding: 4px 8px;
   border-radius: 4px;
   font-size: 10px;
-  white-space: nowrap;
+  line-height: 1.4;
+  white-space: pre-line;
+  overflow-wrap: anywhere;
+  width: max-content;
+  max-width: min(320px, calc(100vw - 24px));
+  text-align: left;
   margin-bottom: 5px;
   pointer-events: none;
   opacity: 0.9;
   z-index: 2147483647;
   box-shadow: 0 2px 5px rgba(0, 0, 0, 0.5);
+}
+
+/* 左端の画像: バッジの左端に揃えて右へ伸ばす。 */
+[data-tooltip][data-tooltip-align="left"]:hover::after {
+  left: 0;
+  transform: none;
+}
+
+/* 右端の画像: バッジの右端に揃えて左へ伸ばす。 */
+[data-tooltip][data-tooltip-align="right"]:hover::after {
+  left: auto;
+  right: 0;
+  transform: none;
+}
+
+/* 画面上端の画像: ツールチップをバッジの下に出す。 */
+[data-tooltip][data-tooltip-placement="below"]:hover::after {
+  top: 100%;
+  bottom: auto;
+  margin-top: 5px;
+  margin-bottom: 0;
 }
 
 /* サイト状態（レート制限で待機中など）。右上に控えめに出す。 */
@@ -114,4 +144,33 @@
   opacity: 0;
   pointer-events: none;
   transition: opacity 0.3s;
+}
+
+/*
+ * 常駐側だけで出す失敗通知。ui.js が読めていない場合でも失敗を画面に伝える。
+ * フォーカスは奪わず、数秒で自動的に消える。
+ */
+.ai-meta-resident-notice {
+  position: fixed;
+  right: 16px;
+  bottom: 16px;
+  z-index: 2147483646;
+  max-width: 320px;
+  padding: 10px 14px;
+  border-radius: 6px;
+  background-color: rgba(180, 30, 30, 0.95);
+  color: #fff;
+  font-family: sans-serif;
+  font-size: 12px;
+  line-height: 1.4;
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.35);
+  pointer-events: none;
+  animation: fadeIn 0.0s forwards;
+}
+
+/* クリック直後の処理中表示（解析中バッジとは別の見た目）。 */
+.ai-meta-badge[data-busy="true"] {
+  background-color: rgba(37, 99, 235, 0.9);
+  color: #fff;
+  opacity: 1;
 }

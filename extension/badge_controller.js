@@ -425,6 +425,88 @@ function updateBadgeInPlace(badge, metadata, originalUrl, mediaType, postId, ful
 }
 
 /**
+ * 常駐側だけで出せる最小限の通知。ui.js が未ロードでも失敗を画面に出す。
+ * フォーカスは奪わず、数秒で自動的に消える。
+ * @param {string} message
+ */
+// 表示中の常駐通知（同じ文面が短時間に重なっても 1 枚に収める）。
+let residentNotice = null;
+let residentNoticeTimer = null;
+
+function showResidentNotification(message) {
+    if (!document.body || typeof document.createElement !== 'function') return null;
+    const text = typeof message === 'string' && message ? message : 'Something went wrong.';
+    try {
+        // 既に出ている通知は使い回し、消えるタイマーだけ延ばす。
+        if (residentNotice && residentNotice.isConnected !== false) {
+            residentNotice.textContent = text;
+            if (residentNoticeTimer !== null) clearTimeout(residentNoticeTimer);
+            residentNoticeTimer = setTimeout(hideResidentNotification, 4000);
+            return residentNotice;
+        }
+        const notice = document.createElement('div');
+        notice.className = 'ai-meta-resident-notice';
+        notice.setAttribute('role', 'status');
+        notice.textContent = text;
+        document.body.appendChild(notice);
+        residentNotice = notice;
+        if (residentNoticeTimer !== null) clearTimeout(residentNoticeTimer);
+        residentNoticeTimer = setTimeout(hideResidentNotification, 4000);
+        return notice;
+    } catch (error) {
+        return null;
+    }
+}
+
+function hideResidentNotification() {
+    residentNoticeTimer = null;
+    const notice = residentNotice;
+    residentNotice = null;
+    if (!notice) return;
+    try { notice.remove(); } catch (error) { /* ignore */ }
+}
+
+/**
+ * クリック直後の処理中表示。解析中バッジとは別の見た目にする。
+ * @param {HTMLElement} badge
+ * @returns {() => void} 元に戻す関数
+ */
+let badgeBusyTokenSeq = 0;
+
+function markBadgeBusy(badge) {
+    if (!badge || typeof badge !== 'object') return () => {};
+    const token = String(++badgeBusyTokenSeq);
+    const previousText = badge.textContent;
+    const previousBusy = badge.dataset ? badge.dataset.busy : undefined;
+    try {
+        badge.textContent = 'Opening…';
+        if (badge.dataset) {
+            badge.dataset.busy = 'true';
+            badge.dataset.busyToken = token;
+        }
+        if (typeof badge.setAttribute === 'function') badge.setAttribute('aria-busy', 'true');
+    } catch (error) {
+        // 表示の変更に失敗しても処理は続ける。
+    }
+    return () => {
+        try {
+            // 自分が付けた表示だけを戻す。後から別のクリックが付けた表示や、
+            // 既に復元済みの表示を「Opening…」へ巻き戻さない。
+            if (badge.dataset && badge.dataset.busyToken !== token) return;
+            badge.textContent = previousText;
+            if (badge.dataset) {
+                if (previousBusy === undefined) delete badge.dataset.busy;
+                else badge.dataset.busy = previousBusy;
+                delete badge.dataset.busyToken;
+            }
+            if (typeof badge.removeAttribute === 'function') badge.removeAttribute('aria-busy');
+        } catch (error) {
+            // ignore
+        }
+    };
+}
+
+/**
  * バッジにクリックイベント（モーダル表示）を登録する
  * @param {HTMLElement} badge
  */
@@ -444,16 +526,22 @@ function attachBadgeClickHandler(badge) {
         if (!currentMetadata || !document.body) return;
 
         badge._modalCreationInFlight = true;
+        const restoreBadge = markBadgeBusy(badge);
         // 生成が返ってこない（拡張のコンテキスト無効化など）場合でも、
         // 次のクリックを永久に塞がないよう必ず解除する。
         const watchdogMs = Number(window.__aiMetaViewerModalWatchdogMs) > 0
             ? Number(window.__aiMetaViewerModalWatchdogMs)
             : 8000;
         const creationWatchdog = setTimeout(() => {
+            // 生成が返らないまま次のクリックを受け付けるので、表示もここで戻す
+            // （「Opening…」が残らないようにする）。
             badge._modalCreationInFlight = false;
+            restoreBadge();
         }, watchdogMs);
         try {
-            await ensureLazyUiModule();
+            // ユーザーの明示操作は、自動呼び出しの失敗回数やクールダウンで
+            // 抑制されない（必ず送信を試みる）。
+            await ensureLazyUiModule({ userInitiated: true });
             applyRichBadgePresentation(badge);
             const modal = await createModal(currentMetadata, originalUrl, {
                 mediaType,
@@ -468,11 +556,16 @@ function attachBadgeClickHandler(badge) {
                     message: typeof error?.message === 'string' ? error.message.slice(0, 200) : '',
                 });
             }
+            // ui.js が読めていない場合は通知関数も無い。常駐側の通知で必ず知らせる
+            // （ロード済みなら既存の通知だけを出し、二重に出さない）。
             if (typeof window.showErrorNotification === 'function') {
                 try { window.showErrorNotification('Could not open the metadata window.'); } catch (_) { /* ignore */ }
+            } else {
+                showResidentNotification('Could not open the metadata window.');
             }
         } finally {
             clearTimeout(creationWatchdog);
+            restoreBadge();
             badge._modalCreationInFlight = false;
         }
     });
@@ -485,6 +578,42 @@ function attachBadgeClickHandler(badge) {
  * @param {Object} options - { isDiscord, isPixiv }
  * @returns {{ updatePosition: Function, onScroll: Function }}
  */
+// ツールチップの想定幅・高さ（CSS の max-width / 行数と揃える）。
+const TOOLTIP_ESTIMATED_WIDTH = 320;
+const TOOLTIP_ESTIMATED_HEIGHT = 44;
+
+/**
+ * ツールチップを画面内に収めるための水平位置。
+ *
+ * バッジは画像の左上に置かれるため、画像がページ左端にあると中央寄せの
+ * ツールチップが画面外へはみ出して見切れる。余白の少ない側へ寄せる。
+ * @param {number} left - バッジの左端（ビューポート座標）
+ * @param {number} width - バッジの幅
+ * @param {number} viewportWidth
+ * @returns {'left'|'center'|'right'}
+ */
+function tooltipAlignment(left, width, viewportWidth) {
+    const margin = 8;
+    const half = TOOLTIP_ESTIMATED_WIDTH / 2;
+    const spaceLeft = Number.isFinite(left) ? left : 0;
+    const spaceRight = Number.isFinite(viewportWidth)
+        ? viewportWidth - ((Number.isFinite(left) ? left : 0) + (Number.isFinite(width) ? width : 0))
+        : Number.POSITIVE_INFINITY;
+    if (spaceLeft < half + margin && spaceRight >= half + margin) return 'left';
+    if (spaceRight < half + margin && spaceLeft >= half + margin) return 'right';
+    return 'center';
+}
+
+/**
+ * ツールチップをバッジの上に出すか下に出すか（画面上端では上が見切れる）。
+ * @param {number} top - バッジの上端（ビューポート座標）
+ * @returns {'above'|'below'}
+ */
+function tooltipPlacement(top) {
+    if (!Number.isFinite(top)) return 'above';
+    return top < (TOOLTIP_ESTIMATED_HEIGHT + 12) ? 'below' : 'above';
+}
+
 function createPositionUpdater(el, badge, { isDiscord = false, isPixiv = false } = {}) {
     let ticking = false;
     let occlusionCheckCounter = 0;
@@ -510,6 +639,11 @@ function createPositionUpdater(el, badge, { isDiscord = false, isPixiv = false }
             const badgeHeight = 20;
             badge.style.left = `${rect.left}px`;
             badge.style.top = `${rect.top - badgeHeight}px`;
+            // ツールチップが画面外へはみ出さないよう、寄せ方と上下を決める。
+            if (badge.dataset && typeof badge.dataset === 'object') {
+                badge.dataset.tooltipAlign = tooltipAlignment(rect.left, rect.width, window.innerWidth);
+                badge.dataset.tooltipPlacement = tooltipPlacement(rect.top - badgeHeight);
+            }
 
             // 遮蔽検知 (Discord, Pixiv では無効化)
             if (!isDiscord && !isPixiv) {

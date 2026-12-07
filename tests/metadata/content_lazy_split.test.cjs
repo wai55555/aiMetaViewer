@@ -226,7 +226,7 @@ test('lazy module client stops retrying a permanently failing page until the URL
     const context = loadRuntime();
     assert.deepEqual(
         { ...context.LAZY_MODULE_RETRY_DEFAULTS },
-        { maxConsecutiveFailures: 3, failureCooldownMs: 30000, requestTimeoutMs: 8000 }
+        { maxConsecutiveFailures: 3, failureCooldownMs: 30000, failureDecayMs: 300000, requestTimeoutMs: 8000 }
     );
 
     let url = 'https://example.test/product';
@@ -270,6 +270,10 @@ test('lazy module client stops retrying a permanently failing page until the URL
     assert.equal(sendCount, 5);
 });
 
+function mismatchIndexOf(background) {
+    return background.indexOf("probedUrl !== expectedUrl");
+}
+
 test('the service worker checks the frame URL before injecting the UI files', () => {
     const background = fs.readFileSync(path.join(extensionDir, 'background.js'), 'utf8');
     // The setter probe reads the real frame URL and the mismatch branch returns
@@ -278,11 +282,27 @@ test('the service worker checks the frame URL before injecting the UI files', ()
     const injectIndex = background.indexOf('files: config.scripts');
     assert.ok(probeIndex > 0, 'URL probe must exist');
     assert.ok(injectIndex > probeIndex, 'files are injected only after the probe');
-    assert.match(background, /window\.__aiMetaViewerAbortUiModule = actual !== expected;/);
+    // 照合と状態の書き込みは 1 回の呼び出しで、不一致なら何も書き換えない。
     assert.match(background, /probedUrl !== expectedUrl/);
+    const probeBody = background.slice(
+        background.indexOf('const urlProbe = await chrome.scripting.executeScript'),
+        mismatchIndexOf(background)
+    );
+    assert.match(probeBody, /if \(actual !== expected\) return actual;/, 'mismatch returns before any write');
+    const guardIndex = probeBody.indexOf('if (actual !== expected) return actual;');
+    for (const write of ['__aiMetaViewerExpectedLazyUrl', '__aiMetaViewerAbortUiModule', '__aiMetaViewerUiModuleReady']) {
+        const writeIndex = probeBody.indexOf(write);
+        assert.ok(writeIndex > guardIndex, `${write} is written only after the match`);
+    }
+    // 書き込みは 1 回の executeScript に閉じている（ナビゲーションが挟まらない）。
+    assert.equal(
+        (background.match(/window\.__aiMetaViewerExpectedLazyUrl = expected;/g) || []).length,
+        1,
+        'the expected URL is written once, inside the probe'
+    );
     assert.match(background, /error: 'navigation-mismatch'/);
     assert.match(background, /error: 'unsupported-frame-url'/);
-    const mismatchIndex = background.indexOf("probedUrl !== expectedUrl");
+    const mismatchIndex = mismatchIndexOf(background);
     assert.ok(
         background.slice(mismatchIndex, injectIndex).includes('return { success: false, error: \'navigation-mismatch\' }'),
         'mismatch must return before injection'

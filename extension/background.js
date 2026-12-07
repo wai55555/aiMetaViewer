@@ -2636,6 +2636,9 @@ async function injectLazyModule(moduleName, sender) {
         // 不一致のまま注入すると（ui_guard.js が abort するので）未捕捉エラーが
         // ページのコンソールに溜まる。content 側は次のバッジ操作で再試行するため、
         // ここで何も注入せずに返せば失うものは無い。
+        // 照合と状態の書き込みを 1 回の呼び出しで行う。2 回に分けると、その間に
+        // ナビゲーションが起きた場合に古い期待 URL が新しいドキュメントへ残る。
+        // 不一致のときは何も書き換えずに、読んだ URL だけを返す。
         const urlProbe = await chrome.scripting.executeScript({
             target,
             world: 'ISOLATED',
@@ -2643,8 +2646,9 @@ async function injectLazyModule(moduleName, sender) {
                 const href = String(window.location.href || '');
                 const hashIndex = href.indexOf('#');
                 const actual = hashIndex === -1 ? href : href.slice(0, hashIndex);
+                if (actual !== expected) return actual;
                 window.__aiMetaViewerExpectedLazyUrl = expected;
-                window.__aiMetaViewerAbortUiModule = actual !== expected;
+                window.__aiMetaViewerAbortUiModule = false;
                 window.__aiMetaViewerUiModuleReady = false;
                 return actual;
             },
