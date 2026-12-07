@@ -2636,32 +2636,28 @@ async function injectLazyModule(moduleName, sender) {
         // 不一致のまま注入すると（ui_guard.js が abort するので）未捕捉エラーが
         // ページのコンソールに溜まる。content 側は次のバッジ操作で再試行するため、
         // ここで何も注入せずに返せば失うものは無い。
-        // 照合のための読み取りだけを行う（ページ側の状態は書き換えない）。
-        // 不一致のまま状態を倒すと、別フレームの ready フラグを消してしまう。
+        // 照合と状態の書き込みを 1 回の呼び出しで行う。2 回に分けると、その間に
+        // ナビゲーションが起きた場合に古い期待 URL が新しいドキュメントへ残る。
+        // 不一致のときは何も書き換えずに、読んだ URL だけを返す。
         const urlProbe = await chrome.scripting.executeScript({
             target,
             world: 'ISOLATED',
-            func: () => {
+            func: (expected) => {
                 const href = String(window.location.href || '');
                 const hashIndex = href.indexOf('#');
-                return hashIndex === -1 ? href : href.slice(0, hashIndex);
+                const actual = hashIndex === -1 ? href : href.slice(0, hashIndex);
+                if (actual !== expected) return actual;
+                window.__aiMetaViewerExpectedLazyUrl = expected;
+                window.__aiMetaViewerAbortUiModule = false;
+                window.__aiMetaViewerUiModuleReady = false;
+                return actual;
             },
+            args: [expectedUrl],
         });
         const probedUrl = Array.isArray(urlProbe) && urlProbe.length > 0 ? urlProbe[0]?.result : null;
         if (typeof probedUrl !== 'string' || probedUrl !== expectedUrl) {
             return { success: false, error: 'navigation-mismatch' };
         }
-        // 一致したときだけ、ui_guard.js が使う期待 URL と状態を書き込む。
-        await chrome.scripting.executeScript({
-            target,
-            world: 'ISOLATED',
-            func: (expected) => {
-                window.__aiMetaViewerExpectedLazyUrl = expected;
-                window.__aiMetaViewerAbortUiModule = false;
-                window.__aiMetaViewerUiModuleReady = false;
-            },
-            args: [expectedUrl],
-        });
         await chrome.scripting.executeScript({
             target,
             world: 'ISOLATED',

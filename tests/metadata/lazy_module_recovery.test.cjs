@@ -112,7 +112,8 @@ test('pageshow drops a request that outlived the request timeout', async () => {
         isReady: () => false,
         getUrl: () => 'https://example.test/hanging',
         now: () => clock,
-        requestTimeoutMs: 8000,
+        // 実タイマーの待ち時間を短くする（遷移の検証内容は同じ）。
+        requestTimeoutMs: 60,
     });
 
     const pending = client.ensure().catch(() => {});
@@ -120,12 +121,12 @@ test('pageshow drops a request that outlived the request timeout', async () => {
     await Promise.resolve();
     assert.equal(sendCount, 1);
     // 同じ要求はまだ共有される（期限内）。
-    clock += 1000;
+    clock += 10;
     client.ensure().catch(() => {});
     assert.equal(sendCount, 1, 'a live request is still shared');
 
     // 期限を超えたら、タイマーの発火を待たずに棚卸しで切り離す。
-    clock += 8000;
+    clock += 60;
     const result = client.healthCheck('pageshow');
     assert.equal(result.discardedRequest, true);
     const next = client.ensure().catch(() => {});
@@ -181,15 +182,20 @@ test('the lifecycle health check covers the lazy client as well', () => {
     assert.match(contentSource, /function ensureLazyUiModule\(options = \{\}\) \{/);
 });
 
-test('the frame URL probe does not touch the page state before the match', () => {
+test('the frame URL probe writes the page state only when the URL matches', () => {
     const probeIndex = backgroundSource.indexOf('const urlProbe = await chrome.scripting.executeScript');
     const mismatchIndex = backgroundSource.indexOf('probedUrl !== expectedUrl');
-    const stateWriteIndex = backgroundSource.indexOf('window.__aiMetaViewerAbortUiModule = false;');
-    assert.ok(probeIndex > 0 && mismatchIndex > probeIndex && stateWriteIndex > mismatchIndex,
-        'the state write happens only after the URL match');
+    assert.ok(probeIndex > 0 && mismatchIndex > probeIndex, 'the probe runs before the mismatch check');
     const probeSource = backgroundSource.slice(probeIndex, mismatchIndex);
-    assert.equal(probeSource.includes('__aiMetaViewerUiModuleReady'), false, 'the probe only reads the URL');
-    assert.equal(probeSource.includes('__aiMetaViewerExpectedLazyUrl'), false, 'the probe does not write expected URL');
+    // 照合と書き込みは 1 回の呼び出しの中で、一致したときだけ書き込む。
+    const guardIndex = probeSource.indexOf('if (actual !== expected) return actual;');
+    assert.ok(guardIndex > 0, 'a mismatch returns before writing');
+    for (const write of ['__aiMetaViewerExpectedLazyUrl', '__aiMetaViewerAbortUiModule', '__aiMetaViewerUiModuleReady']) {
+        assert.ok(probeSource.indexOf(write) > guardIndex, `${write} is written only after the match`);
+    }
+    // 別呼び出しへの分割が無い（照合と書き込みの間にナビゲーションが挟まらない）。
+    const afterMismatch = backgroundSource.slice(mismatchIndex, backgroundSource.indexOf('files: config.scripts'));
+    assert.equal(afterMismatch.includes('__aiMetaViewerExpectedLazyUrl'), false, 'no second write after the check');
 });
 
 /* ------------------------------------- 常駐側の通知と処理中表示（挙動） */
@@ -317,4 +323,105 @@ test('the click shows a busy label and restores it after success', async () => {
     assert.equal(badge.textContent, 'View Metadata', 'the label is restored');
     assert.equal(badge.dataset.busy, undefined);
     assert.equal(badge._modalCreationInFlight, false);
+});
+
+/* ------------------------------- 処理中表示の復元と常駐通知の重複（P2-1/P3-1） */
+
+test('the click watchdog restores the badge when the modal never comes back', async () => {
+    const { context, timers } = loadBadgeController();
+    const { badge, click } = clickHarness(context, { failure: true });
+    // 生成が返らない状態にする。
+    context.ensureLazyUiModule = () => new Promise(() => {});
+    context.__aiMetaViewerModalWatchdogMs = 50;
+
+    const promise = click();
+    assert.equal(badge.textContent, 'Opening…');
+    // ウォッチドッグを発火させる（実時間は待たない）。
+    const watchdog = timers.find(timer => timer.ms === 50);
+    assert.ok(watchdog, 'the watchdog is scheduled');
+    watchdog.fn();
+    assert.equal(badge.textContent, 'View Metadata', 'the label is restored by the watchdog');
+    assert.equal(badge.dataset.busy, undefined);
+    assert.equal(badge._modalCreationInFlight, false, 'the next click is accepted');
+    void promise;
+});
+
+test('a late completion of the first click does not put the badge back to busy', async () => {
+    const { context, timers } = loadBadgeController();
+    let resolveFirst;
+    let call = 0;
+    context.ensureLazyUiModule = () => {
+        call += 1;
+        if (call === 1) return new Promise(resolve => { resolveFirst = resolve; });
+        throw new Error('injection failed');
+    };
+    context.__aiMetaViewerModalWatchdogMs = 50;
+    const { badge, click } = clickHarness(context, { failure: false });
+    context.ensureLazyUiModule = () => {
+        call += 1;
+        if (call === 1) return new Promise(resolve => { resolveFirst = resolve; });
+        throw new Error('injection failed');
+    };
+
+    // 1 回目: 生成が返らないままウォッチドッグで復元される。
+    const first = click();
+    const watchdog = timers.find(timer => timer.ms === 50);
+    watchdog.fn();
+    assert.equal(badge.textContent, 'View Metadata');
+
+    // 2 回目: すぐ失敗して復元される。
+    const second = click();
+    await second;
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(badge.textContent, 'View Metadata');
+
+    // 1 回目が後から完了しても、表示を「Opening…」に戻さない。
+    resolveFirst({ success: true });
+    await first;
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(badge.textContent, 'View Metadata');
+    assert.equal(badge.dataset.busy, undefined);
+});
+
+test('rapid failures keep a single resident notice', async () => {
+    const { context, created } = loadBadgeController();
+    const notices = () => created.filter(node => node.className === 'ai-meta-resident-notice');
+    const first = clickHarness(context, { failure: true });
+    await first.click();
+    const second = clickHarness(context, { failure: true });
+    await second.click();
+    await new Promise(resolve => setImmediate(resolve));
+
+    assert.equal(notices().length, 1, 'only one notice is added');
+    assert.match(notices()[0].textContent, /Could not open the metadata window/);
+});
+
+/* ------------------------------------------- ライフサイクル棚卸しの分離（P3-2） */
+
+test('a throwing queue health check does not skip the lazy client check', () => {
+    const start = contentSource.indexOf('function runLifecycleHealthCheck(reason) {');
+    assert.ok(start > 0, 'the lifecycle hook exists');
+    let depth = 0;
+    let end = -1;
+    for (let index = contentSource.indexOf('{', start); index < contentSource.length; index += 1) {
+        if (contentSource[index] === '{') depth += 1;
+        else if (contentSource[index] === '}') {
+            depth -= 1;
+            if (depth === 0) { end = index + 1; break; }
+        }
+    }
+    assert.ok(end > start, 'the function is closed');
+    const calls = [];
+    const context = {
+        viewportAnalysisQueue: { healthCheck: () => { calls.push('queue'); throw new Error('queue broke'); } },
+        lazyUiModule: { healthCheck: reason => calls.push(`client:${reason}`) },
+        debugLog: () => {},
+    };
+    vm.createContext(context);
+    vm.runInContext(
+        `${contentSource.slice(start, end)}\nglobalThis.__run = runLifecycleHealthCheck;`,
+        context
+    );
+    context.__run('pageshow');
+    assert.deepEqual(calls, ['queue', 'client:pageshow'], 'both checks run in the same lifecycle event');
 });

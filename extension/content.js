@@ -1380,7 +1380,12 @@ let queueLifecycleRegistered = false;
  * @param {string} reason
  */
 function runLifecycleHealthCheck(reason) {
-    viewportAnalysisQueue.healthCheck(reason);
+    // 片方が例外を投げても、もう片方の棚卸しは同じ契機で必ず走らせる。
+    try {
+        viewportAnalysisQueue.healthCheck(reason);
+    } catch (error) {
+        debugLog({ category: 'message', phase: 'content', errorType: 'unknown', retryable: true });
+    }
     try {
         lazyUiModule.healthCheck(reason);
     } catch (error) {

@@ -429,22 +429,41 @@ function updateBadgeInPlace(badge, metadata, originalUrl, mediaType, postId, ful
  * フォーカスは奪わず、数秒で自動的に消える。
  * @param {string} message
  */
+// 表示中の常駐通知（同じ文面が短時間に重なっても 1 枚に収める）。
+let residentNotice = null;
+let residentNoticeTimer = null;
+
 function showResidentNotification(message) {
     if (!document.body || typeof document.createElement !== 'function') return null;
     const text = typeof message === 'string' && message ? message : 'Something went wrong.';
     try {
+        // 既に出ている通知は使い回し、消えるタイマーだけ延ばす。
+        if (residentNotice && residentNotice.isConnected !== false) {
+            residentNotice.textContent = text;
+            if (residentNoticeTimer !== null) clearTimeout(residentNoticeTimer);
+            residentNoticeTimer = setTimeout(hideResidentNotification, 4000);
+            return residentNotice;
+        }
         const notice = document.createElement('div');
         notice.className = 'ai-meta-resident-notice';
         notice.setAttribute('role', 'status');
         notice.textContent = text;
         document.body.appendChild(notice);
-        setTimeout(() => {
-            try { notice.remove(); } catch (error) { /* ignore */ }
-        }, 4000);
+        residentNotice = notice;
+        if (residentNoticeTimer !== null) clearTimeout(residentNoticeTimer);
+        residentNoticeTimer = setTimeout(hideResidentNotification, 4000);
         return notice;
     } catch (error) {
         return null;
     }
+}
+
+function hideResidentNotification() {
+    residentNoticeTimer = null;
+    const notice = residentNotice;
+    residentNotice = null;
+    if (!notice) return;
+    try { notice.remove(); } catch (error) { /* ignore */ }
 }
 
 /**
@@ -452,23 +471,33 @@ function showResidentNotification(message) {
  * @param {HTMLElement} badge
  * @returns {() => void} 元に戻す関数
  */
+let badgeBusyTokenSeq = 0;
+
 function markBadgeBusy(badge) {
     if (!badge || typeof badge !== 'object') return () => {};
+    const token = String(++badgeBusyTokenSeq);
     const previousText = badge.textContent;
     const previousBusy = badge.dataset ? badge.dataset.busy : undefined;
     try {
         badge.textContent = 'Opening…';
-        if (badge.dataset) badge.dataset.busy = 'true';
+        if (badge.dataset) {
+            badge.dataset.busy = 'true';
+            badge.dataset.busyToken = token;
+        }
         if (typeof badge.setAttribute === 'function') badge.setAttribute('aria-busy', 'true');
     } catch (error) {
         // 表示の変更に失敗しても処理は続ける。
     }
     return () => {
         try {
+            // 自分が付けた表示だけを戻す。後から別のクリックが付けた表示や、
+            // 既に復元済みの表示を「Opening…」へ巻き戻さない。
+            if (badge.dataset && badge.dataset.busyToken !== token) return;
             badge.textContent = previousText;
             if (badge.dataset) {
                 if (previousBusy === undefined) delete badge.dataset.busy;
                 else badge.dataset.busy = previousBusy;
+                delete badge.dataset.busyToken;
             }
             if (typeof badge.removeAttribute === 'function') badge.removeAttribute('aria-busy');
         } catch (error) {
@@ -504,7 +533,10 @@ function attachBadgeClickHandler(badge) {
             ? Number(window.__aiMetaViewerModalWatchdogMs)
             : 8000;
         const creationWatchdog = setTimeout(() => {
+            // 生成が返らないまま次のクリックを受け付けるので、表示もここで戻す
+            // （「Opening…」が残らないようにする）。
             badge._modalCreationInFlight = false;
+            restoreBadge();
         }, watchdogMs);
         try {
             // ユーザーの明示操作は、自動呼び出しの失敗回数やクールダウンで

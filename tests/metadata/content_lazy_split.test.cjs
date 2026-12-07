@@ -282,17 +282,24 @@ test('the service worker checks the frame URL before injecting the UI files', ()
     const injectIndex = background.indexOf('files: config.scripts');
     assert.ok(probeIndex > 0, 'URL probe must exist');
     assert.ok(injectIndex > probeIndex, 'files are injected only after the probe');
-    // 照合プローブは読み取りだけで、状態の書き込みは一致後に分けている。
+    // 照合と状態の書き込みは 1 回の呼び出しで、不一致なら何も書き換えない。
     assert.match(background, /probedUrl !== expectedUrl/);
-    const stateWriteIndex = background.indexOf('window.__aiMetaViewerAbortUiModule = false;');
-    assert.ok(stateWriteIndex > mismatchIndexOf(background), 'the ready flag is written only after the match');
-    assert.equal(
-        background.slice(background.indexOf('const urlProbe = await chrome.scripting.executeScript'), stateWriteIndex)
-            .includes('__aiMetaViewerUiModuleReady = false'),
-        false,
-        'the probe does not touch the ready flag'
+    const probeBody = background.slice(
+        background.indexOf('const urlProbe = await chrome.scripting.executeScript'),
+        mismatchIndexOf(background)
     );
-    assert.match(background, /window\.__aiMetaViewerExpectedLazyUrl = expected;/);
+    assert.match(probeBody, /if \(actual !== expected\) return actual;/, 'mismatch returns before any write');
+    const guardIndex = probeBody.indexOf('if (actual !== expected) return actual;');
+    for (const write of ['__aiMetaViewerExpectedLazyUrl', '__aiMetaViewerAbortUiModule', '__aiMetaViewerUiModuleReady']) {
+        const writeIndex = probeBody.indexOf(write);
+        assert.ok(writeIndex > guardIndex, `${write} is written only after the match`);
+    }
+    // 書き込みは 1 回の executeScript に閉じている（ナビゲーションが挟まらない）。
+    assert.equal(
+        (background.match(/window\.__aiMetaViewerExpectedLazyUrl = expected;/g) || []).length,
+        1,
+        'the expected URL is written once, inside the probe'
+    );
     assert.match(background, /error: 'navigation-mismatch'/);
     assert.match(background, /error: 'unsupported-frame-url'/);
     const mismatchIndex = mismatchIndexOf(background);
