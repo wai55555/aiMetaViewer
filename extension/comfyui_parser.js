@@ -1544,6 +1544,8 @@
         const promptNodeIds = new Set();
         const state = textState || { memo: new Map(), work: { remaining: MAX_TEXT_WORK }, partMemo: new Map() };
         if (!state.partMemo) state.partMemo = new Map();
+        // 子（テキスト解決側）の打ち切りも含めて検出する。
+        const cutsAtEntry = state.cuts || 0;
         const stack = [{ id: String(startId), outputSlot, portName, zeroed: false }];
         while (stack.length && seen.size < MAX_NODES && consumeGraphWork(budget)) {
             const current = stack.pop();
@@ -1622,7 +1624,10 @@
                         continue;
                     }
                     // 同じ部品を何度も辿らない（共有部品の倍々を線形にする）。
-                    const partKey = `${link.originId}\0${link.originSlot == null ? '*' : link.originSlot}\0${current.portName}`;
+                    // 入れ子上限の効果は残りの段数で決まるため、鍵に含める
+                    // （深い経路の部分結果が浅い経路の結果を上書きしない）。
+                    const remainingNesting = MAX_TEXT_NESTING - (nesting + 1);
+                    const partKey = `${link.originId}\0${link.originSlot == null ? '*' : link.originSlot}\0${current.portName}\0n${remainingNesting}`;
                     const cachedPart = state.partMemo ? state.partMemo.get(partKey) : null;
                     const nested = cachedPart || textNodesFrom(
                         graph,
@@ -1633,6 +1638,8 @@
                         state,
                         nestedOptions,
                     );
+                    // 子が打ち切られていたら、この結果も部分結果。再利用しない。
+                    if (nested.cut) cut = true;
                     if (!cachedPart && state.partMemo && !nested.cut) {
                         state.partMemo.set(partKey, nested);
                     }
@@ -1677,7 +1684,9 @@
                     texts.push(partText);
                     partEntries.push({ entries: nested.entries, notes: partNotes });
                 }
-                if (partsMode) {
+                // 部品列挙（未解決入力があった場合と、コピー予算が残っていない
+                // 場合の受け皿）。
+                const emitParts = () => {
                     for (const part of partEntries) {
                         for (const entry of part.entries) {
                             const item = {
@@ -1686,9 +1695,12 @@
                             };
                             // 外側がゼロ化されている場合、部品の本文も有効ではない。
                             if (entry.zeroed || zeroed) item.zeroed = true;
-                            if (!addUniqueBounded(found, foundSeen, item, budget)) break;
+                            if (!addUniqueBounded(found, foundSeen, item, budget)) return;
                         }
                     }
+                };
+                if (partsMode) {
+                    emitParts();
                     continue;
                 }
                 // 区切りなしで連結する（追補2: 実際の生成プロンプトの形に合わせる）。
@@ -1728,7 +1740,15 @@
                 if (truncated || copyCut) {
                     noteTextTruncation({ shared: state, truncations: state.truncations || 0 });
                 }
-                if (copyCut) noteTextCut({ shared: state, cuts: state.cuts || 0 });
+                if (!joined && copyCut && partEntries.length > 0) {
+                    // 残り予算が無く連結できない場合は、部品列挙で本文を残す。
+                    emitParts();
+                    continue;
+                }
+                if (copyCut) {
+                    noteTextCut({ shared: state, cuts: state.cuts || 0 });
+                    cut = true;
+                }
                 if (joined) {
                     promptNodeIds.add(id);
                     const labels = truncated ? [...innerNotes, 'incomplete'] : innerNotes;
@@ -1758,6 +1778,7 @@
             }
         }
         if (stack.length && seen.size >= MAX_NODES) budget.exhausted = true;
+        if ((state.cuts || 0) !== cutsAtEntry) cut = true;
         return { entries: found, promptNodeIds, templates, cut };
     }
 
@@ -2307,25 +2328,62 @@
                 unconnectedCandidates.push({ node, text, notes, consumed: consumed || new Set() });
             }
         }
-        // 他の未接続ノードが消費した本文は出さない。ただし相互参照（A が B を、
-        // B が A をパーツに持つ）の場合は、どちらも落とさない。
+        // 他の未接続ノードが消費した本文は出さない。判定は一度索引化して線形に
+        // 行い、「実際に表示される候補」を先に決めてから抑止する。
+        const byId = new Map();
+        const consumersOf = new Map();
+        for (const candidate of unconnectedCandidates) {
+            const id = String(candidate.node.id);
+            byId.set(id, candidate);
+            for (const consumedId of candidate.consumed) {
+                if (consumedId === id || !consumedId) continue;
+                let consumers = consumersOf.get(consumedId);
+                if (!consumers) {
+                    consumers = new Set();
+                    consumersOf.set(consumedId, consumers);
+                }
+                consumers.add(id);
+            }
+        }
+        // 第1段: 誰にも消費されていない候補と、相互参照の候補を表示対象にする。
+        const displayedIds = new Set();
+        for (const candidate of unconnectedCandidates) {
+            const id = String(candidate.node.id);
+            const consumers = consumersOf.get(id);
+            if (!consumers || consumers.size === 0) {
+                displayedIds.add(id);
+                continue;
+            }
+            for (const consumerId of consumers) {
+                // 相手もこちらを消費しているなら相互参照。どちらも落とさない。
+                if (candidate.consumed.has(consumerId) && byId.has(consumerId)) {
+                    displayedIds.add(id);
+                    break;
+                }
+            }
+        }
+        if (displayedIds.size === 0 && unconnectedCandidates.length > 0) {
+            // 全候補が他の候補に消費されている場合でも本文を消さない。
+            for (const candidate of unconnectedCandidates) {
+                displayedIds.add(String(candidate.node.id));
+            }
+        }
+        // 第2段: 表示される候補が消費している本文だけを抑止する。
         const suppressed = new Set();
         for (const candidate of unconnectedCandidates) {
             const id = String(candidate.node.id);
-            for (const consumer of unconnectedCandidates) {
-                if (consumer === candidate) continue;
-                if (!consumer.consumed.has(id)) continue;
-                // 相手もこちらを消費しているなら相互参照。
-                if (candidate.consumed.has(String(consumer.node.id))) continue;
+            if (displayedIds.has(id)) continue;
+            const consumers = consumersOf.get(id);
+            if (!consumers) continue;
+            for (const consumerId of consumers) {
+                if (!displayedIds.has(consumerId)) continue;
                 suppressed.add(id);
                 break;
             }
         }
-        if (unconnectedCandidates.length > 0 && suppressed.size === unconnectedCandidates.length) {
-            suppressed.clear();
-        }
         for (const candidate of unconnectedCandidates) {
-            if (suppressed.has(String(candidate.node.id))) continue;
+            const id = String(candidate.node.id);
+            if (suppressed.has(id)) continue;
             if (!addUniqueBounded(result.unconnected, resultSeen.unconnected, {
                 label: candidate.node.title + noteSuffix(candidate.notes),
                 text: candidate.text,

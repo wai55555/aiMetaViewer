@@ -741,16 +741,86 @@ test('an unknown value node with a numeric-looking string is text, not a gap', (
     assert.equal(/\(incomplete\)/.test(labels(result.positive)[0]), false);
 });
 
-test('mutually referencing unconnected nodes are still reported', () => {
+test('mutually referencing unconnected nodes keep both distinct texts', () => {
     const result = summarize({ prompt: {
-        '1': { class_type: 'CR Text Concatenate', inputs: { text1: ['2', 0], text2: ['3', 0], separator: ' ' } },
-        '2': { class_type: 'CR Text Concatenate', inputs: { text1: ['1', 0], text2: ['3', 0], separator: ' ' } },
-        '3': { class_type: 'PrimitiveString', inputs: { value: 'seed' } },
-        '4': { class_type: 'CLIPTextEncode', inputs: { text: 'used' } },
-        '5': { class_type: 'KSampler', inputs: { seed: 1, positive: ['4', 0] } },
-        '6': { class_type: 'SaveImage', inputs: { images: ['5', 0] } },
+        '1': { class_type: 'CR Text Concatenate', inputs: { text1: ['2', 0], text2: ['4', 0], separator: ' ' } },
+        '2': { class_type: 'CR Text Concatenate', inputs: { text1: ['1', 0], text2: ['5', 0], separator: ' ' } },
+        '4': { class_type: 'PrimitiveString', inputs: { value: 'alpha' } },
+        '5': { class_type: 'PrimitiveString', inputs: { value: 'beta' } },
+        '6': { class_type: 'CLIPTextEncode', inputs: { text: 'used' } },
+        '7': { class_type: 'KSampler', inputs: { seed: 1, positive: ['6', 0] } },
+        '8': { class_type: 'SaveImage', inputs: { images: ['7', 0] } },
     } });
     assert.deepEqual(texts(result.positive), ['used']);
-    assert.ok(result.unconnected.length >= 1, 'the cycle must not hide both nodes');
-    assert.ok(texts(result.unconnected).some(text => /seed/.test(text)));
+    // 相互参照はどちらも抑止しない（本文が異なるので 2 件残る）。
+    assert.deepEqual(texts(result.unconnected), ['beta alpha', 'alpha beta']);
+});
+
+/* --------------------- 部分結果の再利用と未接続収集の規模・表示上限 */
+
+function combineChain(order) {
+    // d0 = combine(e0, e0) / di = combine(d(i-1), ei) を 40 段。
+    // top は深い側（d40）と浅い側（d10）を結合する。
+    const prompt = { e0: { class_type: 'CLIPTextEncode', inputs: { text: 'x' } } };
+    for (let index = 1; index <= 40; index += 1) {
+        prompt[`e${index}`] = { class_type: 'CLIPTextEncode', inputs: { text: 'y' } };
+    }
+    prompt.d0 = { class_type: 'ConditioningCombine', inputs: { conditioning_1: ['e0', 0], conditioning_2: ['e0', 0] } };
+    prompt.d1 = { class_type: 'ConditioningCombine', inputs: { conditioning_1: ['d0', 0], conditioning_2: ['e1', 0] } };
+    for (let index = 2; index <= 40; index += 1) {
+        prompt[`d${index}`] = {
+            class_type: 'ConditioningCombine',
+            inputs: { conditioning_1: [`d${index - 1}`, 0], conditioning_2: [`e${index}`, 0] },
+        };
+    }
+    const [first, second] = order === 'deep' ? ['d40', 'd10'] : ['d10', 'd40'];
+    prompt.top = { class_type: 'ConditioningCombine', inputs: { conditioning_1: [first, 0], conditioning_2: [second, 0] } };
+    prompt.k = { class_type: 'KSampler', inputs: { seed: 1, positive: ['top', 0] } };
+    prompt.s = { class_type: 'SaveImage', inputs: { images: ['k', 0] } };
+    return { prompt };
+}
+
+test('a partially resolved deep branch is not reused by a shallower branch', () => {
+    const deepFirst = summarize(combineChain('deep'));
+    const shallowFirst = summarize(combineChain('shallow'));
+    const deepText = texts(deepFirst.positive)[0] || '';
+    const shallowText = texts(shallowFirst.positive)[0] || '';
+    // 評価順で結果が変わらない（浅い側 d10 は常に全文 "x" + "y"×10）。
+    assert.equal(deepText.length, shallowText.length);
+    assert.ok(deepText.includes(`x${'y'.repeat(10)}`), 'the shallow branch keeps its full text');
+    assert.ok(shallowText.includes(`x${'y'.repeat(10)}`), 'the shallow branch keeps its full text');
+    assert.equal(deepFirst.limited, shallowFirst.limited);
+});
+
+test('thousands of unconnected prompts are collected in linear time', () => {
+    const prompt = {};
+    for (let index = 0; index < 8000; index += 1) {
+        prompt[`e${index}`] = { class_type: 'CLIPTextEncode', inputs: { text: `prompt ${index}` } };
+    }
+    prompt.u = { class_type: 'CLIPTextEncode', inputs: { text: 'used' } };
+    prompt.k = { class_type: 'KSampler', inputs: { seed: 1, positive: ['u', 0] } };
+    prompt.s = { class_type: 'SaveImage', inputs: { images: ['k', 0] } };
+    const started = Date.now();
+    const result = summarize({ prompt });
+    const elapsed = Date.now() - started;
+    assert.equal(result.unconnected.length, 200);
+    // 二次時間（数秒）に戻っていないこと。線形実装では数十ミリ秒。
+    assert.ok(elapsed < 2000, `elapsed ${elapsed}ms`);
+});
+
+test('suppression respects the display cap instead of hiding both sides', () => {
+    const prompt = {};
+    for (let index = 0; index < 210; index += 1) {
+        prompt[`c${index}`] = { class_type: 'CR Combine Prompt', inputs: { part1: `text${index}`, part2: '' } };
+    }
+    for (let index = 0; index < 210; index += 1) {
+        prompt[`z${index}`] = { class_type: 'CLIPTextEncode', inputs: { text: [`c${index}`, 0] } };
+    }
+    prompt.u = { class_type: 'CLIPTextEncode', inputs: { text: 'used' } };
+    prompt.k = { class_type: 'KSampler', inputs: { seed: 1, positive: ['u', 0] } };
+    prompt.s = { class_type: 'SaveImage', inputs: { images: ['k', 0] } };
+    const result = summarize({ prompt });
+    // 消費側が表示上限の後ろに回っても、本文がどちらからも消えない。
+    assert.ok(result.unconnected.length > 0);
+    assert.ok(texts(result.unconnected).some(text => /^text\d+$/.test(text)));
 });
