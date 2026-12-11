@@ -552,10 +552,34 @@
         return text;
     }
 
+    // graph ごとの inbound 索引（リンク名の大小を無視）。入力ごとの線形走査を
+    // 繰り返さないための索引で、graph は summarize の呼び出しごとに使い捨て。
+    const INBOUND_INDEX = new WeakMap();
+
+    function inboundIndexFor(graph) {
+        if (!graph || !graph.inbound) return null;
+        const cached = INBOUND_INDEX.get(graph);
+        if (cached) return cached;
+        const index = new Map();
+        for (const [nodeId, links] of graph.inbound) {
+            const byName = new Map();
+            for (const link of links || []) {
+                const key = String(link.name || '').toLowerCase();
+                // 同じ名前が複数ある場合は先勝ち（正規化後の既存挙動）。
+                if (!byName.has(key)) byName.set(key, link);
+            }
+            index.set(String(nodeId), byName);
+        }
+        INBOUND_INDEX.set(graph, index);
+        return index;
+    }
+
     function inboundLinkFor(graph, node, name) {
-        const links = graph?.inbound?.get(String(node.id)) || [];
-        const target = String(name || '').toLowerCase();
-        return links.find(link => String(link.name || '').toLowerCase() === target) || null;
+        const index = inboundIndexFor(graph);
+        if (!index || !node) return null;
+        const byName = index.get(String(node.id));
+        if (!byName) return null;
+        return byName.get(String(name || '').toLowerCase()) || null;
     }
 
     /**
@@ -660,6 +684,9 @@
     // prompt instead of several fragments.
     //
     const MAX_TEXT_DEPTH = 16;
+    // 結合（ConditioningConcat 等）の入れ子段数の上限。循環は経路の集合で先に
+    // 切るため、ここは病的に深い鎖だけを止める保険。超えたら部分結果＋limited.
+    const MAX_TEXT_NESTING = 32;
     // 連結を繰り返すグラフでは同じ部分木が何度も評価される。結果を経路を
     // またいで再利用し、合成文字列の長さと評価回数にも上限を置く。
     const MAX_TEXT_WORK = 20000;
@@ -825,11 +852,150 @@
         return node ? genericTextField(node) : '';
     }
 
-    /** そのフィールドに接続があるか（UI 形式は inbound にしか無い）。 */
-    function inboundLinkFor(graph, node, field) {
-        const links = graph.inbound.get(node.id);
-        if (!Array.isArray(links)) return null;
-        return links.find(link => String(link.name || '') === String(field)) || null;
+    /**
+     * リテラルの本文。パーツ本文やリンク区切りは境界の空白を保つ（trim しない）。
+     * @param {*} raw
+     * @returns {string}
+     */
+    function literalFieldText(raw) {
+        if (raw == null) return '';
+        if (typeof raw === 'string') return raw;
+        if (typeof raw === 'number' || typeof raw === 'boolean') return String(raw);
+        return '';
+    }
+
+    /** 入力キーの実表記（大小の違いを吸収して引く）。 */
+    function inputKeyOf(node, name) {
+        const inputs = (node && node.inputs) || {};
+        if (Object.prototype.hasOwnProperty.call(inputs, name)) return name;
+        const target = String(name || '').toLowerCase();
+        for (const key of Object.keys(inputs)) {
+            if (key.toLowerCase() === target) return key;
+        }
+        return '';
+    }
+
+    /** UI 形式（配列 inputs）の入力エントリ。link:null の未接続スロットも拾う。 */
+    function rawInputEntry(node, name) {
+        const list = node && node.raw && node.raw.inputs;
+        if (!Array.isArray(list)) return null;
+        const target = String(name || '').toLowerCase();
+        for (const item of list) {
+            if (item && String(item.name || '').toLowerCase() === target) return item;
+        }
+        return null;
+    }
+
+    /**
+     * 入力スロットの状態。linked=接続あり、unconnected=スロットは在るが未接続、
+     * absent=入力そのものが無い。UI 形式の link:null は unconnected とする。
+     * @param {{nodes: Map, inbound: Map}} graph
+     * @param {Object} node
+     * @param {string} name
+     * @returns {'linked'|'unconnected'|'absent'}
+     */
+    function inputSlotState(graph, node, name) {
+        if (inboundLinkFor(graph, node, name)) return 'linked';
+        const key = inputKeyOf(node, name);
+        if (key) {
+            const raw = node.inputs[key];
+            if (Array.isArray(raw)) return raw.length >= 1 ? 'linked' : 'unconnected';
+            return 'unconnected';
+        }
+        if (rawInputEntry(node, name)) return 'unconnected';
+        return 'absent';
+    }
+
+    /**
+     * リンク先1ホップの解決結果。解決不能（リンク先が無い・テンプレート）と
+     * 解決済みの空文字を区別する。
+     * @returns {{text: string, resolved: boolean}}
+     */
+    function linkedTextState(graph, originId, ctx) {
+        const origin = graph.nodes.get(String(originId));
+        if (!origin) return { text: '', resolved: false };
+        if (isTemplateNode(origin)) {
+            const id = String(origin.id);
+            if (ctx) {
+                if (ctx.notes) ctx.notes.add('template');
+                if (ctx.consumed) ctx.consumed.add(id);
+                if (Array.isArray(ctx.templates)) {
+                    ctx.templates.push({
+                        label: `${TEMPLATE_NODE_TYPE} (template)`,
+                        text: templateTextOf(origin),
+                    });
+                }
+            }
+            return { text: '', resolved: false };
+        }
+        return { text: resolveNodeText(origin, ctx), resolved: true };
+    }
+
+    /**
+     * 値ノード（PrimitiveString 等）のリテラル。パーツ本文・区切りの境界空白を
+     * 保つため trim しない。
+     * @param {Object} node
+     * @returns {string|null}
+     */
+    function literalValueOf(node) {
+        if (!node || isTemplateNode(node)) return null;
+        const resolver = node.resolver;
+        // 本文を持つノード（プロンプトエンコーダ・連結）はリンク解決に任せる。
+        // 値ノード（PrimitiveString 等）だけリテラルを直接読む。
+        if (resolver && (resolver.role === 'concat' || resolver.parts || resolver.partsPattern)) return null;
+        const fields = (resolver && Array.isArray(resolver.fields) ? resolver.fields : (legacyEncoderFields(node) || []))
+            .map(name => String(name).toLowerCase());
+        if (fields.some(name => name.includes('text') || name.includes('prompt'))) return null;
+        const key = inputKeyOf(node, 'value') ||
+            inputKeyOf(node, 'string') ||
+            inputKeyOf(node, 'text') ||
+            inputKeyOf(node, 'prompt');
+        if (!key) return null;
+        const raw = node.inputs[key];
+        if (raw == null || Array.isArray(raw)) return null;
+        return literalFieldText(raw);
+    }
+
+    /**
+     * フィールド解決の三状態版。テンプレート経由の欠けは resolved=false。
+     * @param {boolean} [untrimmed] リテラルの空白を保つ（パーツ本文・区切り用）
+     * @returns {{text: string, resolved: boolean}}
+     */
+    /**
+     * 値ノードのリテラルをリンク先として読む（trim しない）。組成に使った
+     * ノードは消費済みとして扱い、未接続の重複表示を出さない。
+     * @returns {{text: string, resolved: boolean}|null}
+     */
+    function literalLinkState(graph, originId, ctx) {
+        const origin = graph.nodes.get(String(originId));
+        const literal = literalValueOf(origin);
+        if (literal == null) return null;
+        if (ctx && ctx.consumed) ctx.consumed.add(String(origin.id));
+        return { text: literal, resolved: true };
+    }
+
+    function resolveFieldState(graph, node, field, ctx, untrimmed = false) {
+        const inboundLink = inboundLinkFor(graph, node, field);
+        if (inboundLink) {
+            if (untrimmed) {
+                const literal = literalLinkState(graph, inboundLink.originId, ctx);
+                if (literal) return literal;
+            }
+            return linkedTextState(graph, inboundLink.originId, ctx);
+        }
+        const key = inputKeyOf(node, field);
+        if (!key) return { text: '', resolved: false };
+        const raw = node.inputs[key];
+        if (raw == null) return { text: '', resolved: false };
+        if (Array.isArray(raw)) {
+            if (raw.length < 1) return { text: '', resolved: false };
+            if (untrimmed) {
+                const literal = literalLinkState(graph, raw[0], ctx);
+                if (literal) return literal;
+            }
+            return linkedTextState(graph, raw[0], ctx);
+        }
+        return { text: untrimmed ? literalFieldText(raw) : display(raw), resolved: true };
     }
 
     function resolveLinkedField(graph, node, field, ctx) {
@@ -841,6 +1007,10 @@
             const linkedNode = graph.nodes.get(String(inboundLink.originId));
             if (!linkedNode) return '';
             if (isTemplateNode(linkedNode)) {
+                // テンプレートは本文にならないが、消費済みとして扱う（帰属不明に
+                // 二重で出さないため）。注記と別エントリは残す（D-A6）。
+                const id = String(linkedNode.id);
+                if (ctx && ctx.consumed) ctx.consumed.add(id);
                 if (ctx && ctx.notes) ctx.notes.add('template');
                 if (ctx && Array.isArray(ctx.templates)) {
                     ctx.templates.push({
@@ -861,7 +1031,15 @@
             // テンプレートは生成文ではない。パーツとしては欠けとして扱い、
             // テンプレートである旨を注記に残す（D-A6）。
             if (isTemplateNode(origin)) {
+                const id = String(origin.id);
+                if (ctx && ctx.consumed) ctx.consumed.add(id);
                 if (ctx && ctx.notes) ctx.notes.add('template');
+                if (ctx && Array.isArray(ctx.templates)) {
+                    ctx.templates.push({
+                        label: `${TEMPLATE_NODE_TYPE} (template)`,
+                        text: templateTextOf(origin),
+                    });
+                }
                 return '';
             }
             return resolveNodeText(origin, ctx);
@@ -869,19 +1047,30 @@
         return display(raw);
     }
 
-    function delimiterFor(node, resolver, ctx) {
+    /**
+     * 区切りの三状態解決（D-A1 追補）。
+     *
+     * - 入力が無い → ノード既定の区切り
+     * - 空文字に解決 → 空区切り（欠けとして扱わない）
+     * - 解決できない → 欠け（本文は区切りなしで連結し、(incomplete) を付ける）
+     * @returns {{value: string, missing: boolean}}
+     */
+    function delimiterStateFor(node, resolver, ctx) {
         const field = resolver.delimiterField || 'delimiter';
-        const raw = node.inputs[field];
-        const text = Array.isArray(raw)
-            ? resolveLinkedField(ctx.graph, node, field, ctx)
-            : (raw == null ? '' : String(raw));
+        const fallback = resolver.defaultDelimiter == null ? '' : resolver.defaultDelimiter;
+        const state = inputSlotState(ctx.graph, node, field);
+        if (state === 'absent') return { value: fallback, missing: false };
+        const resolved = resolveFieldState(ctx.graph, node, field, ctx, true);
+        if (!resolved.resolved) return { value: '', missing: true };
+        const text = resolved.text;
         if (resolver.delimiterMode === 'named') {
-            return Object.prototype.hasOwnProperty.call(NAMED_DELIMITERS, text.toLowerCase())
-                ? NAMED_DELIMITERS[text.toLowerCase()]
+            const name = text.toLowerCase();
+            const value = Object.prototype.hasOwnProperty.call(NAMED_DELIMITERS, name)
+                ? NAMED_DELIMITERS[name]
                 : text;
+            return { value, missing: false };
         }
-        if (text) return text;
-        return resolver.defaultDelimiter == null ? '' : resolver.defaultDelimiter;
+        return { value: text, missing: false };
     }
 
     function resolverParts(node, resolver) {
@@ -911,13 +1100,19 @@
         }
         const consumedBefore = new Set(ctx.consumed);
         const truncationsBefore = ctx.truncations || 0;
+        // メモには「そのノードの解決で増えた注記」だけを残す。ctx 全体を保存
+        // すると、共有ノード経由で無関係な本文に注記が付く。
+        const notesBefore = ctx.notes ? new Set(ctx.notes) : null;
         const text = computeNodeText(node, ctx);
         // 深さ上限・work 予算・経路内循環で打ち切られた結果は、別の経路では
         // 解決できることがある。メモ化すると取得できる文字列まで落ちる。
         const truncated = (ctx.truncations || 0) !== truncationsBefore;
         if (ctx.memo && !truncated) {
             const consumed = [...ctx.consumed].filter(id => !consumedBefore.has(id));
-            ctx.memo.set(node.id, { text, consumed, notes: [...ctx.notes] });
+            const notes = notesBefore
+                ? [...ctx.notes].filter(note => !notesBefore.has(note))
+                : [...ctx.notes];
+            ctx.memo.set(node.id, { text, consumed, notes });
         }
         return text;
     }
@@ -951,30 +1146,40 @@
         try {
             if (resolver && resolver.role === 'concat') {
                 const values = [];
-                const delimiter = delimiterFor(node, resolver, ctx);
+                const delimiter = delimiterStateFor(node, resolver, ctx);
+                const separator = delimiter.missing ? '' : delimiter.value;
                 let length = 0;
-                let missing = false;
+                let missing = delimiter.missing;
                 for (const part of resolverParts(node, resolver)) {
-                    const hasKey = Object.prototype.hasOwnProperty.call(node.inputs || {}, part);
-                    const raw = node.inputs?.[part];
-                    const linked = (Array.isArray(raw) && raw.length >= 1) ||
-                        Boolean(inboundLinkFor(graph, node, part));
-                    const value = resolveLinkedField(graph, node, part, ctx);
-                    if (!value) {
-                        // キーとして存在するスロット（接続・空リテラル）は欠け。
-                        // キー自体が無い任意スロットは欠けに数えない（D-A1 追補）。
-                        if (hasKey || linked) missing = true;
+                    const slot = inputSlotState(graph, node, part);
+                    // キー自体が無い任意スロットは欠けに数えない（D-A1 追補）。
+                    if (slot === 'absent') continue;
+                    const resolved = resolveFieldState(graph, node, part, ctx, true);
+                    if (!resolved.resolved) {
+                        // 解決できないスロット（未接続・リンク先なし・テンプレート）は欠け。
+                        missing = true;
                         continue;
                     }
-                    if (values.length > 0) length += delimiter.length;
-                    if (values.length > 0 && length + value.length > MAX_RESOLVED_TEXT_LENGTH) break;
+                    const value = resolved.text;
+                    // 空リテラル・空に解決したリンクは欠け（D-A1 追補）。
+                    if (!value) {
+                        missing = true;
+                        continue;
+                    }
+                    if (values.length > 0) {
+                        if (length + separator.length + value.length > MAX_RESOLVED_TEXT_LENGTH) {
+                            missing = true;
+                            break;
+                        }
+                        length += separator.length;
+                    }
                     length += value.length;
                     values.push(value);
                 }
                 if (missing) ctx.notes.add('incomplete');
                 if (values.length === 0) return '';
                 ctx.consumed.add(node.id);
-                const joined = values.join(delimiter);
+                const joined = values.join(separator);
                 // 連結経路も非連結経路と同じ上限で切り詰める（表示の上限に
                 // 経路ごとの差を作らない）。
                 return joined.length > MAX_RESOLVED_TEXT_LENGTH
@@ -1179,12 +1384,43 @@
      * @param {Object} node
      * @returns {string[]|null}
      */
-    function conditioningCombineParts(node) {
+    function conditioningCombineParts(node, graph) {
         if (!node) return null;
         const fixed = CONDITIONING_COMBINE_PARTS.get(node.type);
         if (!fixed) return null;
-        const present = fixed.filter(key => Object.prototype.hasOwnProperty.call(node.inputs || {}, key));
-        return present.length > 0 ? present : null;
+        // UI 形式の接続は inbound にしか無いため、キーの有無ではなくスロットの
+        // 状態で判定する。どれも繋がっていなければ結合として扱わない。
+        const slots = fixed.map(key => ({ key, state: inputSlotState(graph, node, key) }));
+        return slots.some(slot => slot.state !== 'absent') ? slots : null;
+    }
+
+    /** 結合入力のリンク（UI 形式の inbound を優先し、API 形式は配列）。 */
+    function conditioningInputLink(graph, node, name) {
+        const inboundLink = inboundLinkFor(graph, node, name);
+        if (inboundLink) {
+            return { originId: String(inboundLink.originId), originSlot: inboundLink.originSlot };
+        }
+        const key = inputKeyOf(node, name);
+        if (!key) return null;
+        const raw = node.inputs[key];
+        if (!Array.isArray(raw) || raw.length < 1) return null;
+        return { originId: String(raw[0]), originSlot: raw[1] };
+    }
+
+    /**
+     * 結合入力が「解決済みの空」かどうか（D-A2: 空エンコーダは空として連結）。
+     * 空エンコーダ以外（未知ノード・リンクなし）は未解決として null を返す。
+     * @returns {{missing: boolean}|null}
+     */
+    function combinePartEmptyState(graph, link, state) {
+        const origin = graph.nodes.get(String(link.originId));
+        if (!origin) return null;
+        if (isTemplateNode(origin)) return null;
+        if (!isTextCarrier(origin)) return null;
+        const ctx = createTextContext(graph, state);
+        const text = resolveNodeText(origin, ctx);
+        if (text) return { missing: false, text };
+        return { missing: true, notes: ctx.notes, templates: ctx.templates, consumed: ctx.consumed };
     }
 
     /**
@@ -1192,6 +1428,33 @@
      * @param {Iterable<string>} notes
      * @returns {string}
      */
+    /**
+     * ラベル末尾の注記を (base, notes) に分解する。外側の連結・部品列挙で
+     * 内側の注記を落とさず、二重括弧にしないために使う。
+     * @param {string} label
+     * @returns {{base: string, notes: Set<string>}}
+     */
+    function splitLabelNote(label) {
+        const text = String(label == null ? '' : label);
+        const match = text.match(/ \(((?:incomplete|parts|template)(?:, (?:incomplete|parts|template))*)\)$/);
+        if (!match) return { base: text, notes: new Set() };
+        return { base: text.slice(0, match.index), notes: new Set(match[1].split(', ')) };
+    }
+
+    /**
+     * ラベルの注記を合成する（既存の注記＋追加注記を1つの括弧にまとめる）。
+     * @param {string} label
+     * @param {Iterable<string>} [extraNotes]
+     * @returns {string}
+     */
+    function composeLabel(label, extraNotes) {
+        const split = splitLabelNote(label);
+        for (const note of extraNotes || []) {
+            if (note) split.notes.add(note);
+        }
+        return split.base + noteSuffix(split.notes);
+    }
+
     function noteSuffix(notes) {
         const order = ['incomplete', 'parts', 'template'];
         const set = notes instanceof Set ? notes : new Set(notes || []);
@@ -1199,9 +1462,13 @@
         return words.length > 0 ? ` (${words.join(', ')})` : '';
     }
 
-    function textNodesFrom(graph, startId, outputSlot, budget, portName = '', textState = null) {
+    function textNodesFrom(graph, startId, outputSlot, budget, portName = '', textState = null, options = null) {
         const found = [];
         const templates = [];
+        const templateSeen = new Set();
+        // 結合の入れ子段数と、その経路上の結合ノード（循環検出）。
+        const nesting = options && Number.isInteger(options.nesting) ? options.nesting : 0;
+        const chain = options && options.chain instanceof Set ? options.chain : new Set();
         const seen = new Set();
         const foundSeen = new Set();
         const promptNodeIds = new Set();
@@ -1219,7 +1486,10 @@
             if (isTemplateNode(node)) {
                 // テンプレートは生成文ではない（D-A6）。帰属不明側に注記付きで残す。
                 const templateText = templateTextOf(node);
-                templates.push({ label: `${TEMPLATE_NODE_TYPE} (template)`, text: templateText });
+                addUniqueBounded(templates, templateSeen, {
+                    label: `${TEMPLATE_NODE_TYPE} (template)`,
+                    text: templateText,
+                }, budget);
                 promptNodeIds.add(id);
                 continue;
             }
@@ -1229,7 +1499,7 @@
                 for (const consumedId of ctx.consumed) promptNodeIds.add(consumedId);
                 if (ctx.notes && ctx.notes.size > 0) notes = ctx.notes;
                 for (const template of ctx.templates || []) {
-                    templates.push(template);
+                    addUniqueBounded(templates, templateSeen, template, budget);
                 }
             } else {
                 // Catalogue §4.1: an unknown node holding prompt text in a
@@ -1249,54 +1519,106 @@
             const zeroed = current.zeroed || /^ConditioningZeroOut$/i.test(node.type);
             // D-A2: 条件付けの結合。同一役割で全入力が解決できたら入力順に連結し、
             // 解決できない入力やゼロ化入りなら部品列挙＋(parts) に格下げする。
-            const combineParts = conditioningCombineParts(node);
+            const combineParts = conditioningCombineParts(node, graph);
             if (combineParts && combineParts.length > 0) {
+                // 循環・深い入れ子は例外にせず、部分結果＋limited で返す。
+                if (nesting >= MAX_TEXT_NESTING || chain.has(id)) {
+                    budget.exhausted = true;
+                    continue;
+                }
                 const texts = [];
                 const partEntries = [];
+                // 部品にテンプレートが混ざったことは、部品列挙のどの行でも分かる
+                // ようにする（テンプレート自体は本文を持たないため）。
+                const partsNotes = [];
                 let partsMode = false;
+                let length = 0;
+                const nestedOptions = { nesting: nesting + 1, chain: new Set(chain).add(id) };
                 for (const part of combineParts) {
                     if (!consumeGraphWork(budget)) { partsMode = true; break; }
-                    const raw = node.inputs?.[part];
-                    if (!Array.isArray(raw) || raw.length < 1) {
+                    // 入力そのものが無い／未接続は未解決（片側欠けを連結しない）。
+                    if (part.state !== 'linked') {
+                        partsMode = true;
+                        continue;
+                    }
+                    const link = conditioningInputLink(graph, node, part.key);
+                    if (!link) {
                         partsMode = true;
                         continue;
                     }
                     const nested = textNodesFrom(
                         graph,
-                        String(raw[0]),
-                        raw[1],
+                        link.originId,
+                        link.originSlot,
                         budget,
                         current.portName,
                         state,
+                        nestedOptions,
                     );
                     for (const nestedId of nested.promptNodeIds) promptNodeIds.add(nestedId);
-                    for (const template of nested.templates) templates.push(template);
-                    if (nested.entries.length === 0 || nested.entries.some(entry => entry.zeroed)) {
+                    for (const template of nested.templates) {
+                        addUniqueBounded(templates, templateSeen, template, budget);
+                    }
+                    // テンプレートが部品に混ざった場合は注記として残す。
+                    const partNotes = nested.templates.length > 0 ? ['template'] : [];
+                    if (partNotes.length > 0 && !partsNotes.includes('template')) partsNotes.push('template');
+                    if (nested.entries.some(entry => entry.zeroed)) {
                         partsMode = true;
-                        if (nested.entries.length > 0) partEntries.push(nested.entries);
+                        if (nested.entries.length > 0) partEntries.push({ entries: nested.entries, notes: partNotes });
                         continue;
                     }
-                    texts.push(nested.entries.map(entry => entry.text).join(''));
-                    partEntries.push(nested.entries);
+                    if (nested.entries.length === 0) {
+                        // 空エンコーダは空として連結する（D-A2）。未知の空は未解決。
+                        const empty = combinePartEmptyState(graph, link, state);
+                        if (empty && empty.missing) {
+                            for (const template of empty.templates || []) {
+                                addUniqueBounded(templates, templateSeen, template, budget);
+                            }
+                            const emptyNotes = (empty.templates || []).length > 0 ? ['template'] : [];
+                            if (emptyNotes.length > 0 && !partsNotes.includes('template')) partsNotes.push('template');
+                            partEntries.push({ entries: [], notes: emptyNotes });
+                            continue;
+                        }
+                        partsMode = true;
+                        continue;
+                    }
+                    const partText = nested.entries.map(entry => entry.text).join('');
+                    if (!partText) {
+                        partEntries.push({ entries: nested.entries, notes: partNotes });
+                        continue;
+                    }
+                    texts.push(partText);
+                    partEntries.push({ entries: nested.entries, notes: partNotes });
                 }
                 if (partsMode) {
-                    for (const entries of partEntries) {
-                        for (const entry of entries) {
+                    for (const part of partEntries) {
+                        for (const entry of part.entries) {
                             const item = {
-                                label: entry.label + noteSuffix(['parts']),
+                                label: composeLabel(entry.label, ['parts', ...partsNotes, ...(part.notes || [])]),
                                 text: entry.text,
                             };
-                            if (entry.zeroed) item.zeroed = true;
+                            // 外側がゼロ化されている場合、部品の本文も有効ではない。
+                            if (entry.zeroed || zeroed) item.zeroed = true;
                             if (!addUniqueBounded(found, foundSeen, item, budget)) break;
                         }
                     }
                     continue;
                 }
                 // 区切りなしで連結する（追補2: 実際の生成プロンプトの形に合わせる）。
-                const joined = texts.join('');
+                let joined = '';
+                let truncated = false;
+                for (const text of texts) {
+                    if (length + text.length > MAX_RESOLVED_TEXT_LENGTH) {
+                        truncated = true;
+                        break;
+                    }
+                    length += text.length;
+                    joined += text;
+                }
+                if (truncated) noteTextTruncation({ shared: state, truncations: state.truncations || 0 });
                 if (joined) {
                     promptNodeIds.add(id);
-                    const entry = { label: node.title, text: joined };
+                    const entry = { label: node.title + noteSuffix(truncated ? ['incomplete'] : []), text: joined };
                     if (zeroed) entry.zeroed = true;
                     if (!addUniqueBounded(found, foundSeen, entry, budget)) break;
                 }
@@ -1408,6 +1730,12 @@
             // として帰属させず、呼び出し側が注記付きで残せるようにする。
             const zeroed = inherit.zeroed === true || /^ConditioningZeroOut$/i.test(node.type);
             if (isTextCarrier(node)) {
+                ports.push({ port: inherit.port || 'positive', link: { originId: node.id, originSlot: 0 }, zeroed });
+                return;
+            }
+            // 条件付けの結合は入力順の連結を下流の解決に任せる（1 本のプロンプト
+            // として扱う）。ここで辿ると片側だけが positive に載る。
+            if (conditioningCombineParts(node, graph)) {
                 ports.push({ port: inherit.port || 'positive', link: { originId: node.id, originSlot: 0 }, zeroed });
                 return;
             }
@@ -1687,7 +2015,7 @@
                                 continue;
                             }
                             if (!addUniqueBounded(destination, destinationSeen, entry, budget)) break;
-                            samplerContributions.push({ sampler, port, text: entry.text });
+                            samplerContributions.push({ sampler, port, text: entry.text, label: entry.label });
                         }
                         if (budget.exhausted) break;
                     }
@@ -1729,14 +2057,26 @@
                 const seenTexts = new Set(samplerSources.map(sampler => samplerTexts(port, sampler)));
                 return seenTexts.size > 1;
             };
-            const multiSamplerLabels = samplerDisagrees('positive') || samplerDisagrees('negative');
-            const samplerLabelFor = (port, text) => {
-                const found = samplerContributions.find(item => item.port === port && item.text === text);
-                return found ? `${found.sampler.type} #${found.sampler.id}` : '';
+            // 複数出力のグラフは出力名で区別できるので、段階ラベルで上書きしない。
+            const multiSamplerLabels = outputs.length === 1 &&
+                (samplerDisagrees('positive') || samplerDisagrees('negative'));
+            const samplerLabelFor = (port, item) => {
+                // 本文とラベルの両方が一致する寄与だけを確かな帰属とする。
+                const exact = samplerContributions.find(candidate =>
+                    candidate.port === port &&
+                    candidate.text === item.text &&
+                    candidate.label === item.label);
+                if (exact) return `${exact.sampler.type} #${exact.sampler.id}`;
+                // 本文だけの一致は、その本文を出したサンプラーが 1 つに限るときだけ使う
+                // （同じ本文で注記だけ違う場合の誤帰属を避ける）。
+                const byText = samplerContributions.filter(candidate =>
+                    candidate.port === port && candidate.text === item.text);
+                if (byText.length !== 1) return '';
+                return `${byText[0].sampler.type} #${byText[0].sampler.id}`;
             };
             const labelFor = (item, port) => {
                 if (!multiSamplerLabels) return entryLabel(item);
-                const identity = samplerLabelFor(port, item.text);
+                const identity = samplerLabelFor(port, item);
                 return identity ? `${identity}${noteSuffixOf(item.label)}` : entryLabel(item);
             };
             for (const item of positive) {
@@ -1803,16 +2143,39 @@
             if (!hasGenerationAnchor) break;
             if (!consumeGraphWork(budget)) break;
             if (connectedPromptIds.has(node.id)) continue;
+            // テンプレートは生成文ではないが、本文は帰属不明として残す（D-A6）。
+            // 到達性では落とさず、素の本文としても出さない。
+            if (isTemplateNode(node)) {
+                if (!addUniqueBounded(result.unattributed, resultSeen.unattributed, {
+                    label: `${TEMPLATE_NODE_TYPE} (template)`,
+                    text: templateTextOf(node),
+                }, budget)) break;
+                continue;
+            }
             const carrier = isTextCarrier(node);
             if (!carrier && !reachableFromOutputs.has(node.id)) continue;
             let text = '';
+            let notes = null;
+            let templates = [];
             if (carrier) {
                 const ctx = createTextContext(graph, textState);
                 text = resolveNodeText(node, ctx);
+                notes = ctx.notes;
+                templates = ctx.templates || [];
             } else {
                 text = genericTextField(node);
             }
-            if (text) addUniqueBounded(result.unconnected, resultSeen.unconnected, { label: node.title, text }, budget);
+            // 未接続のエンコーダがテンプレートを指している場合は、本文の代わりに
+            // テンプレートを帰属不明へ回す。
+            for (const template of templates) {
+                if (!addUniqueBounded(result.unattributed, resultSeen.unattributed, template, budget)) break;
+            }
+            if (text) {
+                addUniqueBounded(result.unconnected, resultSeen.unconnected, {
+                    label: node.title + noteSuffix(notes),
+                    text,
+                }, budget);
+            }
         }
         // 生成アンカーが無い後処理グラフは、意味のある事実だけを抽出する。
         if (!hasGenerationAnchor) {
