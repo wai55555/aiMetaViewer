@@ -972,12 +972,10 @@
             inputKeyOf(node, 'prompt');
         if (!key) return null;
         const raw = node.inputs[key];
-        if (raw == null || Array.isArray(raw)) return null;
-        const text = literalFieldText(raw);
-        if (!text) return null;
-        // 数値・真偽値は本文（パーツ）ではない。連結に混ぜない。
-        if (NON_TEXT_VALUE.test(text.trim())) return null;
-        return text;
+        // 型で判定する: 文字列リテラルだけを本文として扱い、数値・真偽値は
+        // 本文ではない（"2024" のような文字列は本文として読む）。
+        if (typeof raw !== 'string') return null;
+        return raw || null;
     }
 
     /**
@@ -1121,8 +1119,11 @@
     }
 
     function resolveNodeText(node, ctx) {
-        if (ctx.memo && ctx.memo.has(node.id)) {
-            const cached = ctx.memo.get(node.id);
+        // 深さ上限の効果は残り深さで決まるため、メモ鍵に含める（深い経路の
+        // 部分結果が浅い経路の結果を上書きしない）。
+        const memoKey = `${node.id}\u0000${MAX_TEXT_DEPTH - ctx.depth}`;
+        if (ctx.memo && ctx.memo.has(memoKey)) {
+            const cached = ctx.memo.get(memoKey);
             for (const id of cached.consumed) ctx.consumed.add(id);
             // 注記もメモに含める（メモ命中でも同じ注記が出る）。
             if (Array.isArray(cached.notes)) for (const note of cached.notes) ctx.notes.add(note);
@@ -1130,6 +1131,7 @@
         }
         const consumedBefore = new Set(ctx.consumed);
         const truncationsBefore = ctx.truncations || 0;
+        const cutsBefore = ctx.cuts || 0;
         // メモには「そのノードの解決で付いた注記」だけを残す。解決中は専用の
         // 集合に書かせ、外側に既にある同種の注記と混ざらないようにする
         // （別経路で単体表示したときに注記が消えない）。
@@ -1147,10 +1149,12 @@
         }
         // 深さ上限・work 予算・経路内循環で打ち切られた結果は、別の経路では
         // 解決できることがある。メモ化すると取得できる文字列まで落ちる。
-        const truncated = (ctx.truncations || 0) !== truncationsBefore;
-        if (ctx.memo && !truncated) {
+        // 長さ上限による切り詰めは経路に依存しないため、メモ化してよい
+        // （共有部品の評価回数が指数的に増えるのを防ぐ）。
+        const cut = (ctx.cuts || 0) !== cutsBefore;
+        if (ctx.memo && !cut) {
             const consumed = [...ctx.consumed].filter(id => !consumedBefore.has(id));
-            ctx.memo.set(node.id, { text, consumed, notes: [...ownNotes] });
+            ctx.memo.set(memoKey, { text, consumed, notes: [...ownNotes] });
         }
         return text;
     }
@@ -1158,6 +1162,17 @@
     function noteTextTruncation(ctx) {
         ctx.truncations = (ctx.truncations || 0) + 1;
         if (ctx.shared) ctx.shared.truncations = (ctx.shared.truncations || 0) + 1;
+    }
+
+    /**
+     * 経路に依存する打ち切り（深さ・作業量・経路内循環）。同じノードでも別の
+     * 経路なら解決できることがあるため、この結果はメモ化しない。
+     * 長さ上限による切り詰めは経路に依存しないので、こちらには数えない。
+     */
+    function noteTextCut(ctx) {
+        noteTextTruncation(ctx);
+        ctx.cuts = (ctx.cuts || 0) + 1;
+        if (ctx.shared) ctx.shared.cuts = (ctx.shared.cuts || 0) + 1;
     }
 
     function computeNodeText(node, ctx) {
@@ -1170,12 +1185,18 @@
             return '';
         }
         if (!resolver && !fields) return '';
-        if (ctx.seen.has(node.id) || ctx.depth >= MAX_TEXT_DEPTH) {
+        if (ctx.depth >= MAX_TEXT_DEPTH) {
+            // 深さ上限は残り深さで決まる（メモ鍵に残り深さを含める）。
             noteTextTruncation(ctx);
             return '';
         }
+        if (ctx.seen.has(node.id)) {
+            // 経路内循環は経路依存。メモ化しない。
+            noteTextCut(ctx);
+            return '';
+        }
         if (ctx.work && ctx.work.remaining <= 0) {
-            noteTextTruncation(ctx);
+            noteTextCut(ctx);
             return '';
         }
         if (ctx.work) ctx.work.remaining -= 1;
@@ -1278,6 +1299,8 @@
             work: shared.work,
             shared,
             truncations: 0,
+            // 経路依存の打ち切り回数（メモ化の可否を決める）。
+            cuts: 0,
             // 解決結果に付ける注記（incomplete / parts / template）。
             notes: new Set(),
             // フィールドのリンク先がテンプレートだった場合の別エントリ。
@@ -1610,7 +1633,7 @@
                         state,
                         nestedOptions,
                     );
-                    if (!cachedPart && state.partMemo && !budget.exhausted && !nested.cut) {
+                    if (!cachedPart && state.partMemo && !nested.cut) {
                         state.partMemo.set(partKey, nested);
                     }
                     for (const nestedId of nested.promptNodeIds) promptNodeIds.add(nestedId);
@@ -1670,29 +1693,42 @@
                 }
                 // 区切りなしで連結する（追補2: 実際の生成プロンプトの形に合わせる）。
                 let joined = '';
-                for (const text of texts) {
+                let copyCut = false;
+                for (let index = 0; index < texts.length; index += 1) {
+                    const text = texts[index];
                     const remaining = MAX_RESOLVED_TEXT_LENGTH - length;
                     if (remaining <= 0) {
+                        // 以降の部品は入らない。
                         truncated = true;
                         break;
                     }
-                    const added = text.length > remaining ? text.slice(0, remaining) : text;
+                    let added = text.length > remaining ? text.slice(0, remaining) : text;
+                    if (added.length < text.length) truncated = true;
                     // コピー量も作業量に入れる（倍々に膨らむ共有部品を止める）。
-                    // 予算切れは打ち切り扱いにして、そこまでの部分結果を返す。
-                    if (!chargeCopyWork(budget, added.length)) {
+                    // 予算が足りない場合は、残りに見合う長さへ切り詰めて部分結果を
+                    // 返す（先頭の部品が丸ごと落ちないようにする）。
+                    const affordable = Math.max(0, budget.remaining) * COPIED_CHARS_PER_WORK;
+                    if (added.length > affordable) {
+                        added = added.slice(0, affordable);
+                        copyCut = true;
                         truncated = true;
-                        break;
                     }
-                    joined += added;
-                    length += added.length;
-                    if (added.length < text.length) {
-                        // 先頭の部品だけで上限を超える場合も、切り詰めて部分結果を
-                        // 返す（部品の順序で結果が消えないようにする）。
-                        truncated = true;
+                    if (added) {
+                        chargeCopyWork(budget, added.length);
+                        joined += added;
+                        length += added.length;
+                    }
+                    if (copyCut) break;
+                    if (length >= MAX_RESOLVED_TEXT_LENGTH) {
+                        // 上限に達した。後ろに部品が残っていれば打ち切り。
+                        if (index + 1 < texts.length) truncated = true;
                         break;
                     }
                 }
-                if (truncated) noteTextTruncation({ shared: state, truncations: state.truncations || 0 });
+                if (truncated || copyCut) {
+                    noteTextTruncation({ shared: state, truncations: state.truncations || 0 });
+                }
+                if (copyCut) noteTextCut({ shared: state, cuts: state.cuts || 0 });
                 if (joined) {
                     promptNodeIds.add(id);
                     const labels = truncated ? [...innerNotes, 'incomplete'] : innerNotes;
@@ -2249,6 +2285,7 @@
             let text = '';
             let notes = null;
             let templates = [];
+            let consumed = null;
             if (carrier) {
                 const ctx = createTextContext(graph, textState);
                 text = resolveNodeText(node, ctx);
@@ -2257,6 +2294,7 @@
                 for (const consumedId of ctx.consumed) {
                     if (consumedId !== String(node.id)) consumedByCandidates.add(consumedId);
                 }
+                consumed = ctx.consumed;
             } else {
                 text = genericTextField(node);
             }
@@ -2266,11 +2304,28 @@
                 if (!addUniqueBounded(result.unattributed, resultSeen.unattributed, template, budget)) break;
             }
             if (text) {
-                unconnectedCandidates.push({ node, text, notes });
+                unconnectedCandidates.push({ node, text, notes, consumed: consumed || new Set() });
             }
         }
+        // 他の未接続ノードが消費した本文は出さない。ただし相互参照（A が B を、
+        // B が A をパーツに持つ）の場合は、どちらも落とさない。
+        const suppressed = new Set();
         for (const candidate of unconnectedCandidates) {
-            if (consumedByCandidates.has(String(candidate.node.id))) continue;
+            const id = String(candidate.node.id);
+            for (const consumer of unconnectedCandidates) {
+                if (consumer === candidate) continue;
+                if (!consumer.consumed.has(id)) continue;
+                // 相手もこちらを消費しているなら相互参照。
+                if (candidate.consumed.has(String(consumer.node.id))) continue;
+                suppressed.add(id);
+                break;
+            }
+        }
+        if (unconnectedCandidates.length > 0 && suppressed.size === unconnectedCandidates.length) {
+            suppressed.clear();
+        }
+        for (const candidate of unconnectedCandidates) {
+            if (suppressed.has(String(candidate.node.id))) continue;
             if (!addUniqueBounded(result.unconnected, resultSeen.unconnected, {
                 label: candidate.node.title + noteSuffix(candidate.notes),
                 text: candidate.text,

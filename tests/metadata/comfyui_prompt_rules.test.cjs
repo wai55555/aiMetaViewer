@@ -697,3 +697,60 @@ test('samplers that share a prompt are both named in the stage label', () => {
     assert.match(labels(result.positive)[0], /KSampler #5/);
     assert.deepEqual(texts(result.negative), ['neg two', 'neg one']);
 });
+
+/* ------------------------- 長さ上限の切り詰めと作業予算の打ち切り */
+
+test('a chain of concatenating pairs keeps the later prompts visible', () => {
+    // 各段に相異なる 2 ノードがあり、どちらも前段の 2 ノードを部品に持つ。
+    // 全段が長さ上限の切り詰め対象になる構成。
+    const prompt = {
+        '0a': { class_type: 'CLIPTextEncode', inputs: { text: 'alpha '.repeat(400) } },
+        '0b': { class_type: 'CLIPTextEncode', inputs: { text: 'beta '.repeat(400) } },
+    };
+    for (let stage = 1; stage <= 15; stage += 1) {
+        const prev = stage === 1 ? ['0a', '0b'] : [`${stage - 1}a`, `${stage - 1}b`];
+        for (const tag of ['a', 'b']) {
+            prompt[`${stage}${tag}`] = {
+                class_type: 'CR Text Concatenate',
+                inputs: { text1: [prev[0], 0], text2: [prev[1], 0], separator: ' ' },
+            };
+        }
+    }
+    prompt.p = { class_type: 'CLIPTextEncode', inputs: { text: ['15a', 0] } };
+    prompt.n = { class_type: 'CLIPTextEncode', inputs: { text: 'negative prompt' } };
+    prompt.k = { class_type: 'KSampler', inputs: { seed: 1, positive: ['p', 0], negative: ['n', 0] } };
+    prompt.s = { class_type: 'SaveImage', inputs: { images: ['k', 0] } };
+    const result = summarize({ prompt });
+    assert.equal(result.positive.length, 1);
+    assert.ok(texts(result.positive)[0].length > 0);
+    assert.match(labels(result.positive)[0], /\(incomplete\)$/);
+    // 後続の negative が作業量の枯渇で消えない。
+    assert.deepEqual(texts(result.negative), ['negative prompt']);
+    assert.equal(result.limited, true);
+});
+
+test('an unknown value node with a numeric-looking string is text, not a gap', () => {
+    const result = summarize({ prompt: {
+        '1': { class_type: 'SomeStringHolder', inputs: { value: '2024' } },
+        '2': { class_type: 'CR Combine Prompt', inputs: { part1: ['1', 0], part2: 'cat' } },
+        '3': { class_type: 'CLIPTextEncode', inputs: { text: ['2', 0] } },
+        '4': { class_type: 'KSampler', inputs: { seed: 1, positive: ['3', 0] } },
+        '5': { class_type: 'SaveImage', inputs: { images: ['4', 0] } },
+    } });
+    assert.deepEqual(texts(result.positive), ['2024,cat']);
+    assert.equal(/\(incomplete\)/.test(labels(result.positive)[0]), false);
+});
+
+test('mutually referencing unconnected nodes are still reported', () => {
+    const result = summarize({ prompt: {
+        '1': { class_type: 'CR Text Concatenate', inputs: { text1: ['2', 0], text2: ['3', 0], separator: ' ' } },
+        '2': { class_type: 'CR Text Concatenate', inputs: { text1: ['1', 0], text2: ['3', 0], separator: ' ' } },
+        '3': { class_type: 'PrimitiveString', inputs: { value: 'seed' } },
+        '4': { class_type: 'CLIPTextEncode', inputs: { text: 'used' } },
+        '5': { class_type: 'KSampler', inputs: { seed: 1, positive: ['4', 0] } },
+        '6': { class_type: 'SaveImage', inputs: { images: ['5', 0] } },
+    } });
+    assert.deepEqual(texts(result.positive), ['used']);
+    assert.ok(result.unconnected.length >= 1, 'the cycle must not hide both nodes');
+    assert.ok(texts(result.unconnected).some(text => /seed/.test(text)));
+});
