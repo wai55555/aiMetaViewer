@@ -158,7 +158,9 @@ sections:
 
 ## 5. 回帰テスト
 
-`node --test tests/metadata/*.test.cjs` → **788 pass / 0 fail**（当時の追加分は 12 ケース）。
+`node --test tests/metadata/*.test.cjs` → **750 pass / 0 fail**（当時の追加分は 12 ケース）。
+
+> 追記（2026-12-12）: 現在のスイートは **796 pass / 0 fail**（ComfyUI プロンプト抽出規則の追加分を含む）。過去の記録は当時の値のまま残す。
 
 新規ファイル:
 

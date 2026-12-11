@@ -17,6 +17,9 @@
     const GUIDER_CHAIN_TYPE = /(?:Guider|MiniMaxH3Director)/i;
     const LORA_TYPE = /LoraLoader/i;
     const MAX_GRAPH_WORK = 100000;
+    // 連結でコピーした文字数 1 作業単位あたりの目安。文字列の肥大そのものを
+    // 予算で頭打ちにするための換算で、既存の作業量の粒度を変えない。
+    const COPIED_CHARS_PER_WORK = 256;
     const MAX_GRAPH_LINKS = 20000;
     const MAX_SUMMARY_ITEMS = 200;
     const MAX_SUMMARY_OUTPUTS = 100;
@@ -623,6 +626,23 @@
         return true;
     }
 
+    /**
+     * 文字列のコピー量を作業予算に計上する。共有部品を倍々に連結する形でも、
+     * コピーの総量が予算の範囲に収まる。
+     * @param {{remaining: number, exhausted: boolean}} budget
+     * @param {number} length
+     * @returns {boolean} 予算が残っているか
+     */
+    function chargeCopyWork(budget, length) {
+        if (!budget || !(length > 0)) return true;
+        budget.remaining -= Math.ceil(length / COPIED_CHARS_PER_WORK);
+        if (budget.remaining <= 0) {
+            budget.exhausted = true;
+            return false;
+        }
+        return true;
+    }
+
     function addUniqueBounded(items, seen, item, budget) {
         // ゼロ化された条件付けと有効なプロンプトは別物として扱う。同じ本文でも
         // 片方が他方を打ち消してはいけない。
@@ -953,7 +973,11 @@
         if (!key) return null;
         const raw = node.inputs[key];
         if (raw == null || Array.isArray(raw)) return null;
-        return literalFieldText(raw);
+        const text = literalFieldText(raw);
+        if (!text) return null;
+        // 数値・真偽値は本文（パーツ）ではない。連結に混ぜない。
+        if (NON_TEXT_VALUE.test(text.trim())) return null;
+        return text;
     }
 
     /**
@@ -1077,7 +1101,13 @@
         if (Array.isArray(resolver.parts)) return resolver.parts;
         if (!resolver.partsPattern) return [];
         const pattern = new RegExp(resolver.partsPattern);
-        const keys = Object.keys(node.inputs || {}).filter(key => pattern.test(key));
+        // UI 形式では未接続・リンクのスロットが raw.inputs にしか無いため、
+        // 実入力の名前も候補に含める（値の解決は shared の解決器が行う）。
+        const names = new Set(Object.keys(node.inputs || {}));
+        for (const entry of (Array.isArray(node.raw && node.raw.inputs) ? node.raw.inputs : [])) {
+            if (entry && typeof entry.name === 'string') names.add(entry.name);
+        }
+        const keys = Array.from(names).filter(key => pattern.test(key));
         if (resolver.sort === 'numeric') {
             const number = key => {
                 const match = key.match(/\d+/);
@@ -1100,19 +1130,27 @@
         }
         const consumedBefore = new Set(ctx.consumed);
         const truncationsBefore = ctx.truncations || 0;
-        // メモには「そのノードの解決で増えた注記」だけを残す。ctx 全体を保存
-        // すると、共有ノード経由で無関係な本文に注記が付く。
-        const notesBefore = ctx.notes ? new Set(ctx.notes) : null;
-        const text = computeNodeText(node, ctx);
+        // メモには「そのノードの解決で付いた注記」だけを残す。解決中は専用の
+        // 集合に書かせ、外側に既にある同種の注記と混ざらないようにする
+        // （別経路で単体表示したときに注記が消えない）。
+        const parentNotes = ctx.notes || null;
+        const ownNotes = new Set();
+        ctx.notes = ownNotes;
+        let text;
+        try {
+            text = computeNodeText(node, ctx);
+        } finally {
+            ctx.notes = parentNotes || ownNotes;
+        }
+        if (parentNotes) {
+            for (const note of ownNotes) parentNotes.add(note);
+        }
         // 深さ上限・work 予算・経路内循環で打ち切られた結果は、別の経路では
         // 解決できることがある。メモ化すると取得できる文字列まで落ちる。
         const truncated = (ctx.truncations || 0) !== truncationsBefore;
         if (ctx.memo && !truncated) {
             const consumed = [...ctx.consumed].filter(id => !consumedBefore.has(id));
-            const notes = notesBefore
-                ? [...ctx.notes].filter(note => !notesBefore.has(note))
-                : [...ctx.notes];
-            ctx.memo.set(node.id, { text, consumed, notes });
+            ctx.memo.set(node.id, { text, consumed, notes: [...ownNotes] });
         }
         return text;
     }
@@ -1150,6 +1188,7 @@
                 const separator = delimiter.missing ? '' : delimiter.value;
                 let length = 0;
                 let missing = delimiter.missing;
+                let truncated = false;
                 for (const part of resolverParts(node, resolver)) {
                     const slot = inputSlotState(graph, node, part);
                     // キー自体が無い任意スロットは欠けに数えない（D-A1 追補）。
@@ -1168,7 +1207,7 @@
                     }
                     if (values.length > 0) {
                         if (length + separator.length + value.length > MAX_RESOLVED_TEXT_LENGTH) {
-                            missing = true;
+                            truncated = true;
                             break;
                         }
                         length += separator.length;
@@ -1176,15 +1215,21 @@
                     length += value.length;
                     values.push(value);
                 }
-                if (missing) ctx.notes.add('incomplete');
                 if (values.length === 0) return '';
                 ctx.consumed.add(node.id);
-                const joined = values.join(separator);
-                // 連結経路も非連結経路と同じ上限で切り詰める（表示の上限に
-                // 経路ごとの差を作らない）。
-                return joined.length > MAX_RESOLVED_TEXT_LENGTH
-                    ? joined.slice(0, MAX_RESOLVED_TEXT_LENGTH)
-                    : joined;
+                let joined = values.join(separator);
+                // 連結経路も非連結経路と同じ上限で切り詰める。切り詰めた場合と
+                // 2 パーツ目以降が溢れた場合は、どちらも incomplete＋limited.
+                if (joined.length > MAX_RESOLVED_TEXT_LENGTH) {
+                    joined = joined.slice(0, MAX_RESOLVED_TEXT_LENGTH);
+                    truncated = true;
+                }
+                if (truncated) {
+                    missing = true;
+                    noteTextTruncation(ctx);
+                }
+                if (missing) ctx.notes.add('incomplete');
+                return joined;
             }
             const values = [];
             let hasLinkedValue = false;
@@ -1469,10 +1514,13 @@
         // 結合の入れ子段数と、その経路上の結合ノード（循環検出）。
         const nesting = options && Number.isInteger(options.nesting) ? options.nesting : 0;
         const chain = options && options.chain instanceof Set ? options.chain : new Set();
+        // 予算切れ・循環で打ち切った結果は共有しない（部分結果の再利用を避ける）。
+        let cut = false;
         const seen = new Set();
         const foundSeen = new Set();
         const promptNodeIds = new Set();
-        const state = textState || { memo: new Map(), work: { remaining: MAX_TEXT_WORK } };
+        const state = textState || { memo: new Map(), work: { remaining: MAX_TEXT_WORK }, partMemo: new Map() };
+        if (!state.partMemo) state.partMemo = new Map();
         const stack = [{ id: String(startId), outputSlot, portName, zeroed: false }];
         while (stack.length && seen.size < MAX_NODES && consumeGraphWork(budget)) {
             const current = stack.pop();
@@ -1524,6 +1572,7 @@
                 // 循環・深い入れ子は例外にせず、部分結果＋limited で返す。
                 if (nesting >= MAX_TEXT_NESTING || chain.has(id)) {
                     budget.exhausted = true;
+                    cut = true;
                     continue;
                 }
                 const texts = [];
@@ -1531,7 +1580,10 @@
                 // 部品にテンプレートが混ざったことは、部品列挙のどの行でも分かる
                 // ようにする（テンプレート自体は本文を持たないため）。
                 const partsNotes = [];
+                // 内側の注記（incomplete / parts / template）の持ち上げ先。
+                const innerNotes = [];
                 let partsMode = false;
+                let truncated = false;
                 let length = 0;
                 const nestedOptions = { nesting: nesting + 1, chain: new Set(chain).add(id) };
                 for (const part of combineParts) {
@@ -1546,7 +1598,10 @@
                         partsMode = true;
                         continue;
                     }
-                    const nested = textNodesFrom(
+                    // 同じ部品を何度も辿らない（共有部品の倍々を線形にする）。
+                    const partKey = `${link.originId}\0${link.originSlot == null ? '*' : link.originSlot}\0${current.portName}`;
+                    const cachedPart = state.partMemo ? state.partMemo.get(partKey) : null;
+                    const nested = cachedPart || textNodesFrom(
                         graph,
                         link.originId,
                         link.originSlot,
@@ -1555,6 +1610,9 @@
                         state,
                         nestedOptions,
                     );
+                    if (!cachedPart && state.partMemo && !budget.exhausted && !nested.cut) {
+                        state.partMemo.set(partKey, nested);
+                    }
                     for (const nestedId of nested.promptNodeIds) promptNodeIds.add(nestedId);
                     for (const template of nested.templates) {
                         addUniqueBounded(templates, templateSeen, template, budget);
@@ -1587,6 +1645,12 @@
                         partEntries.push({ entries: nested.entries, notes: partNotes });
                         continue;
                     }
+                    // 内側の注記は外側の連結でも落とさない。
+                    for (const entry of nested.entries) {
+                        for (const note of splitLabelNote(entry.label).notes) {
+                            if (!innerNotes.includes(note)) innerNotes.push(note);
+                        }
+                    }
                     texts.push(partText);
                     partEntries.push({ entries: nested.entries, notes: partNotes });
                 }
@@ -1606,19 +1670,33 @@
                 }
                 // 区切りなしで連結する（追補2: 実際の生成プロンプトの形に合わせる）。
                 let joined = '';
-                let truncated = false;
                 for (const text of texts) {
-                    if (length + text.length > MAX_RESOLVED_TEXT_LENGTH) {
+                    const remaining = MAX_RESOLVED_TEXT_LENGTH - length;
+                    if (remaining <= 0) {
                         truncated = true;
                         break;
                     }
-                    length += text.length;
-                    joined += text;
+                    const added = text.length > remaining ? text.slice(0, remaining) : text;
+                    // コピー量も作業量に入れる（倍々に膨らむ共有部品を止める）。
+                    // 予算切れは打ち切り扱いにして、そこまでの部分結果を返す。
+                    if (!chargeCopyWork(budget, added.length)) {
+                        truncated = true;
+                        break;
+                    }
+                    joined += added;
+                    length += added.length;
+                    if (added.length < text.length) {
+                        // 先頭の部品だけで上限を超える場合も、切り詰めて部分結果を
+                        // 返す（部品の順序で結果が消えないようにする）。
+                        truncated = true;
+                        break;
+                    }
                 }
                 if (truncated) noteTextTruncation({ shared: state, truncations: state.truncations || 0 });
                 if (joined) {
                     promptNodeIds.add(id);
-                    const entry = { label: node.title + noteSuffix(truncated ? ['incomplete'] : []), text: joined };
+                    const labels = truncated ? [...innerNotes, 'incomplete'] : innerNotes;
+                    const entry = { label: composeLabel(node.title, labels), text: joined };
                     if (zeroed) entry.zeroed = true;
                     if (!addUniqueBounded(found, foundSeen, entry, budget)) break;
                 }
@@ -1644,7 +1722,7 @@
             }
         }
         if (stack.length && seen.size >= MAX_NODES) budget.exhausted = true;
-        return { entries: found, promptNodeIds, templates };
+        return { entries: found, promptNodeIds, templates, cut };
     }
 
     /**
@@ -1908,7 +1986,7 @@
         };
         // Resolution results are shared across every output/sampler of this
         // graph so a repeated subtree is evaluated once.
-        const textState = { memo: new Map(), work: { remaining: MAX_TEXT_WORK }, truncations: 0 };
+        const textState = { memo: new Map(), work: { remaining: MAX_TEXT_WORK }, truncations: 0, partMemo: new Map() };
         const gridSeen = new Set();
         const addGrid = (key, value) => {
             const text = display(value);
@@ -2061,18 +2139,28 @@
             const multiSamplerLabels = outputs.length === 1 &&
                 (samplerDisagrees('positive') || samplerDisagrees('negative'));
             const samplerLabelFor = (port, item) => {
-                // 本文とラベルの両方が一致する寄与だけを確かな帰属とする。
-                const exact = samplerContributions.find(candidate =>
+                // 本文とラベルの両方が一致する寄与を確かな帰属とする。1 つも無い
+                // 場合は本文だけの一致に広げる（同じ本文で注記だけ違う場合の
+                // 誤帰属を避ける）。
+                const exact = samplerContributions.filter(candidate =>
                     candidate.port === port &&
                     candidate.text === item.text &&
                     candidate.label === item.label);
-                if (exact) return `${exact.sampler.type} #${exact.sampler.id}`;
-                // 本文だけの一致は、その本文を出したサンプラーが 1 つに限るときだけ使う
-                // （同じ本文で注記だけ違う場合の誤帰属を避ける）。
-                const byText = samplerContributions.filter(candidate =>
-                    candidate.port === port && candidate.text === item.text);
-                if (byText.length !== 1) return '';
-                return `${byText[0].sampler.type} #${byText[0].sampler.id}`;
+                const matched = exact.length > 0
+                    ? exact
+                    : samplerContributions.filter(candidate =>
+                        candidate.port === port && candidate.text === item.text);
+                // 複数のサンプラーが同じ本文を共有する場合は、その全部を示す
+                // （片方にだけ帰属させない）。
+                const identities = [];
+                const seenIds = new Set();
+                for (const candidate of matched) {
+                    const id = String(candidate.sampler.id);
+                    if (seenIds.has(id)) continue;
+                    seenIds.add(id);
+                    identities.push(`${candidate.sampler.type} #${id}`);
+                }
+                return identities.join(' + ');
             };
             const labelFor = (item, port) => {
                 if (!multiSamplerLabels) return entryLabel(item);
@@ -2139,6 +2227,10 @@
         // 検証済みのテキスト担体（CLIPTextEncode 等）は到達性に関係なく見る
         // （死枝にリンクされた本物のプロンプトを落とさない / R6）。
         // 汎用テキスト推測（未知ノード）だけを「出力から到達可能」に限定する。
+        // 未接続の本文は、他の未接続ノードの解決で消費されたものを出さない
+        // （エンコーダとその上流の連結が同じ本文で二重に出るのを避ける）。
+        const unconnectedCandidates = [];
+        const consumedByCandidates = new Set();
         for (const node of allNodes) {
             if (!hasGenerationAnchor) break;
             if (!consumeGraphWork(budget)) break;
@@ -2162,6 +2254,9 @@
                 text = resolveNodeText(node, ctx);
                 notes = ctx.notes;
                 templates = ctx.templates || [];
+                for (const consumedId of ctx.consumed) {
+                    if (consumedId !== String(node.id)) consumedByCandidates.add(consumedId);
+                }
             } else {
                 text = genericTextField(node);
             }
@@ -2171,11 +2266,15 @@
                 if (!addUniqueBounded(result.unattributed, resultSeen.unattributed, template, budget)) break;
             }
             if (text) {
-                addUniqueBounded(result.unconnected, resultSeen.unconnected, {
-                    label: node.title + noteSuffix(notes),
-                    text,
-                }, budget);
+                unconnectedCandidates.push({ node, text, notes });
             }
+        }
+        for (const candidate of unconnectedCandidates) {
+            if (consumedByCandidates.has(String(candidate.node.id))) continue;
+            if (!addUniqueBounded(result.unconnected, resultSeen.unconnected, {
+                label: candidate.node.title + noteSuffix(candidate.notes),
+                text: candidate.text,
+            }, budget)) break;
         }
         // 生成アンカーが無い後処理グラフは、意味のある事実だけを抽出する。
         if (!hasGenerationAnchor) {

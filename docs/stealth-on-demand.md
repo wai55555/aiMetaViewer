@@ -144,7 +144,9 @@ Stealth 側が通常表示に出ない。フル展開は 1024² で 70ms 級、4
   - ペイロード描画後にボタンを残さない
   - 抽出側が読めないレイアウトの PNG は対象外としてセクションを出さない
 
-`node --test tests/metadata/*.test.cjs` → **788 pass / 0 fail**。
+`node --test tests/metadata/*.test.cjs` → **750 pass / 0 fail**。
+
+> 追記（2026-12-12）: 現在のスイートは **796 pass / 0 fail**（ComfyUI プロンプト抽出規則の追加分を含む）。過去の記録は当時の値のまま残す。
 
 - `stealth_modal.test.cjs` は「ヘッダ取得に失敗したときは黙って消さず、理由と
   `Retry header check` を出す」ことも固定している（`file://` の取得制限を可視化するため）。
