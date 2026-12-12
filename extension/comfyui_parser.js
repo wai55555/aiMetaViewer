@@ -1221,8 +1221,9 @@
                         continue;
                     }
                     const value = resolved.text;
-                    // 空リテラル・空に解決したリンクは欠け（D-A1 追補）。
-                    if (!value) {
+                    // 空リテラル・空に解決したリンク・空白のみのパーツは欠け
+                    // （D-A1 追補）。非空白パーツの境界空白は保持する。
+                    if (!value.trim()) {
                         missing = true;
                         continue;
                     }

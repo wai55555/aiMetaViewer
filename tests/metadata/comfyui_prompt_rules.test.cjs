@@ -824,3 +824,54 @@ test('suppression respects the display cap instead of hiding both sides', () => 
     assert.ok(result.unconnected.length > 0);
     assert.ok(texts(result.unconnected).some(text => /^text\d+$/.test(text)));
 });
+
+/* ------------------------------- 役割混在（両側接続）と空白のみのパーツ */
+
+test('a combine wired to both sides of one sampler is shown on both sides', () => {
+    const result = summarize({ prompt: {
+        '1': { class_type: 'CLIPTextEncode', inputs: { text: 'first' } },
+        '2': { class_type: 'CLIPTextEncode', inputs: { text: 'second' } },
+        '3': { class_type: 'ConditioningConcat', inputs: { conditioning_to: ['1', 0], conditioning_from: ['2', 0] } },
+        '4': { class_type: 'KSampler', inputs: { seed: 1, positive: ['3', 0], negative: ['3', 0] } },
+        '5': { class_type: 'SaveImage', inputs: { images: ['4', 0] } },
+    } });
+    // 役割混在は格下げしない（両側に連結本文を出す）。
+    assert.deepEqual(texts(result.positive), ['firstsecond']);
+    assert.deepEqual(texts(result.negative), ['firstsecond']);
+    assert.equal(/\(parts\)/.test(labels(result.positive)[0]), false);
+    assert.equal(/\(parts\)/.test(labels(result.negative)[0]), false);
+});
+
+test('a whitespace-only part counts as missing', () => {
+    const result = summarize({ prompt: {
+        '1': { class_type: 'CR Combine Prompt', inputs: { part1: ' ', part2: 'b', part3: '\t', part4: 'd' } },
+        '2': { class_type: 'CLIPTextEncode', inputs: { text: ['1', 0] } },
+        '3': { class_type: 'KSampler', inputs: { seed: 1, positive: ['2', 0] } },
+        '4': { class_type: 'SaveImage', inputs: { images: ['3', 0] } },
+    } });
+    assert.deepEqual(texts(result.positive), ['b,d']);
+    assert.match(labels(result.positive)[0], /\(incomplete\)$/);
+});
+
+test('a whitespace-only part in a linked concat is missing as well', () => {
+    const result = summarize({ prompt: {
+        '1': { class_type: 'PrimitiveString', inputs: { value: '   ' } },
+        '2': { class_type: 'PrimitiveString', inputs: { value: 'tail' } },
+        '3': { class_type: 'CR Text Concatenate', inputs: { text1: ['1', 0], text2: ['2', 0], separator: ' | ' } },
+        '4': { class_type: 'CLIPTextEncode', inputs: { text: ['3', 0] } },
+        '5': { class_type: 'KSampler', inputs: { seed: 1, positive: ['4', 0] } },
+        '6': { class_type: 'SaveImage', inputs: { images: ['5', 0] } },
+    } });
+    assert.deepEqual(texts(result.positive), ['tail']);
+    assert.match(labels(result.positive)[0], /\(incomplete\)$/);
+});
+
+test('parts made only of whitespace produce no entry at all', () => {
+    const result = summarize({ prompt: {
+        '1': { class_type: 'CR Combine Prompt', inputs: { part1: ' ', part2: '  ' } },
+        '2': { class_type: 'CLIPTextEncode', inputs: { text: ['1', 0] } },
+        '3': { class_type: 'KSampler', inputs: { seed: 1, positive: ['2', 0] } },
+        '4': { class_type: 'SaveImage', inputs: { images: ['3', 0] } },
+    } });
+    assert.deepEqual(texts(result.positive), []);
+});
