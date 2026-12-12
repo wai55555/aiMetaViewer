@@ -143,7 +143,8 @@ test('conditioning inputs combined from separate output slots are both retained'
             [6, 5, 0, 6, 0, 'IMAGE'],
         ],
     } });
-    assert.deepEqual(new Set(result.positive.map(entry => entry.text)), new Set(['bright', 'blurry']));
+    // ConditioningCombine は入力順に区切りなしで連結する（D-A2）。
+    assert.deepEqual(result.positive.map(entry => entry.text), ['brightblurry']);
 });
 
 test('outputs keep branches separate and disconnected LoRAs are ignored', () => {

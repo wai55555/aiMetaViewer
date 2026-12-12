@@ -1,0 +1,826 @@
+/*
+ * ComfyUI の pos/neg 抽出規則（Comfyroll の連結・条件付け結合・テンプレート・
+ * 複数サンプラーの段階ラベル）。
+ *
+ * 期待値は実装側で決めた裏取り結果に基づく:
+ *  - CR Combine Prompt: part1..part4 を separator（既定 ','）で連結
+ *    （nodes/nodes_core.py の CR_CombinePrompt）。
+ *  - CR Text Concatenate: text1 + separator + text2。text1/text2 は forceInput
+ *    なので widget は separator のみ（nodes/nodes_utils_text.py）。
+ *  - ConditioningConcat / ConditioningCombine / ImpactConcatConditionings は
+ *    入力順に区切りなしで連結する。
+ *  - DPRandomGenerator はテンプレートであり生成文ではない。
+ */
+'use strict';
+
+const test = require('node:test');
+const assert = require('node:assert/strict');
+
+const ComfyUIParser = require('../../extension/comfyui_parser.js');
+
+const summarize = ComfyUIParser.summarize;
+
+function texts(entries) {
+    return Array.from(entries || [], entry => entry.text);
+}
+
+function labels(entries) {
+    return Array.from(entries || [], entry => entry.label);
+}
+
+/* ------------------------------------------------------- D-A1: CR の連結 */
+
+test('CR Combine Prompt joins its parts with the default separator', () => {
+    const result = summarize({ prompt: {
+        '1': { class_type: 'CR Combine Prompt', inputs: { part1: 'a', part2: 'b', part3: 'c', part4: 'd' } },
+        '2': { class_type: 'CLIPTextEncode', inputs: { text: ['1', 0] } },
+        '3': { class_type: 'KSampler', inputs: { seed: 1, positive: ['2', 0] } },
+        '4': { class_type: 'SaveImage', inputs: { images: ['3', 0] } },
+    } });
+    assert.deepEqual(texts(result.positive), ['a,b,c,d']);
+});
+
+test('CR Combine Prompt notes a missing part instead of dropping the text', () => {
+    const result = summarize({ prompt: {
+        // part3 は空リテラル（キーとして存在する）ので欠け。
+        '1': { class_type: 'CR Combine Prompt', inputs: { part1: 'a', part2: 'b', part3: '', part4: 'd', separator: ' / ' } },
+        '2': { class_type: 'CLIPTextEncode', inputs: { text: ['1', 0] } },
+        '3': { class_type: 'KSampler', inputs: { seed: 1, positive: ['2', 0] } },
+        '4': { class_type: 'SaveImage', inputs: { images: ['3', 0] } },
+    } });
+    assert.deepEqual(texts(result.positive), ['a / b / d']);
+    assert.match(labels(result.positive)[0], /\(incomplete\)$/);
+});
+
+test('CR Combine Prompt shows nothing when every part is missing', () => {
+    const result = summarize({ prompt: {
+        '1': { class_type: 'CR Combine Prompt', inputs: { part1: '', part2: '' } },
+        '2': { class_type: 'CLIPTextEncode', inputs: { text: ['1', 0] } },
+        '3': { class_type: 'KSampler', inputs: { seed: 1, positive: ['2', 0] } },
+        '4': { class_type: 'SaveImage', inputs: { images: ['3', 0] } },
+    } });
+    assert.deepEqual(texts(result.positive), []);
+});
+
+test('CR Text Concatenate joins two linked texts with its separator', () => {
+    const result = summarize({ prompt: {
+        '1': { class_type: 'PrimitiveString', inputs: { value: 'first' } },
+        '2': { class_type: 'PrimitiveString', inputs: { value: 'second' } },
+        '3': { class_type: 'CR Text Concatenate', inputs: { text1: ['1', 0], text2: ['2', 0], separator: ' + ' } },
+        '4': { class_type: 'CLIPTextEncode', inputs: { text: ['3', 0] } },
+        '5': { class_type: 'KSampler', inputs: { seed: 1, positive: ['4', 0] } },
+        '6': { class_type: 'SaveImage', inputs: { images: ['5', 0] } },
+    } });
+    assert.deepEqual(texts(result.positive), ['first + second']);
+});
+
+test('CR Text Concatenate with one unconnected input is noted as incomplete', () => {
+    const result = summarize({ prompt: {
+        '1': { class_type: 'PrimitiveString', inputs: { value: 'only' } },
+        // text2 はキーとして存在するが未接続。
+        '3': { class_type: 'CR Text Concatenate', inputs: { text1: ['1', 0], text2: null } },
+        '4': { class_type: 'CLIPTextEncode', inputs: { text: ['3', 0] } },
+        '5': { class_type: 'KSampler', inputs: { seed: 1, positive: ['4', 0] } },
+        '6': { class_type: 'SaveImage', inputs: { images: ['5', 0] } },
+    } });
+    assert.deepEqual(texts(result.positive), ['only']);
+    assert.match(labels(result.positive)[0], /\(incomplete\)$/);
+});
+
+test('CR nodes read their widgets in UI workflow format', () => {
+    // CR Combine Prompt: part1..part4 + separator の順に widget が並ぶ。
+    const combine = summarize({ workflow: {
+        nodes: [
+            { id: 1, type: 'CR Combine Prompt', widgets_values: ['ui-a', 'ui-b', 'ui-c', 'ui-d', ' | '], inputs: [] },
+            { id: 2, type: 'CLIPTextEncode', widgets_values: [''], inputs: [{ name: 'text', link: 1 }] },
+            { id: 3, type: 'KSampler', widgets_values: [1], inputs: [{ name: 'positive', link: 2 }] },
+            { id: 4, type: 'SaveImage', widgets_values: ['x'], inputs: [{ name: 'images', link: 3 }] },
+        ],
+        links: [
+            [1, 1, 0, 2, 0, 'STRING'],
+            [2, 2, 0, 3, 0, 'CONDITIONING'],
+            [3, 3, 0, 4, 0, 'LATENT'],
+        ],
+    } });
+    assert.deepEqual(texts(combine.positive), ['ui-a | ui-b | ui-c | ui-d']);
+
+    // CR Text Concatenate: widget は separator のみ（text1/text2 は forceInput）。
+    const concat = summarize({ workflow: {
+        nodes: [
+            { id: 1, type: 'PrimitiveString', widgets_values: ['left'], inputs: [] },
+            { id: 2, type: 'PrimitiveString', widgets_values: ['right'], inputs: [] },
+            { id: 3, type: 'CR Text Concatenate', widgets_values: ['-'], inputs: [{ name: 'text1', link: 1 }, { name: 'text2', link: 2 }] },
+            { id: 4, type: 'CLIPTextEncode', widgets_values: [''], inputs: [{ name: 'text', link: 3 }] },
+            { id: 5, type: 'KSampler', widgets_values: [1], inputs: [{ name: 'positive', link: 4 }] },
+            { id: 6, type: 'SaveImage', widgets_values: ['x'], inputs: [{ name: 'images', link: 5 }] },
+        ],
+        links: [
+            [1, 1, 0, 3, 0, 'STRING'],
+            [2, 2, 0, 3, 1, 'STRING'],
+            [3, 3, 0, 4, 0, 'STRING'],
+            [4, 4, 0, 5, 0, 'CONDITIONING'],
+            [5, 5, 0, 6, 0, 'LATENT'],
+        ],
+    } });
+    assert.deepEqual(texts(concat.positive), ['left-right']);
+});
+
+/* -------------------------------------------------- D-A2: 条件付けの結合 */
+
+test('ConditioningConcat joins both sides without a separator', () => {
+    const result = summarize({ prompt: {
+        '1': { class_type: 'CLIPTextEncode', inputs: { text: 'first part' } },
+        '2': { class_type: 'CLIPTextEncode', inputs: { text: 'second part' } },
+        '3': { class_type: 'ConditioningConcat', inputs: { conditioning_to: ['1', 0], conditioning_from: ['2', 0] } },
+        '4': { class_type: 'KSampler', inputs: { seed: 1, positive: ['3', 0] } },
+        '5': { class_type: 'SaveImage', inputs: { images: ['4', 0] } },
+    } });
+    assert.deepEqual(texts(result.positive), ['first partsecond part']);
+});
+
+test('a combine with an unresolved input falls back to a parts listing', () => {
+    const result = summarize({ prompt: {
+        '1': { class_type: 'CLIPTextEncode', inputs: { text: 'resolved part' } },
+        // conditioning_2 は存在するが未接続。
+        '3': { class_type: 'ConditioningCombine', inputs: { conditioning_1: ['1', 0], conditioning_2: null } },
+        '4': { class_type: 'KSampler', inputs: { seed: 1, positive: ['3', 0] } },
+        '5': { class_type: 'SaveImage', inputs: { images: ['4', 0] } },
+    } });
+    assert.deepEqual(texts(result.positive), ['resolved part']);
+    assert.match(labels(result.positive)[0], /\(parts\)$/);
+});
+
+test('a combine with a zeroed input lists parts and keeps the zeroed text unconnected', () => {
+    const result = summarize({ prompt: {
+        '1': { class_type: 'CLIPTextEncode', inputs: { text: 'kept part' } },
+        '2': { class_type: 'CLIPTextEncode', inputs: { text: 'discarded part' } },
+        '3': { class_type: 'ConditioningZeroOut', inputs: { conditioning: ['2', 0] } },
+        '4': { class_type: 'ConditioningCombine', inputs: { conditioning_1: ['1', 0], conditioning_2: ['3', 0] } },
+        '5': { class_type: 'KSampler', inputs: { seed: 1, positive: ['4', 0] } },
+        '6': { class_type: 'SaveImage', inputs: { images: ['5', 0] } },
+    } });
+    assert.deepEqual(texts(result.positive), ['kept part']);
+    assert.match(labels(result.positive)[0], /\(parts\)$/);
+    assert.equal(
+        result.unconnected.some(entry => entry.text === 'discarded part' && /ConditioningZeroOut/.test(entry.label)),
+        true,
+        'the zeroed branch stays visible as such'
+    );
+});
+
+/* --------------------------------------------------- D-A6: テンプレート */
+
+test('DPRandomGenerator is a template, not a generated prompt', () => {
+    const result = summarize({ prompt: {
+        '1': { class_type: 'DPRandomGenerator', inputs: { text: '{artist}, {quality}' } },
+        '2': { class_type: 'CLIPTextEncode', inputs: { text: ['1', 0] } },
+        '3': { class_type: 'KSampler', inputs: { seed: 1, positive: ['2', 0] } },
+        '4': { class_type: 'SaveImage', inputs: { images: ['3', 0] } },
+    } });
+    assert.deepEqual(texts(result.positive), [], 'the template is not a prompt');
+    assert.deepEqual(labels(result.unattributed), ['DPRandomGenerator (template)']);
+    assert.deepEqual(texts(result.unattributed), ['{artist}, {quality}']);
+});
+
+test('a template inside a concat is a missing part and is noted', () => {
+    const result = summarize({ prompt: {
+        '1': { class_type: 'DPRandomGenerator', inputs: { text: 'template text' } },
+        '2': { class_type: 'CR Combine Prompt', inputs: { part1: ['1', 0], part2: 'literal part' } },
+        '3': { class_type: 'CLIPTextEncode', inputs: { text: ['2', 0] } },
+        '4': { class_type: 'KSampler', inputs: { seed: 1, positive: ['3', 0] } },
+        '5': { class_type: 'SaveImage', inputs: { images: ['4', 0] } },
+    } });
+    assert.deepEqual(texts(result.positive), ['literal part']);
+    assert.match(labels(result.positive)[0], /\(incomplete, template\)$/);
+    assert.deepEqual(labels(result.unattributed), ['DPRandomGenerator (template)']);
+});
+
+/* --------------------------------------------- D-A4: 複数サンプラーの段階 */
+
+test('multiple samplers with different prompts get a stage label', () => {
+    // 多段生成: 2 つのサンプラーが同じ出力の祖先に並ぶ。
+    const result = summarize({ prompt: {
+        '1': { class_type: 'CLIPTextEncode', inputs: { text: 'stage one' } },
+        '2': { class_type: 'KSampler', inputs: { seed: 1, steps: 20, positive: ['1', 0] } },
+        '3': { class_type: 'CLIPTextEncode', inputs: { text: 'stage two' } },
+        '4': { class_type: 'KSampler', inputs: { seed: 2, steps: 20, positive: ['3', 0], latent_image: ['2', 0] } },
+        '5': { class_type: 'SaveImage', inputs: { images: ['4', 0] } },
+    } });
+    assert.deepEqual(texts(result.positive).sort(), ['stage one', 'stage two']);
+    assert.deepEqual(labels(result.positive).sort(), ['KSampler #2', 'KSampler #4']);
+});
+
+test('multiple samplers with the same prompt stay a single entry', () => {
+    const result = summarize({ prompt: {
+        '1': { class_type: 'CLIPTextEncode', inputs: { text: 'shared prompt' } },
+        '2': { class_type: 'KSampler', inputs: { seed: 1, steps: 20, positive: ['1', 0] } },
+        '3': { class_type: 'KSampler', inputs: { seed: 2, steps: 20, positive: ['1', 0], latent_image: ['2', 0] } },
+        '4': { class_type: 'SaveImage', inputs: { images: ['3', 0] } },
+    } });
+    assert.deepEqual(texts(result.positive), ['shared prompt']);
+    assert.equal(labels(result.positive).length, 1);
+    assert.equal(/KSampler #/.test(labels(result.positive)[0]), false, 'no stage label when they agree');
+});
+
+/* --------------------------------------- 未接続テキストは positive に混ざらない */
+
+test('text that no sampler port reaches stays unconnected', () => {
+    const result = summarize({ prompt: {
+        '1': { class_type: 'CLIPTextEncode', inputs: { text: 'orphan prompt' } },
+        '2': { class_type: 'CLIPTextEncode', inputs: { text: 'used prompt' } },
+        '3': { class_type: 'KSampler', inputs: { seed: 1, positive: ['2', 0] } },
+        '4': { class_type: 'SaveImage', inputs: { images: ['3', 0] } },
+    } });
+    assert.deepEqual(texts(result.positive), ['used prompt']);
+    assert.deepEqual(texts(result.unconnected), ['orphan prompt']);
+});
+
+/* ------------------------------------- 結合の再帰・予算（例外を投げない） */
+
+function samplerWithPositive(positiveLink, extra = {}) {
+    return {
+        '1': { class_type: 'CLIPTextEncode', inputs: { text: 'body' } },
+        '2': { class_type: 'ConditioningConcat', inputs: positiveLink },
+        '3': { class_type: 'KSampler', inputs: { seed: 1, positive: ['2', 0] } },
+        '4': { class_type: 'SaveImage', inputs: { images: ['3', 0] } },
+        ...extra,
+    };
+}
+
+test('a self-referencing combine returns without throwing and is marked limited', () => {
+    const result = summarize({ prompt: {
+        '2': { class_type: 'ConditioningConcat', inputs: { conditioning_to: ['2', 0], conditioning_from: ['2', 0] } },
+        '3': { class_type: 'KSampler', inputs: { seed: 1, positive: ['2', 0] } },
+        '4': { class_type: 'SaveImage', inputs: { images: ['3', 0] } },
+    } });
+    assert.deepEqual(texts(result.positive), []);
+    assert.equal(result.limited, true);
+});
+
+test('a mutually recursive combine keeps the resolved part instead of throwing', () => {
+    const result = summarize({ prompt: {
+        '1': { class_type: 'ConditioningConcat', inputs: { conditioning_to: ['2', 0], conditioning_from: ['3', 0] } },
+        '2': { class_type: 'ConditioningConcat', inputs: { conditioning_to: ['1', 0], conditioning_from: ['3', 0] } },
+        '3': { class_type: 'CLIPTextEncode', inputs: { text: 'hello' } },
+        '4': { class_type: 'KSampler', inputs: { seed: 1, positive: ['1', 0] } },
+        '5': { class_type: 'SaveImage', inputs: { images: ['4', 0] } },
+    } });
+    assert.deepEqual(texts(result.positive), ['hellohello']);
+    assert.equal(result.limited, true);
+});
+
+test('a long combine chain stops at the nesting limit instead of recursing forever', () => {
+    const prompt = { '0': { class_type: 'CLIPTextEncode', inputs: { text: 'q' } } };
+    for (let index = 1; index <= 40; index += 1) {
+        prompt[String(index)] = {
+            class_type: 'ConditioningConcat',
+            inputs: {
+                conditioning_to: [index === 1 ? '0' : String(index - 1), 0],
+                conditioning_from: ['0', 0],
+            },
+        };
+    }
+    prompt.k = { class_type: 'KSampler', inputs: { seed: 1, positive: ['40', 0] } };
+    prompt.s = { class_type: 'SaveImage', inputs: { images: ['k', 0] } };
+    const result = summarize({ prompt });
+    assert.equal(result.limited, true);
+    assert.equal(result.positive.length, 1);
+    // 途中までの連結を返す（何も出さないより部分結果を優先する）。
+    assert.ok(texts(result.positive)[0].length > 0);
+});
+
+test('repeated diamond reuse stays bounded by the resolved text limit', () => {
+    const prompt = { '0': { class_type: 'CLIPTextEncode', inputs: { text: 'p' } } };
+    for (let index = 1; index <= 20; index += 1) {
+        const source = index === 1 ? '0' : String(index - 1);
+        prompt[String(index)] = {
+            class_type: 'ConditioningCombine',
+            inputs: { conditioning_1: [source, 0], conditioning_2: [source, 0] },
+        };
+    }
+    prompt.k = { class_type: 'KSampler', inputs: { seed: 1, positive: ['20', 0] } };
+    prompt.s = { class_type: 'SaveImage', inputs: { images: ['k', 0] } };
+    const result = summarize({ prompt });
+    const text = texts(result.positive)[0] || '';
+    assert.ok(text.length > 0 && text.length <= 65536, `bounded: ${text.length}`);
+    // 長さ上限か作業予算のどちらかで打ち切られ、部分結果＋limited で返る。
+    assert.match(labels(result.positive)[0], /\((?:incomplete|parts)\)$/);
+    assert.equal(result.limited, true);
+});
+
+/* ------------------------------------------- D-A2 の細部（空・欠け・注記） */
+
+test('an empty encoder inside a combine is concatenated as empty, not as parts', () => {
+    const result = summarize({ prompt: {
+        '1': { class_type: 'CLIPTextEncode', inputs: { text: 'first' } },
+        '2': { class_type: 'CLIPTextEncode', inputs: { text: '' } },
+        '3': { class_type: 'ConditioningCombine', inputs: { conditioning_1: ['1', 0], conditioning_2: ['2', 0] } },
+        '4': { class_type: 'KSampler', inputs: { seed: 1, positive: ['3', 0] } },
+        '5': { class_type: 'SaveImage', inputs: { images: ['4', 0] } },
+    } });
+    assert.deepEqual(texts(result.positive), ['first']);
+    assert.equal(/\(parts\)/.test(labels(result.positive)[0]), false);
+});
+
+test('a combine whose required input is missing degrades to a parts listing', () => {
+    const result = summarize({ prompt: {
+        '1': { class_type: 'CLIPTextEncode', inputs: { text: 'only' } },
+        '3': { class_type: 'ConditioningCombine', inputs: { conditioning_1: ['1', 0] } },
+        '4': { class_type: 'KSampler', inputs: { seed: 1, positive: ['3', 0] } },
+        '5': { class_type: 'SaveImage', inputs: { images: ['4', 0] } },
+    } });
+    assert.deepEqual(texts(result.positive), ['only']);
+    assert.match(labels(result.positive)[0], /\(parts\)$/);
+});
+
+test('a zeroed combine keeps the parts visible but not as an effective prompt', () => {
+    const result = summarize({ prompt: {
+        '1': { class_type: 'CLIPTextEncode', inputs: { text: 'aaa' } },
+        '2': { class_type: 'CLIPTextEncode', inputs: { text: 'bbb' } },
+        '3': { class_type: 'ConditioningCombine', inputs: { conditioning_1: ['1', 0], conditioning_2: ['2', 0] } },
+        '4': { class_type: 'ConditioningZeroOut', inputs: { conditioning: ['3', 0] } },
+        '5': { class_type: 'KSampler', inputs: { seed: 1, positive: ['4', 0] } },
+        '6': { class_type: 'SaveImage', inputs: { images: ['5', 0] } },
+    } });
+    assert.deepEqual(texts(result.positive), []);
+    assert.deepEqual(texts(result.unconnected), ['aaabbb']);
+});
+
+test('an inner note merges into the parts listing as one parenthesised suffix', () => {
+    const result = summarize({ prompt: {
+        '1': { class_type: 'CR Combine Prompt', inputs: { part1: 'x', part2: '' } },
+        '2': { class_type: 'CLIPTextEncode', inputs: { text: ['1', 0] } },
+        '3': { class_type: 'ConditioningZeroOut', inputs: { conditioning: ['2', 0] } },
+        '4': { class_type: 'ConditioningConcat', inputs: { conditioning_to: ['2', 0], conditioning_from: ['3', 0] } },
+        '5': { class_type: 'KSampler', inputs: { seed: 1, positive: ['4', 0] } },
+        '6': { class_type: 'SaveImage', inputs: { images: ['5', 0] } },
+    } });
+    assert.deepEqual(texts(result.positive), ['x']);
+    assert.match(labels(result.positive)[0], /^CLIPTextEncode \(incomplete, parts\)$/);
+});
+
+test('a template mixed into a combine adds the template note to the parts listing', () => {
+    const result = summarize({ prompt: {
+        '1': { class_type: 'DPRandomGenerator', inputs: { text: '{t}' } },
+        '2': { class_type: 'CLIPTextEncode', inputs: { text: 'body' } },
+        '3': { class_type: 'ConditioningCombine', inputs: { conditioning_1: ['2', 0], conditioning_2: ['1', 0] } },
+        '4': { class_type: 'KSampler', inputs: { seed: 1, positive: ['3', 0] } },
+        '5': { class_type: 'SaveImage', inputs: { images: ['4', 0] } },
+    } });
+    assert.deepEqual(texts(result.positive), ['body']);
+    assert.match(labels(result.positive)[0], /\(parts, template\)$/);
+    assert.deepEqual(texts(result.unattributed), ['{t}']);
+});
+
+/* --------------------------------- 区切りの三状態（無し・空・解決不能） */
+
+function crConcat(separatorInput, widgets = {}) {
+    return { prompt: {
+        '1': { class_type: 'PrimitiveString', inputs: { value: 'a' } },
+        '2': { class_type: 'PrimitiveString', inputs: { value: 'b' } },
+        '3': { class_type: 'CR Text Concatenate', inputs: { text1: ['1', 0], text2: ['2', 0], ...separatorInput, ...widgets } },
+        '4': { class_type: 'CLIPTextEncode', inputs: { text: ['3', 0] } },
+        '5': { class_type: 'KSampler', inputs: { seed: 1, positive: ['4', 0] } },
+        '6': { class_type: 'SaveImage', inputs: { images: ['5', 0] } },
+    } };
+}
+
+test('a missing separator input falls back to the node default', () => {
+    const result = summarize(crConcat({}));
+    assert.deepEqual(texts(result.positive), ['ab']);
+    assert.equal(/\(incomplete\)/.test(labels(result.positive)[0]), false);
+});
+
+test('a separator that resolves to empty keeps the parts glued without a note', () => {
+    const result = summarize(crConcat({ separator: '' }));
+    assert.deepEqual(texts(result.positive), ['ab']);
+    assert.equal(/\(incomplete\)/.test(labels(result.positive)[0]), false);
+});
+
+test('a separator whose link cannot be resolved is a missing part', () => {
+    const result = summarize(crConcat({ separator: ['99', 0] }));
+    assert.deepEqual(texts(result.positive), ['ab']);
+    assert.match(labels(result.positive)[0], /\(incomplete\)$/);
+});
+
+test('a separator provided by a linked node is read from the link', () => {
+    const graph = crConcat({ separator: ['7', 0] });
+    graph.prompt['7'] = { class_type: 'PrimitiveString', inputs: { value: ' / ' } };
+    const result = summarize(graph);
+    assert.deepEqual(texts(result.positive), ['a / b']);
+});
+
+test('part boundaries keep their spaces (no trimming at the join)', () => {
+    const result = summarize({ prompt: {
+        '1': { class_type: 'CR Combine Prompt', inputs: { part1: ' a ', part2: 'b', separator: '|' } },
+        '2': { class_type: 'CLIPTextEncode', inputs: { text: ['1', 0] } },
+        '3': { class_type: 'KSampler', inputs: { seed: 1, positive: ['2', 0] } },
+        '4': { class_type: 'SaveImage', inputs: { images: ['3', 0] } },
+    } });
+    assert.deepEqual(texts(result.positive), [' a |b']);
+});
+
+/* ------------------------------- workflow（UI）形式の結合と未接続スロット */
+
+function uiWorkflow(nodes, links) {
+    return { workflow: { nodes, links } };
+}
+
+test('a workflow-format combine joins its inputs in input order', () => {
+    const result = summarize(uiWorkflow([
+        { id: 1, type: 'CLIPTextEncode', widgets_values: ['first'], inputs: [] },
+        { id: 2, type: 'CLIPTextEncode', widgets_values: ['second'], inputs: [] },
+        { id: 3, type: 'ConditioningConcat', inputs: [{ name: 'conditioning_to', link: 1 }, { name: 'conditioning_from', link: 2 }] },
+        { id: 4, type: 'KSampler', widgets_values: [1, 'fixed', 20, 5, 'euler', 'normal', 1], inputs: [{ name: 'positive', link: 3 }] },
+        { id: 5, type: 'SaveImage', inputs: [{ name: 'images', link: 4 }] },
+    ], [
+        [1, 1, 0, 3, 0, 'CONDITIONING'],
+        [2, 2, 0, 3, 1, 'CONDITIONING'],
+        [3, 3, 0, 4, 0, 'CONDITIONING'],
+        [4, 4, 0, 5, 0, 'IMAGE'],
+    ]));
+    assert.deepEqual(texts(result.positive), ['firstsecond']);
+});
+
+test('a workflow-format combine with a link:null slot degrades to parts', () => {
+    const result = summarize(uiWorkflow([
+        { id: 1, type: 'CLIPTextEncode', widgets_values: ['first'], inputs: [] },
+        { id: 3, type: 'ConditioningConcat', inputs: [{ name: 'conditioning_to', link: 1 }, { name: 'conditioning_from', link: null }] },
+        { id: 4, type: 'KSampler', widgets_values: [1, 'fixed', 20, 5, 'euler', 'normal', 1], inputs: [{ name: 'positive', link: 3 }] },
+        { id: 5, type: 'SaveImage', inputs: [{ name: 'images', link: 4 }] },
+    ], [
+        [1, 1, 0, 3, 0, 'CONDITIONING'],
+        [3, 3, 0, 4, 0, 'CONDITIONING'],
+        [4, 4, 0, 5, 0, 'IMAGE'],
+    ]));
+    assert.deepEqual(texts(result.positive), ['first']);
+    assert.match(labels(result.positive)[0], /\(parts\)$/);
+});
+
+test('a workflow-format CR node counts a link:null slot as a missing part', () => {
+    const result = summarize(uiWorkflow([
+        { id: 1, type: 'CR Combine Prompt', widgets_values: ['a', 'b', '', '', ','], inputs: [{ name: 'part3', link: null }] },
+        { id: 2, type: 'CLIPTextEncode', inputs: [{ name: 'text', link: 2 }] },
+        { id: 3, type: 'KSampler', widgets_values: [1, 'fixed', 20, 5, 'euler', 'normal', 1], inputs: [{ name: 'positive', link: 3 }] },
+        { id: 4, type: 'SaveImage', inputs: [{ name: 'images', link: 4 }] },
+    ], [
+        [2, 1, 0, 2, 0, 'STRING'],
+        [3, 2, 0, 3, 0, 'CONDITIONING'],
+        [4, 3, 0, 4, 0, 'IMAGE'],
+    ]));
+    assert.deepEqual(texts(result.positive), ['a,b']);
+    assert.match(labels(result.positive)[0], /\(incomplete\)$/);
+});
+
+/* ------------------------------------------------ guider 鎖経由の結合 */
+
+test('a combine reached through the guider chain is shown concatenated', () => {
+    const result = summarize({ prompt: {
+        '1': { class_type: 'CLIPTextEncode', inputs: { text: 'guiderpos' } },
+        '2': { class_type: 'CLIPTextEncode', inputs: { text: 'guiderneg' } },
+        '3': { class_type: 'ConditioningConcat', inputs: { conditioning_to: ['1', 0], conditioning_from: ['2', 0] } },
+        '4': { class_type: 'BasicGuider', inputs: { model: ['9', 0], conditioning: ['3', 0] } },
+        '5': { class_type: 'SamplerCustomAdvanced', inputs: { noise: ['8', 0], guider: ['4', 0], sampler: ['7', 0], sigmas: ['6', 0], latent_image: ['10', 0] } },
+        '6': { class_type: 'BasicScheduler', inputs: { model: ['9', 0], scheduler: 'normal', steps: 20, denoise: 1 } },
+        '7': { class_type: 'KSamplerSelect', inputs: { sampler_name: 'euler' } },
+        '8': { class_type: 'RandomNoise', inputs: { noise_seed: 7 } },
+        '9': { class_type: 'CheckpointLoaderSimple', inputs: { ckpt_name: 'm.safetensors' } },
+        '10': { class_type: 'EmptyLatentImage', inputs: { width: 512, height: 512, batch_size: 1 } },
+        '11': { class_type: 'SaveImage', inputs: { images: ['5', 0] } },
+    } });
+    assert.deepEqual(texts(result.positive), ['guiderposguiderneg']);
+});
+
+/* -------------------------------------- テンプレートと Unconnected の整合 */
+
+test('a template used as a concatenation part is not repeated as plain text', () => {
+    const result = summarize({ prompt: {
+        '1': { class_type: 'DPRandomGenerator', inputs: { text: '{artist}, {quality}' } },
+        '2': { class_type: 'CR Text Concatenate', inputs: { text1: ['1', 0], text2: ['3', 0], separator: ' ' } },
+        '3': { class_type: 'PrimitiveString', inputs: { value: 'real' } },
+        '4': { class_type: 'CLIPTextEncode', inputs: { text: ['2', 0] } },
+        '5': { class_type: 'KSampler', inputs: { seed: 1, positive: ['4', 0] } },
+        '6': { class_type: 'SaveImage', inputs: { images: ['5', 0] } },
+        '7': { class_type: 'DPRandomGenerator', inputs: { text: 'orphan template' } },
+    } });
+    assert.deepEqual(texts(result.positive), ['real']);
+    assert.match(labels(result.positive)[0], /\(incomplete, template\)$/);
+    assert.deepEqual(texts(result.unattributed), ['{artist}, {quality}', 'orphan template']);
+    assert.deepEqual(texts(result.unconnected), []);
+});
+
+test('an unconnected encoder pointing at a template surfaces the template once', () => {
+    const result = summarize({ prompt: {
+        '1': { class_type: 'DPRandomGenerator', inputs: { text: '{style}' } },
+        '2': { class_type: 'CLIPTextEncode', inputs: { text: ['1', 0] } },
+        '3': { class_type: 'KSampler', inputs: { seed: 1, positive: ['4', 0] } },
+        '4': { class_type: 'CLIPTextEncode', inputs: { text: 'used' } },
+        '5': { class_type: 'SaveImage', inputs: { images: ['3', 0] } },
+    } });
+    assert.deepEqual(texts(result.positive), ['used']);
+    assert.deepEqual(texts(result.unattributed), ['{style}']);
+    assert.deepEqual(texts(result.unconnected), []);
+});
+
+/* ------------------------------------------------ 段階ラベルとリンク解決 */
+
+test('stage labels are not attached to sampler outputs of a multi-output graph', () => {
+    const result = summarize({ prompt: {
+        '1': { class_type: 'CLIPTextEncode', inputs: { text: 'one' } },
+        '2': { class_type: 'CLIPTextEncode', inputs: { text: 'two' } },
+        '3': { class_type: 'KSampler', inputs: { seed: 1, positive: ['1', 0] } },
+        '4': { class_type: 'KSampler', inputs: { seed: 2, positive: ['2', 0] } },
+        '5': { class_type: 'SaveImage', inputs: { images: ['3', 0] }, title: 'Out A' },
+        '6': { class_type: 'SaveImage', inputs: { images: ['4', 0] }, title: 'Out B' },
+    } });
+    assert.deepEqual(labels(result.positive), ['Out A', 'Out B']);
+});
+
+test('same text with different notes does not steal the other sampler label', () => {
+    const result = summarize({ prompt: {
+        '1': { class_type: 'CLIPTextEncode', inputs: { text: 'same' } },
+        '2': { class_type: 'CR Combine Prompt', inputs: { part1: 'same', part2: '' } },
+        '3': { class_type: 'KSampler', inputs: { seed: 1, positive: ['1', 0] } },
+        '4': { class_type: 'KSampler', inputs: { seed: 2, positive: ['2', 0], latent_image: ['3', 0] } },
+        '5': { class_type: 'SaveImage', inputs: { images: ['4', 0] } },
+    } });
+    assert.deepEqual(labels(result.positive), ['CR Combine Prompt (incomplete)', 'CLIPTextEncode']);
+});
+
+test('scalar inputs linked with a different letter case still resolve', () => {
+    const result = summarize({ prompt: {
+        '1': { class_type: 'PrimitiveInt', inputs: { value: 12345 } },
+        '2': { class_type: 'CLIPTextEncode', inputs: { text: 'x' } },
+        '3': { class_type: 'KSampler', inputs: { SEED: ['1', 0], positive: ['2', 0] } },
+        '4': { class_type: 'SaveImage', inputs: { images: ['3', 0] } },
+    } });
+    const seed = Array.from(result.grid || []).find(item => item.key === 'Seed');
+    assert.equal(seed && seed.value, '12345');
+});
+
+test('a memoised node does not inherit notes from another resolution', () => {
+    const result = summarize({ prompt: {
+        '1': { class_type: 'CR Combine Prompt', inputs: { part1: 'a', part2: '' } },
+        '2': { class_type: 'CR Text Concatenate', inputs: { text1: ['1', 0], text2: ['3', 0], separator: ' ' } },
+        '3': { class_type: 'CLIPTextEncode', inputs: { text: 'b' } },
+        '4': { class_type: 'CR Text Concatenate', inputs: { text1: ['3', 0], text2: ['3', 0], separator: '-' } },
+        '5': { class_type: 'CLIPTextEncode', inputs: { text: ['2', 0] } },
+        '6': { class_type: 'CLIPTextEncode', inputs: { text: ['4', 0] } },
+        '7': { class_type: 'KSampler', inputs: { seed: 1, positive: ['5', 0], negative: ['6', 0] } },
+        '8': { class_type: 'SaveImage', inputs: { images: ['7', 0] } },
+    } });
+    assert.deepEqual(texts(result.positive), ['a b']);
+    assert.match(labels(result.positive)[0], /\(incomplete\)$/);
+    assert.deepEqual(texts(result.negative), ['b-b']);
+    assert.equal(/\(incomplete\)/.test(labels(result.negative)[0]), false);
+});
+
+/* ------------------------------- 注記の引き継ぎとメモの範囲（追加規則） */
+
+test('a resolved combine keeps the notes of its parts', () => {
+    const result = summarize({ prompt: {
+        '1': { class_type: 'CR Combine Prompt', inputs: { part1: 'x', part2: '' } },
+        '2': { class_type: 'CLIPTextEncode', inputs: { text: ['1', 0] } },
+        '3': { class_type: 'CLIPTextEncode', inputs: { text: 'y' } },
+        '4': { class_type: 'ConditioningCombine', inputs: { conditioning_1: ['2', 0], conditioning_2: ['3', 0] } },
+        '5': { class_type: 'KSampler', inputs: { seed: 1, positive: ['4', 0] } },
+        '6': { class_type: 'SaveImage', inputs: { images: ['5', 0] } },
+    } });
+    assert.deepEqual(texts(result.positive), ['xy']);
+    assert.match(labels(result.positive)[0], /\(incomplete\)$/);
+});
+
+test('a node resolved inside another keeps its own note when shown alone', () => {
+    const result = summarize({ prompt: {
+        '1': { class_type: 'CR Combine Prompt', inputs: { part1: 'a', part2: '' } },
+        '2': { class_type: 'CR Combine Prompt', inputs: { part1: 'b', part2: '' } },
+        '3': { class_type: 'CR Text Concatenate', inputs: { text1: ['1', 0], text2: ['2', 0], separator: ' ' } },
+        '4': { class_type: 'CLIPTextEncode', inputs: { text: ['3', 0] } },
+        '5': { class_type: 'CLIPTextEncode', inputs: { text: ['2', 0] } },
+        '6': { class_type: 'KSampler', inputs: { seed: 1, positive: ['4', 0], negative: ['5', 0] } },
+        '7': { class_type: 'SaveImage', inputs: { images: ['6', 0] } },
+    } });
+    assert.deepEqual(texts(result.positive), ['a b']);
+    assert.match(labels(result.positive)[0], /\(incomplete\)$/);
+    assert.deepEqual(texts(result.negative), ['b']);
+    assert.match(labels(result.negative)[0], /\(incomplete\)$/);
+});
+
+test('an unconnected encoder and its upstream concat are reported once', () => {
+    const result = summarize({ prompt: {
+        '1': { class_type: 'CR Combine Prompt', inputs: { part1: 'dup', part2: '' } },
+        '2': { class_type: 'CLIPTextEncode', inputs: { text: ['1', 0] } },
+        '3': { class_type: 'CLIPTextEncode', inputs: { text: 'used' } },
+        '4': { class_type: 'KSampler', inputs: { seed: 1, positive: ['3', 0] } },
+        '5': { class_type: 'SaveImage', inputs: { images: ['4', 0] } },
+    } });
+    assert.deepEqual(texts(result.positive), ['used']);
+    assert.deepEqual(texts(result.unconnected), ['dup']);
+});
+
+/* ----------------------------------------- 上限に当たったときの部分結果 */
+
+const LONG_TEXT = 'z'.repeat(70000);
+
+test('a combine whose first part exceeds the limit still returns a partial result', () => {
+    const result = summarize({ prompt: {
+        '1': { class_type: 'CLIPTextEncode', inputs: { text: LONG_TEXT } },
+        '2': { class_type: 'CLIPTextEncode', inputs: { text: 'second' } },
+        '3': { class_type: 'ConditioningCombine', inputs: { conditioning_1: ['1', 0], conditioning_2: ['2', 0] } },
+        '4': { class_type: 'KSampler', inputs: { seed: 1, positive: ['3', 0] } },
+        '5': { class_type: 'SaveImage', inputs: { images: ['4', 0] } },
+    } });
+    assert.equal(result.positive.length, 1);
+    assert.equal(texts(result.positive)[0].length, 65536);
+    assert.match(labels(result.positive)[0], /\(incomplete\)$/);
+    assert.equal(result.limited, true);
+});
+
+test('a concat whose first part exceeds the limit is marked incomplete and limited', () => {
+    const result = summarize({ prompt: {
+        '1': { class_type: 'CR Combine Prompt', inputs: { part1: LONG_TEXT, part2: 'tail' } },
+        '2': { class_type: 'CLIPTextEncode', inputs: { text: ['1', 0] } },
+        '3': { class_type: 'KSampler', inputs: { seed: 1, positive: ['2', 0] } },
+        '4': { class_type: 'SaveImage', inputs: { images: ['3', 0] } },
+    } });
+    assert.equal(texts(result.positive)[0].length, 65536);
+    assert.match(labels(result.positive)[0], /\(incomplete\)$/);
+    assert.equal(result.limited, true);
+});
+
+test('a numeric value node is not adopted as a text part', () => {
+    const result = summarize({ prompt: {
+        '1': { class_type: 'PrimitiveInt', inputs: { value: 12345 } },
+        '2': { class_type: 'CR Combine Prompt', inputs: { part1: ['1', 0], part2: 'cat' } },
+        '3': { class_type: 'CLIPTextEncode', inputs: { text: ['2', 0] } },
+        '4': { class_type: 'KSampler', inputs: { seed: 1, positive: ['3', 0] } },
+        '5': { class_type: 'SaveImage', inputs: { images: ['4', 0] } },
+    } });
+    assert.deepEqual(texts(result.positive), ['cat']);
+    assert.match(labels(result.positive)[0], /\(incomplete\)$/);
+});
+
+/* --------------------------------- partsPattern 型の workflow 形式の部品 */
+
+test('a partsPattern concat reads its workflow slots in numeric order', () => {
+    const result = summarize(uiWorkflow([
+        { id: 1, type: 'JoinStringMulti', widgets_values: [' ', 2, true], inputs: [{ name: 'string_1', link: 1 }, { name: 'string_2', link: 2 }, { name: 'string_3', link: null }] },
+        { id: 2, type: 'PrimitiveString', widgets_values: ['alpha'], inputs: [] },
+        { id: 3, type: 'PrimitiveString', widgets_values: ['beta'], inputs: [] },
+        { id: 4, type: 'CLIPTextEncode', inputs: [{ name: 'text', link: 3 }] },
+        { id: 5, type: 'KSampler', widgets_values: [1, 'fixed', 20, 5, 'euler', 'normal', 1], inputs: [{ name: 'positive', link: 4 }] },
+        { id: 6, type: 'SaveImage', inputs: [{ name: 'images', link: 5 }] },
+    ], [
+        [1, 2, 0, 1, 0, 'STRING'],
+        [2, 3, 0, 1, 1, 'STRING'],
+        [3, 1, 0, 4, 0, 'STRING'],
+        [4, 4, 0, 5, 0, 'CONDITIONING'],
+        [5, 5, 0, 6, 0, 'IMAGE'],
+    ]));
+    assert.deepEqual(texts(result.positive), ['alpha beta']);
+    assert.match(labels(result.positive)[0], /\(incomplete\)$/);
+});
+
+/* --------------------------- 同じ本文を共有する複数サンプラーの帰属表示 */
+
+test('samplers that share a prompt are both named in the stage label', () => {
+    const result = summarize({ prompt: {
+        '1': { class_type: 'CLIPTextEncode', inputs: { text: 'shared prompt' } },
+        '2': { class_type: 'CLIPTextEncode', inputs: { text: 'neg one' } },
+        '3': { class_type: 'CLIPTextEncode', inputs: { text: 'neg two' } },
+        '4': { class_type: 'KSampler', inputs: { seed: 1, positive: ['1', 0], negative: ['2', 0] } },
+        '5': { class_type: 'KSampler', inputs: { seed: 2, positive: ['1', 0], negative: ['3', 0], latent_image: ['4', 0] } },
+        '6': { class_type: 'SaveImage', inputs: { images: ['5', 0] } },
+    } });
+    assert.deepEqual(texts(result.positive), ['shared prompt']);
+    assert.match(labels(result.positive)[0], /KSampler #4/);
+    assert.match(labels(result.positive)[0], /KSampler #5/);
+    assert.deepEqual(texts(result.negative), ['neg two', 'neg one']);
+});
+
+/* ------------------------- 長さ上限の切り詰めと作業予算の打ち切り */
+
+test('a chain of concatenating pairs keeps the later prompts visible', () => {
+    // 各段に相異なる 2 ノードがあり、どちらも前段の 2 ノードを部品に持つ。
+    // 全段が長さ上限の切り詰め対象になる構成。
+    const prompt = {
+        '0a': { class_type: 'CLIPTextEncode', inputs: { text: 'alpha '.repeat(400) } },
+        '0b': { class_type: 'CLIPTextEncode', inputs: { text: 'beta '.repeat(400) } },
+    };
+    for (let stage = 1; stage <= 15; stage += 1) {
+        const prev = stage === 1 ? ['0a', '0b'] : [`${stage - 1}a`, `${stage - 1}b`];
+        for (const tag of ['a', 'b']) {
+            prompt[`${stage}${tag}`] = {
+                class_type: 'CR Text Concatenate',
+                inputs: { text1: [prev[0], 0], text2: [prev[1], 0], separator: ' ' },
+            };
+        }
+    }
+    prompt.p = { class_type: 'CLIPTextEncode', inputs: { text: ['15a', 0] } };
+    prompt.n = { class_type: 'CLIPTextEncode', inputs: { text: 'negative prompt' } };
+    prompt.k = { class_type: 'KSampler', inputs: { seed: 1, positive: ['p', 0], negative: ['n', 0] } };
+    prompt.s = { class_type: 'SaveImage', inputs: { images: ['k', 0] } };
+    const result = summarize({ prompt });
+    assert.equal(result.positive.length, 1);
+    assert.ok(texts(result.positive)[0].length > 0);
+    assert.match(labels(result.positive)[0], /\(incomplete\)$/);
+    // 後続の negative が作業量の枯渇で消えない。
+    assert.deepEqual(texts(result.negative), ['negative prompt']);
+    assert.equal(result.limited, true);
+});
+
+test('an unknown value node with a numeric-looking string is text, not a gap', () => {
+    const result = summarize({ prompt: {
+        '1': { class_type: 'SomeStringHolder', inputs: { value: '2024' } },
+        '2': { class_type: 'CR Combine Prompt', inputs: { part1: ['1', 0], part2: 'cat' } },
+        '3': { class_type: 'CLIPTextEncode', inputs: { text: ['2', 0] } },
+        '4': { class_type: 'KSampler', inputs: { seed: 1, positive: ['3', 0] } },
+        '5': { class_type: 'SaveImage', inputs: { images: ['4', 0] } },
+    } });
+    assert.deepEqual(texts(result.positive), ['2024,cat']);
+    assert.equal(/\(incomplete\)/.test(labels(result.positive)[0]), false);
+});
+
+test('mutually referencing unconnected nodes keep both distinct texts', () => {
+    const result = summarize({ prompt: {
+        '1': { class_type: 'CR Text Concatenate', inputs: { text1: ['2', 0], text2: ['4', 0], separator: ' ' } },
+        '2': { class_type: 'CR Text Concatenate', inputs: { text1: ['1', 0], text2: ['5', 0], separator: ' ' } },
+        '4': { class_type: 'PrimitiveString', inputs: { value: 'alpha' } },
+        '5': { class_type: 'PrimitiveString', inputs: { value: 'beta' } },
+        '6': { class_type: 'CLIPTextEncode', inputs: { text: 'used' } },
+        '7': { class_type: 'KSampler', inputs: { seed: 1, positive: ['6', 0] } },
+        '8': { class_type: 'SaveImage', inputs: { images: ['7', 0] } },
+    } });
+    assert.deepEqual(texts(result.positive), ['used']);
+    // 相互参照はどちらも抑止しない（本文が異なるので 2 件残る）。
+    assert.deepEqual(texts(result.unconnected), ['beta alpha', 'alpha beta']);
+});
+
+/* --------------------- 部分結果の再利用と未接続収集の規模・表示上限 */
+
+function combineChain(order) {
+    // d0 = combine(e0, e0) / di = combine(d(i-1), ei) を 40 段。
+    // top は深い側（d40）と浅い側（d10）を結合する。
+    const prompt = { e0: { class_type: 'CLIPTextEncode', inputs: { text: 'x' } } };
+    for (let index = 1; index <= 40; index += 1) {
+        prompt[`e${index}`] = { class_type: 'CLIPTextEncode', inputs: { text: 'y' } };
+    }
+    prompt.d0 = { class_type: 'ConditioningCombine', inputs: { conditioning_1: ['e0', 0], conditioning_2: ['e0', 0] } };
+    prompt.d1 = { class_type: 'ConditioningCombine', inputs: { conditioning_1: ['d0', 0], conditioning_2: ['e1', 0] } };
+    for (let index = 2; index <= 40; index += 1) {
+        prompt[`d${index}`] = {
+            class_type: 'ConditioningCombine',
+            inputs: { conditioning_1: [`d${index - 1}`, 0], conditioning_2: [`e${index}`, 0] },
+        };
+    }
+    const [first, second] = order === 'deep' ? ['d40', 'd10'] : ['d10', 'd40'];
+    prompt.top = { class_type: 'ConditioningCombine', inputs: { conditioning_1: [first, 0], conditioning_2: [second, 0] } };
+    prompt.k = { class_type: 'KSampler', inputs: { seed: 1, positive: ['top', 0] } };
+    prompt.s = { class_type: 'SaveImage', inputs: { images: ['k', 0] } };
+    return { prompt };
+}
+
+test('a partially resolved deep branch is not reused by a shallower branch', () => {
+    const deepFirst = summarize(combineChain('deep'));
+    const shallowFirst = summarize(combineChain('shallow'));
+    const deepText = texts(deepFirst.positive)[0] || '';
+    const shallowText = texts(shallowFirst.positive)[0] || '';
+    // 評価順で結果が変わらない（浅い側 d10 は常に全文 "x" + "y"×10）。
+    assert.equal(deepText.length, shallowText.length);
+    assert.ok(deepText.includes(`x${'y'.repeat(10)}`), 'the shallow branch keeps its full text');
+    assert.ok(shallowText.includes(`x${'y'.repeat(10)}`), 'the shallow branch keeps its full text');
+    assert.equal(deepFirst.limited, shallowFirst.limited);
+});
+
+test('thousands of unconnected prompts are collected in linear time', () => {
+    const prompt = {};
+    for (let index = 0; index < 8000; index += 1) {
+        prompt[`e${index}`] = { class_type: 'CLIPTextEncode', inputs: { text: `prompt ${index}` } };
+    }
+    prompt.u = { class_type: 'CLIPTextEncode', inputs: { text: 'used' } };
+    prompt.k = { class_type: 'KSampler', inputs: { seed: 1, positive: ['u', 0] } };
+    prompt.s = { class_type: 'SaveImage', inputs: { images: ['k', 0] } };
+    const started = Date.now();
+    const result = summarize({ prompt });
+    const elapsed = Date.now() - started;
+    assert.equal(result.unconnected.length, 200);
+    // 二次時間（数秒）に戻っていないこと。線形実装では数十ミリ秒。
+    assert.ok(elapsed < 2000, `elapsed ${elapsed}ms`);
+});
+
+test('suppression respects the display cap instead of hiding both sides', () => {
+    const prompt = {};
+    for (let index = 0; index < 210; index += 1) {
+        prompt[`c${index}`] = { class_type: 'CR Combine Prompt', inputs: { part1: `text${index}`, part2: '' } };
+    }
+    for (let index = 0; index < 210; index += 1) {
+        prompt[`z${index}`] = { class_type: 'CLIPTextEncode', inputs: { text: [`c${index}`, 0] } };
+    }
+    prompt.u = { class_type: 'CLIPTextEncode', inputs: { text: 'used' } };
+    prompt.k = { class_type: 'KSampler', inputs: { seed: 1, positive: ['u', 0] } };
+    prompt.s = { class_type: 'SaveImage', inputs: { images: ['k', 0] } };
+    const result = summarize({ prompt });
+    // 消費側が表示上限の後ろに回っても、本文がどちらからも消えない。
+    assert.ok(result.unconnected.length > 0);
+    assert.ok(texts(result.unconnected).some(text => /^text\d+$/.test(text)));
+});
