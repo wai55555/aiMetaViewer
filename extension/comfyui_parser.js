@@ -627,6 +627,17 @@
     }
 
     /**
+     * 作業量が尽きたか（一覧の件数上限 `capped`・ノード上限 `truncated` とは
+     * 別の信号）。ループを打ち切る判定はここに一本化する。ノード上限は「その
+     * 範囲の走査が途中で切れた」の意味なので、後続ポートの処理は止めない。
+     * @param {{remaining: number, exhausted?: boolean}} budget
+     * @returns {boolean}
+     */
+    function workSpent(budget) {
+        return budget.remaining <= 0 || budget.exhausted === true;
+    }
+
+    /**
      * 文字列のコピー量を作業予算に計上する。共有部品を倍々に連結する形でも、
      * コピーの総量が予算の範囲に収まる。
      * @param {{remaining: number, exhausted: boolean}} budget
@@ -646,7 +657,8 @@
     function addUniqueBounded(items, seen, item, budget) {
         // 件数上限は「その一覧が満杯」の意味だけ。作業量の枯渇とは分け、
         // 後続のポート・サンプラー・出力の処理は止めない。判定は重複キーの
-        // 組み立てより先に行う（大きな本文で無駄に文字列を作らない）。
+        // 組み立てより先に行う（大きな本文で無駄に文字列を作らない。共有部品を
+        // 何百もの親が繰り返すグラフでは、この順序で数倍の差が出る）。
         if (items.length >= MAX_SUMMARY_ITEMS) {
             budget.capped = true;
             return false;
@@ -672,7 +684,8 @@
                 stack.push(link.originId);
             }
         }
-        if (stack.length && seen.size >= MAX_NODES) budget.exhausted = true;
+        // ノード上限は「走査範囲が途中で切れた」の印。作業量とは分ける。
+        if (stack.length && seen.size >= MAX_NODES) budget.truncated = true;
         return seen;
     }
 
@@ -1263,6 +1276,8 @@
                     length += value.length;
                     values.push(value);
                 }
+                // 全パーツが欠けた場合も、欠けの事実は注記として外側へ伝える
+                // （値を返す前に立てる。ここを落とすと親の連結結果から欠けが消える）。
                 if (missing) ctx.notes.add('incomplete');
                 if (values.length === 0) return '';
                 ctx.consumed.add(node.id);
@@ -1575,14 +1590,14 @@
         let cut = false;
         let nestingCut = false;
         let unsafeCut = false;
-        // この走査の根が「解決済みの空」かどうか（結合で包まれた空部品用）。
-        let emptyResolved = false;
+        // この走査が「解決済みの空」だったか（結合で包まれた空部品用）。
+        // 1 回の走査で複数の結合ノードを辿るため、空と本文ありが混在したら
+        // 空とは言わない（順序で結果が変わらないようにする）。
         let emptyKind = '';
         let emptyNotes = [];
+        let emptyConflict = false;
         // 子孫の走査で見たノード（再利用ガードを推移的に効かせる）。
         const subtreeVisited = new Set();
-        // この走査内で未解決だった部品があるか（呼び出し全体で共有）。
-        let unresolvedFound = false;
         const seen = new Set();
         const foundSeen = new Set();
         const promptNodeIds = new Set();
@@ -1615,14 +1630,14 @@
             let notes = null;
             if (isTemplateNode(node)) {
                 // テンプレートは生成文ではない（D-A6）。帰属不明側に注記付きで残す。
-                emptyResolved = true;
-                emptyKind = 'template';
-                emptyNotes = ['template'];
+                if (emptyKind && emptyKind !== 'template') emptyKind = 'combine';
+                else emptyKind = 'template';
+                if (!emptyNotes.includes('template')) emptyNotes.push('template');
                 const templateText = templateTextOf(node);
-                addTemplate( {
+                addTemplate({
                     label: `${TEMPLATE_NODE_TYPE} (template)`,
                     text: templateText,
-                }, budget);
+                });
                 promptNodeIds.add(id);
                 continue;
             }
@@ -1632,7 +1647,7 @@
                 for (const consumedId of ctx.consumed) promptNodeIds.add(consumedId);
                 if (ctx.notes && ctx.notes.size > 0) notes = ctx.notes;
                 for (const template of ctx.templates || []) {
-                    addTemplate( template, budget);
+                    addTemplate(template);
                 }
             } else {
                 // Catalogue §4.1: an unknown node holding prompt text in a
@@ -1642,11 +1657,13 @@
             }
             if (text) {
                 promptNodeIds.add(id);
+                // 本文が出た走査は「解決済みの空」ではない。
+                emptyConflict = true;
                 const entry = { label: node.title + noteSuffix(notes), text };
                 // ConditioningZeroOut discards the conditioning it receives:
                 // the text stays visible, but not as an effective prompt.
                 if (current.zeroed) entry.zeroed = true;
-                if (!addFound( entry, budget)) break;
+                if (!addFound(entry)) break;
                 continue;
             }
             const zeroed = current.zeroed || /^ConditioningZeroOut$/i.test(node.type);
@@ -1675,16 +1692,18 @@
                 const nestedOptions = { nesting: nesting + 1, chain: new Set(chain).add(id) };
                 const foundAtCombineStart = found.length;
                 let unresolvedPart = false;
-                // 全部品が解決済み（空を含む）で本文が出なかった場合は「解決済みの
-                // 空」として外側へ伝える。未解決部品があれば空とは言わない。
+                // 全部品が解決済み（空を含む）で本文が出なかった場合だけ「解決済みの
+                // 空」として外側へ伝える。未解決部品や本文があれば空とは言わない
+                // （どちらが先に来ても同じ判定になるよう、衝突は別に覚える）。
                 const finishCombine = () => {
-                    if (unresolvedPart) unresolvedFound = true;
-                    if (found.length === foundAtCombineStart && !unresolvedPart && !unresolvedFound) {
-                        emptyResolved = true;
-                        emptyKind = 'combine';
-                        emptyNotes = [...new Set([...innerNotes, ...partsNotes])];
-                    } else if (!emptyResolved) {
-                        emptyKind = '';
+                    if (found.length !== foundAtCombineStart || unresolvedPart) {
+                        emptyConflict = true;
+                        return;
+                    }
+                    // テンプレート入りの結合は空として連結する（注記は引き継ぐ）。
+                    emptyKind = 'combine';
+                    for (const note of [...innerNotes, ...partsNotes]) {
+                        if (!emptyNotes.includes(note)) emptyNotes.push(note);
                     }
                 };
                 for (const part of combineParts) {
@@ -1748,8 +1767,13 @@
                         const overhead = (nested.promptNodeIds.size + (nested.templates || []).length + nested.entries.length) * 32;
                         if (!chargeCopyWork(budget, size + overhead)) {
                             // 予算が足りない場合は部品列挙へ落とす（マージしない）。
+                            // テンプレート本文と注記は部品列挙側でも落とさない。
                             partsMode = true;
-                            partEntries.push({ entries: nested.entries, notes: [] });
+                            for (const template of nested.templates || []) addTemplate(template);
+                            partEntries.push({
+                                entries: nested.entries,
+                                notes: (nested.templates || []).length > 0 ? ['template'] : [],
+                            });
                             continue;
                         }
                     }
@@ -1768,7 +1792,7 @@
                     for (const nestedId of nested.visitedIds || []) subtreeVisited.add(nestedId);
                     for (const nestedId of nested.promptNodeIds) promptNodeIds.add(nestedId);
                     for (const template of nested.templates) {
-                        addTemplate( template, budget);
+                        addTemplate(template);
                     }
                     // テンプレートが部品に混ざった場合は注記として残す。
                     const partNotes = nested.templates.length > 0 ? ['template'] : [];
@@ -1793,7 +1817,7 @@
                         const empty = combinePartEmptyState(graph, link, state);
                         if (empty && empty.missing) {
                             for (const template of empty.templates || []) {
-                                addTemplate( template, budget);
+                                addTemplate(template);
                             }
                             // 空部品に付いた注記（incomplete / template 等）も落とさず、
                             // 連結結果側にも引き継ぐ。テンプレート本文は帰属不明側に残す。
@@ -1847,13 +1871,13 @@
                             };
                             // 外側がゼロ化されている場合、部品の本文も有効ではない。
                             if (entry.zeroed || zeroed) item.zeroed = true;
-                            if (!addFound( item, budget)) return;
+                            if (!addFound(item)) return;
                         }
                     }
                 };
                 if (partsMode) {
-                    finishCombine();
                     emitParts();
+                    finishCombine();
                     continue;
                 }
                 // 区切りなしで連結する（追補2: 実際の生成プロンプトの形に合わせる）。
@@ -1895,8 +1919,8 @@
                 }
                 if (!joined && copyCut && partEntries.length > 0) {
                     // 残り予算が無く連結できない場合は、部品列挙で本文を残す。
-                    finishCombine();
                     emitParts();
+                    finishCombine();
                     continue;
                 }
                 if (copyCut) {
@@ -1910,7 +1934,7 @@
                     const labels = truncated ? [...innerNotes, ...partsNotes, 'incomplete'] : [...innerNotes, ...partsNotes];
                     const entry = { label: composeLabel(node.title, labels), text: joined };
                     if (zeroed) entry.zeroed = true;
-                    if (!addFound(entry, budget)) break;
+                    if (!addFound(entry)) break;
                 }
                 finishCombine();
                 continue;
@@ -1925,7 +1949,7 @@
                     promptNodeIds.add(id);
                     const entry = { label: node.title, text: literal };
                     if (zeroed) entry.zeroed = true;
-                    if (!addFound( entry, budget)) break;
+                    if (!addFound(entry)) break;
                     continue;
                 }
             }
@@ -1935,7 +1959,7 @@
             }
         }
         if (stack.length && seen.size >= MAX_NODES) {
-            budget.exhausted = true;
+            budget.truncated = true;
             cut = true;
             unsafeCut = true;
         }
@@ -1950,7 +1974,19 @@
         const cacheableCut = cut && nestingCut && !unsafeCut;
         const visitedIds = new Set(subtreeVisited);
         for (const key of seen) visitedIds.add(key.slice(0, key.indexOf('\0')));
-        return { entries: found, promptNodeIds, templates, cut, cacheableCut, visitedIds, emptyResolved, emptyKind, emptyNotes };
+        // 空と本文あり（または未解決）が混在した走査は「空」ではない。
+        const emptyResolved = emptyKind !== '' && !emptyConflict;
+        return {
+            entries: found,
+            promptNodeIds,
+            templates,
+            cut,
+            cacheableCut,
+            visitedIds,
+            emptyResolved,
+            emptyKind: emptyResolved ? emptyKind : '',
+            emptyNotes: emptyResolved ? emptyNotes : [],
+        };
     }
 
     /**
@@ -2193,10 +2229,10 @@
         if (outputs.length === 0 || outputs.some(output => output.id === '__all__')) {
             for (const id of graph.nodes.keys()) liveScope.add(id);
         } else {
-            const liveBudget = { remaining: Math.min(MAX_GRAPH_WORK, 20000), exhausted: false };
+            const liveBudget = { remaining: Math.min(MAX_GRAPH_WORK, 20000), exhausted: false, truncated: false };
             for (const output of outputs.slice(0, MAX_SUMMARY_OUTPUTS)) {
                 for (const id of ancestors(graph, output.id, liveBudget)) liveScope.add(id);
-                if (liveBudget.exhausted) break;
+                if (workSpent(liveBudget) || liveBudget.truncated) break;
             }
         }
         const graphHasLiveSampler = Array.from(liveScope).some(id => {
@@ -2205,7 +2241,7 @@
         });
 
 
-        const budget = { remaining: MAX_GRAPH_WORK, exhausted: false, capped: false };
+        const budget = { remaining: MAX_GRAPH_WORK, exhausted: false, capped: false, truncated: false };
         const result = {
             positive: [], negative: [], unconnected: [], unattributed: [],
             models: [], loras: [], grid: [], facts: [],
@@ -2294,7 +2330,7 @@
                             text: entry.text,
                         }, budget)) break;
                     }
-                    if (budget.remaining <= 0) break;
+                    if (workSpent(budget)) break;
                 }
                 for (const port of ['positive', 'negative']) {
                     for (const portEntry of promptPorts) {
@@ -2323,9 +2359,9 @@
                             if (!addUniqueBounded(destination, destinationSeen, entry, budget)) break;
                             samplerContributions.push({ sampler, port, text: entry.text, label: entry.label });
                         }
-                        if (budget.remaining <= 0) break;
+                        if (workSpent(budget)) break;
                     }
-                    if (budget.remaining <= 0) break;
+                    if (workSpent(budget)) break;
                 }
                 if (!gridSources.includes(sampler)) continue;
                 const addSamplerValue = (keys, label) => {
@@ -2341,7 +2377,7 @@
                 addSamplerValue(['sampler_name'], 'Sampler');
                 addSamplerValue(['scheduler'], 'Scheduler');
                 addSamplerValue(['denoise'], 'Denoise');
-                if (budget.exhausted) break;
+                if (workSpent(budget)) break;
             }
 
             // 出力が 1 つだけのグラフは、どのノードが読んだテキストかをノード名で示す
@@ -2399,13 +2435,13 @@
                 addUniqueBounded(result.positive, resultSeen.positive, {
                     label: labelFor(item, 'positive'), text: item.text,
                 }, budget);
-                if (budget.exhausted) break;
+                if (workSpent(budget)) break;
             }
             for (const item of negative) {
                 addUniqueBounded(result.negative, resultSeen.negative, {
                     label: labelFor(item, 'negative'), text: item.text,
                 }, budget);
-                if (budget.exhausted) break;
+                if (workSpent(budget)) break;
             }
 
             for (const id of scope) {
@@ -2426,12 +2462,12 @@
                             addUniqueBounded(result.loras, resultSeen.loras, { label, text: lora.text }, budget);
                         }
                         addGrid('LoRA', lora.text);
-                        if (budget.exhausted) break;
+                        if (workSpent(budget)) break;
                     }
                 }
-                if (budget.exhausted) break;
+                if (workSpent(budget)) break;
             }
-            if (budget.exhausted) break;
+            if (workSpent(budget)) break;
         }
 
         // 出力の上流（出力から到達可能な有効ノード）。グラフに残った別ワークフローの
@@ -2445,7 +2481,7 @@
                     if (!consumeGraphWork(budget)) break;
                     reachable.add(id);
                 }
-                if (budget.exhausted) break;
+                if (workSpent(budget)) break;
             }
             return reachable;
         })();
@@ -2464,12 +2500,13 @@
             if (!consumeGraphWork(budget)) break;
             if (connectedPromptIds.has(node.id)) continue;
             // テンプレートは生成文ではないが、本文は帰属不明として残す（D-A6）。
-            // 到達性では落とさず、素の本文としても出さない。
+            // 到達性では落とさず、素の本文としても出さない。上限で入らなくても
+            // 以降の未接続本文の収集は続ける（満杯の一覧が候補の収集を止めない）。
             if (isTemplateNode(node)) {
-                if (!addUniqueBounded(result.unattributed, resultSeen.unattributed, {
+                addUniqueBounded(result.unattributed, resultSeen.unattributed, {
                     label: `${TEMPLATE_NODE_TYPE} (template)`,
                     text: templateTextOf(node),
-                }, budget)) break;
+                }, budget);
                 continue;
             }
             const carrier = isTextCarrier(node);
@@ -2587,8 +2624,10 @@
                 while (stack.length > 0) {
                     const id = stack.pop();
                     members.push(id);
-                    for (const consumerId of consumersOf.get(id) || []) {
-                        if (!byId.has(consumerId) || compOf.has(consumerId)) continue;
+                    // 逆順走査は「同じ辺集合」の逆辺で行う（consumersOf は推移閉包
+                    // なので、逆辺に使うと無関係な祖先まで同じ成分に併合される）。
+                    for (const consumerId of directConsumersOf.get(id) || []) {
+                        if (compOf.has(consumerId)) continue;
                         compOf.set(consumerId, compIndex);
                         stack.push(consumerId);
                     }
@@ -2601,7 +2640,8 @@
         // いる中間消費者を経由してもよい。成分の中には入らない）。
         const effectiveSuppressors = (id, displayed) => {
             const compIndex = compOf.get(id);
-            if (comps[compIndex].length === 1) {
+            const comp = comps[compIndex];
+            if (!comp || comp.length === 1) {
                 return [...(consumersOf.get(id) || [])]
                     .filter(consumerId => compOf.get(consumerId) !== compIndex && displayed.has(consumerId));
             }
@@ -2672,7 +2712,6 @@
         // 第2段: 表示上限を織り込む。実際に上限内に表示される消費者がいない
         // 候補は抑止せず、救済した消費者が実際に表示される場合はその消費先を
         // 抑止し直す。上限の外に回った消費者のせいで本文が消えないようにする。
-        const rescuedIds = new Set();
         const simulateActual = () => {
             const actual = new Set();
             const seen = new Map();
@@ -2714,12 +2753,10 @@
                 if (displayedIds.has(id)) {
                     if (suppressedByActual) {
                         displayedIds.delete(id);
-                        rescuedIds.delete(id);
                         changed = true;
                     }
                 } else if (!suppressedByActual) {
                     displayedIds.add(id);
-                    rescuedIds.add(id);
                     changed = true;
                 }
             }
@@ -2740,7 +2777,7 @@
                 result.facts.push(fact);
             }
         }
-        if (budget.exhausted || budget.capped) result.limited = true;
+        if (budget.exhausted || budget.capped || budget.truncated) result.limited = true;
         // 深さ上限などで本文の一部が欠けた場合も「上限に当たった」と伝える。
         if (textState.truncations > 0) result.limited = true;
         // 値の探索が共有予算を使い切った場合も、Grid の一部が欠けている。

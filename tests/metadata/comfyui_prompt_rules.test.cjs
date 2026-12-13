@@ -1136,15 +1136,13 @@ test('a mutual pair rescued at the cap is not duplicated with them', () => {
         prompt[`f${index}`] = { class_type: 'CLIPTextEncode', inputs: { text: `filler${index}` } };
     }
     const result = summarize({ prompt });
-    // 上限内に収まり、相互参照の本文が断片と全文で重複しない。
+    // 上限内に収まり、相互参照の本文が断片と全文で重複しない（同じ本文は
+    // ちょうど 1 件ずつ。以前は CLIPTextEncode 側の断片が余分に残っていた）。
     assert.ok(result.unconnected.length <= 200);
     const textsSeen = texts(result.unconnected);
-    assert.equal(textsSeen.filter(text => text === 'alpha beta').length <= 1, true);
-    assert.equal(textsSeen.filter(text => text === 'beta alpha').length <= 1, true);
+    assert.equal(textsSeen.filter(text => text === 'alpha beta').length, 1);
+    assert.equal(textsSeen.filter(text => text === 'beta alpha').length, 1);
 });
-
-
-
 
 /* ----------------------------- 評価順に依存しない再利用（循環と入れ子） */
 
@@ -1278,5 +1276,88 @@ test('a sliced linked carrier is marked incomplete and limited', () => {
     } });
     assert.equal(texts(result.positive)[0].length, 65536);
     assert.match(labels(result.positive)[0], /\(incomplete\)$/);
+    assert.equal(result.limited, true);
+});
+
+/* --------------- 未接続抑止の部品分割と評価順（強連結成分・空の判定） */
+
+test('a consumed chain is suppressed the same way in both declaration orders', () => {
+    // n5 -> n0 -> {n2 -> n4 -> n6 -> n1 -> n3} の一直線。全部 n5 に消費されて
+    // いるので、n5 だけが残る。強連結成分を推移閉包の逆辺で作ると n1 とその
+    // 祖先が同じ成分に併合され、宣言順によって余分な本文が残っていた。
+    const build = reversed => {
+        const prompt = {
+            n3: { class_type: 'CLIPTextEncode', inputs: { text: 'body' } },
+            n1: { class_type: 'CR Text Concatenate', inputs: { text1: ['n3', 0], text2: ['n1', 0], separator: ' ' } },
+            n6: { class_type: 'CR Text Concatenate', inputs: { text1: ['n1', 0], separator: ' ' } },
+            n4: { class_type: 'CR Text Concatenate', inputs: { text1: ['n6', 0], separator: ' ' } },
+            n2: { class_type: 'CR Text Concatenate', inputs: { text1: ['n4', 0], separator: ' ' } },
+            n0: { class_type: 'CR Text Concatenate', inputs: { text1: ['n2', 0], text2: ['n3', 0], separator: ' ' } },
+            n5: { class_type: 'CLIPTextEncode', inputs: { text: ['n0', 0] } },
+            u: { class_type: 'CLIPTextEncode', inputs: { text: 'used' } },
+            k: { class_type: 'KSampler', inputs: { seed: 1, positive: ['u', 0] } },
+            sv: { class_type: 'SaveImage', inputs: { images: ['k', 0] } },
+        };
+        if (!reversed) return { prompt };
+        const reordered = {};
+        for (const key of Object.keys(prompt).reverse()) reordered[key] = prompt[key];
+        return { prompt: reordered };
+    };
+    const expected = ['CLIPTextEncode (incomplete)::body body'];
+    for (const reversed of [false, true]) {
+        const result = summarize(build(reversed));
+        assert.deepEqual(
+            Array.from(result.unconnected, entry => `${entry.label}::${entry.text}`).sort(),
+            expected,
+            `reversed=${reversed}`,
+        );
+    }
+});
+
+test('an unresolved sibling keeps the parts note whatever the input order is', () => {
+    // 中継ノードの 2 入力の片方は解決済みの空（空エンコーダ同士の結合）、
+    // もう片方は未解決（存在しないノードへのリンク）。どちらを先に辿っても
+    // 未解決があるので部品列挙（parts）に格下げする。
+    const build = emptyLast => {
+        const prompt = {
+            tpl: { class_type: 'DPRandomGenerator', inputs: { text: '{t}' } },
+            tenc: { class_type: 'CLIPTextEncode', inputs: { text: ['tpl', 0] } },
+            e1: { class_type: 'CLIPTextEncode', inputs: { text: '' } },
+            e2: { class_type: 'CLIPTextEncode', inputs: { text: '' } },
+            emptyComb: { class_type: 'ConditioningCombine', inputs: { conditioning_1: ['e1', 0], conditioning_2: ['e2', 0] } },
+            ghost: { class_type: 'ConditioningCombine', inputs: { conditioning_1: ['missingNode', 0], conditioning_2: ['tenc', 0] } },
+            txt: { class_type: 'CLIPTextEncode', inputs: { text: 'body' } },
+            k: { class_type: 'KSampler', inputs: { seed: 1, positive: ['top', 0] } },
+            s: { class_type: 'SaveImage', inputs: { images: ['k', 0] } },
+        };
+        prompt.relay = emptyLast
+            ? { class_type: 'MysteryPass', inputs: { a: ['ghost', 0], b: ['emptyComb', 0] } }
+            : { class_type: 'MysteryPass', inputs: { a: ['emptyComb', 0], b: ['ghost', 0] } };
+        prompt.top = { class_type: 'ConditioningCombine', inputs: { conditioning_1: ['txt', 0], conditioning_2: ['relay', 0] } };
+        return { prompt };
+    };
+    for (const emptyLast of [false, true]) {
+        const result = summarize(build(emptyLast));
+        assert.deepEqual(texts(result.positive), ['body'], `emptyLast=${emptyLast}`);
+        // 空の結合を「解決済みの空」と取り違えると parts が落ちる。
+        assert.match(labels(result.positive)[0], /\(parts, template\)$/, `emptyLast=${emptyLast}`);
+    }
+});
+
+test('a duplicate template at the item cap does not hide later unconnected text', () => {
+    // 帰属不明の一覧が上限（200 件）に達した後、同じ本文のテンプレートが
+    // 続いても、その後の未接続エンコーダの収集は止めない。
+    const prompt = {};
+    for (let index = 0; index < 200; index += 1) {
+        prompt[`t${index}`] = { class_type: 'DPRandomGenerator', inputs: { text: `{t${index}}` } };
+    }
+    prompt.dup = { class_type: 'DPRandomGenerator', inputs: { text: '{t0}' } };
+    prompt.lonely = { class_type: 'CLIPTextEncode', inputs: { text: 'lonely prompt' } };
+    prompt.u = { class_type: 'CLIPTextEncode', inputs: { text: 'used' } };
+    prompt.k = { class_type: 'KSampler', inputs: { seed: 1, positive: ['u', 0] } };
+    prompt.sv = { class_type: 'SaveImage', inputs: { images: ['k', 0] } };
+    const result = summarize({ prompt });
+    assert.equal(result.unattributed.length, 200);
+    assert.deepEqual(texts(result.unconnected), ['lonely prompt']);
     assert.equal(result.limited, true);
 });
