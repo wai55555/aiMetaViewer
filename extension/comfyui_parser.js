@@ -1539,7 +1539,11 @@
         const nesting = options && Number.isInteger(options.nesting) ? options.nesting : 0;
         const chain = options && options.chain instanceof Set ? options.chain : new Set();
         // 予算切れ・循環で打ち切った結果は共有しない（部分結果の再利用を避ける）。
+        // 入れ子上限だけで打ち切られた結果は残り段数で決まるため再利用してよいが、
+        // 経路上の循環と予算切れに触れた結果は経路・時点に依存するので再利用しない。
         let cut = false;
+        let nestingCut = false;
+        let unsafeCut = false;
         const seen = new Set();
         const foundSeen = new Set();
         const promptNodeIds = new Set();
@@ -1599,6 +1603,7 @@
                 if (nesting >= MAX_TEXT_NESTING || chain.has(id)) {
                     budget.exhausted = true;
                     cut = true;
+                    if (chain.has(id)) unsafeCut = true; else nestingCut = true;
                     continue;
                 }
                 const texts = [];
@@ -1639,9 +1644,14 @@
                         state,
                         nestedOptions,
                     );
-                    // 子が打ち切られていたら、この結果も部分結果。再利用しない。
-                    if (nested.cut) cut = true;
-                    if (!cachedPart && state.partMemo && !nested.cut) {
+                    // 子が打ち切られていたら、この結果も部分結果。入れ子上限だけで
+                    // 打ち切られた子は鍵（残り段数付き）の範囲で再利用しても結果が
+                    // 変わらないため共有し、それ以外は再利用しない。
+                    if (nested.cut) {
+                        cut = true;
+                        if (nested.cacheableCut) nestingCut = true; else unsafeCut = true;
+                    }
+                    if (!cachedPart && state.partMemo && (!nested.cut || nested.cacheableCut)) {
                         state.partMemo.set(partKey, nested);
                     }
                     for (const nestedId of nested.promptNodeIds) promptNodeIds.add(nestedId);
@@ -1757,6 +1767,7 @@
                 if (copyCut) {
                     noteTextCut({ shared: state, cuts: state.cuts || 0 });
                     cut = true;
+                    unsafeCut = true;
                 }
                 if (joined) {
                     promptNodeIds.add(id);
@@ -1787,9 +1798,17 @@
                 stack.push({ id: link.originId, outputSlot: link.originSlot, portName: '', zeroed });
             }
         }
-        if (stack.length && seen.size >= MAX_NODES) budget.exhausted = true;
-        if ((state.cuts || 0) !== cutsAtEntry) cut = true;
-        return { entries: found, promptNodeIds, templates, cut };
+        if (stack.length && seen.size >= MAX_NODES) {
+            budget.exhausted = true;
+            unsafeCut = true;
+        }
+        if ((state.cuts || 0) !== cutsAtEntry) {
+            cut = true;
+            unsafeCut = true;
+        }
+        if (budget.remaining <= 0) unsafeCut = true;
+        const cacheableCut = cut && nestingCut && !unsafeCut;
+        return { entries: found, promptNodeIds, templates, cut, cacheableCut };
     }
 
     /**

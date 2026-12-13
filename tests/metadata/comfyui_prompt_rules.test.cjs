@@ -308,6 +308,32 @@ test('repeated diamond reuse stays bounded by the resolved text limit', () => {
     assert.equal(result.limited, true);
 });
 
+test('a nesting-limited diamond subtree does not starve later combine parts', () => {
+    // 入れ子上限で打ち切られる深いダイヤモンドを先に評価しても、後続の部品が
+    // 作業予算の枯渇で消えない（切り方は残り段数で決まるため再評価しない）。
+    const prompt = { base: { class_type: 'CLIPTextEncode', inputs: { text: 'p' } } };
+    let previous = 'base';
+    for (let index = 1; index <= 40; index += 1) {
+        prompt[`d${index}`] = {
+            class_type: 'ConditioningCombine',
+            inputs: { conditioning_1: [previous, 0], conditioning_2: [previous, 0] },
+        };
+        previous = `d${index}`;
+    }
+    prompt.after = { class_type: 'CLIPTextEncode', inputs: { text: 'after prompt' } };
+    prompt.top = {
+        class_type: 'ConditioningCombine',
+        inputs: { conditioning_1: ['d40', 0], conditioning_2: ['after', 0] },
+    };
+    prompt.k = { class_type: 'KSampler', inputs: { seed: 1, positive: ['top', 0] } };
+    prompt.s = { class_type: 'SaveImage', inputs: { images: ['k', 0] } };
+    const started = Date.now();
+    const result = summarize({ prompt });
+    const elapsed = Date.now() - started;
+    assert.deepEqual(texts(result.positive), ['after prompt']);
+    assert.ok(elapsed < 2000, `elapsed ${elapsed}ms`);
+});
+
 /* ------------------------------------------- D-A2 の細部（空・欠け・注記） */
 
 test('an empty encoder inside a combine is concatenated as empty, not as parts', () => {
