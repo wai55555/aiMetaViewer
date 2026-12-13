@@ -2346,20 +2346,125 @@
                 consumers.add(id);
             }
         }
-        // 第1段: 誰にも消費されていない候補と、相互参照の候補を表示対象にする。
-        const displayedIds = new Set();
+        // 消費関係（消費した側 -> 消費された側）の強連結成分を作る。相互参照は
+        // 1 つの成分になり、成分の外から表示される消費者がいる場合だけその
+        // 消費者が直接消費する成分員を抑止できる（閉じた相互参照は両方残す）。
+        // 直接の消費関係（candidate.consumed は推移閉包なので、成分の判定には
+        // 入力リンクから直接の辺を引く）。推移的な消費者は consumersOf を使う。
+        const consumedEdges = new Map();
+        const directConsumersOf = new Map();
         for (const candidate of unconnectedCandidates) {
             const id = String(candidate.node.id);
-            const consumers = consumersOf.get(id);
-            if (!consumers || consumers.size === 0) {
-                displayedIds.add(id);
-                continue;
+            const directOrigins = new Set();
+            for (const link of graph.inbound.get(id) || []) directOrigins.add(String(link.originId));
+            for (const value of Object.values(candidate.node.inputs || {})) {
+                if (Array.isArray(value) && value.length >= 1) directOrigins.add(String(value[0]));
             }
-            for (const consumerId of consumers) {
-                // 相手もこちらを消費しているなら相互参照。どちらも落とさない。
-                if (candidate.consumed.has(consumerId) && byId.has(consumerId)) {
-                    displayedIds.add(id);
-                    break;
+            const edges = [...directOrigins].filter(
+                originId => originId !== id && byId.has(originId));
+            consumedEdges.set(id, edges);
+            for (const originId of edges) {
+                let consumers = directConsumersOf.get(originId);
+                if (!consumers) {
+                    consumers = new Set();
+                    directConsumersOf.set(originId, consumers);
+                }
+                consumers.add(id);
+            }
+        }
+        const compOf = new Map();
+        const comps = [];
+        {
+            const visited = new Set();
+            const finishOrder = [];
+            for (const candidate of unconnectedCandidates) {
+                const startId = String(candidate.node.id);
+                if (visited.has(startId)) continue;
+                const stack = [{ id: startId, index: 0 }];
+                visited.add(startId);
+                while (stack.length > 0) {
+                    const frame = stack[stack.length - 1];
+                    const edges = consumedEdges.get(frame.id) || [];
+                    if (frame.index < edges.length) {
+                        const nextId = edges[frame.index];
+                        frame.index += 1;
+                        if (!visited.has(nextId)) {
+                            visited.add(nextId);
+                            stack.push({ id: nextId, index: 0 });
+                        }
+                    } else {
+                        finishOrder.push(frame.id);
+                        stack.pop();
+                    }
+                }
+            }
+            for (let index = finishOrder.length - 1; index >= 0; index -= 1) {
+                const startId = finishOrder[index];
+                if (compOf.has(startId)) continue;
+                const compIndex = comps.length;
+                const members = [];
+                const stack = [startId];
+                compOf.set(startId, compIndex);
+                while (stack.length > 0) {
+                    const id = stack.pop();
+                    members.push(id);
+                    for (const consumerId of consumersOf.get(id) || []) {
+                        if (!byId.has(consumerId) || compOf.has(consumerId)) continue;
+                        compOf.set(consumerId, compIndex);
+                        stack.push(consumerId);
+                    }
+                }
+                comps.push(members);
+            }
+        }
+        // 第1段: 成分を「消費した側が先」の順に処理し、表示対象を決める。
+        // 成分の外から表示される消費者がいる候補だけを抑止する。相互参照の
+        // 成分員同士では抑止し合わない。
+        const displayedIds = new Set();
+        {
+            const compTargets = comps.map(() => new Set());
+            const compIndegree = comps.map(() => 0);
+            comps.forEach((members, compIndex) => {
+                for (const id of members) {
+                    for (const consumedId of consumedEdges.get(id) || []) {
+                        const target = compOf.get(consumedId);
+                        if (target !== compIndex && !compTargets[compIndex].has(target)) {
+                            compTargets[compIndex].add(target);
+                            compIndegree[target] += 1;
+                        }
+                    }
+                }
+            });
+            const queue = comps.map((unused, compIndex) => compIndex)
+                .filter(compIndex => compIndegree[compIndex] === 0);
+            for (let head = 0; head < queue.length; head += 1) {
+                const compIndex = queue[head];
+                const members = comps[compIndex];
+                // 単独の候補は推移的な消費者でも抑止する。相互参照の成分員は、
+                // 成分の外から直接消費する表示中の消費者にだけ抑止される
+                // （推移的な消費だけでは、成分員の異なる本文まで消える）。
+                const externallyConsumed = id => {
+                    const external = members.length === 1
+                        ? consumersOf.get(id)
+                        : directConsumersOf.get(id);
+                    for (const consumerId of external || []) {
+                        if (compOf.get(consumerId) !== compIndex && displayedIds.has(consumerId)) return true;
+                    }
+                    return false;
+                };
+                if (members.length === 1) {
+                    if (!externallyConsumed(members[0])) displayedIds.add(members[0]);
+                } else if (!members.some(externallyConsumed)) {
+                    // 外部の消費者がいない相互参照は、本文を消さず全部残す。
+                    for (const id of members) displayedIds.add(id);
+                } else {
+                    for (const id of members) {
+                        if (!externallyConsumed(id)) displayedIds.add(id);
+                    }
+                }
+                for (const target of compTargets[compIndex]) {
+                    compIndegree[target] -= 1;
+                    if (compIndegree[target] === 0) queue.push(target);
                 }
             }
         }
@@ -2369,22 +2474,67 @@
                 displayedIds.add(String(candidate.node.id));
             }
         }
-        // 第2段: 表示される候補が消費している本文だけを抑止する。
-        const suppressed = new Set();
-        for (const candidate of unconnectedCandidates) {
-            const id = String(candidate.node.id);
-            if (displayedIds.has(id)) continue;
-            const consumers = consumersOf.get(id);
-            if (!consumers) continue;
-            for (const consumerId of consumers) {
-                if (!displayedIds.has(consumerId)) continue;
-                suppressed.add(id);
-                break;
+        // 第2段: 表示上限を織り込む。実際に上限内に表示される消費者がいない
+        // 候補は抑止せず、救済した消費者が実際に表示される場合はその消費先を
+        // 抑止し直す。上限の外に回った消費者のせいで本文が消えないようにする。
+        const rescuedIds = new Set();
+        const simulateActual = () => {
+            const actual = new Set();
+            const seen = new Set(resultSeen.unconnected);
+            let slots = MAX_SUMMARY_ITEMS - result.unconnected.length;
+            for (const candidate of unconnectedCandidates) {
+                const id = String(candidate.node.id);
+                if (!displayedIds.has(id)) continue;
+                const token = `${candidate.node.title + noteSuffix(candidate.notes)}\0${candidate.text}\0${0}`;
+                if (seen.has(token)) {
+                    actual.add(id);
+                    continue;
+                }
+                if (slots <= 0) break;
+                seen.add(token);
+                slots -= 1;
+                actual.add(id);
             }
+            return actual;
+        };
+        // 抑止の根拠になる消費者（単独候補は推移的、成分員は直接の外部消費者）。
+        const suppressorsOf = (id, displayed) => {
+            const compIndex = compOf.get(id);
+            const external = comps[compIndex].length === 1
+                ? consumersOf.get(id)
+                : directConsumersOf.get(id);
+            return [...(external || [])]
+                .filter(consumerId => compOf.get(consumerId) !== compIndex && displayed.has(consumerId));
+        };
+        for (let iteration = 0; iteration <= unconnectedCandidates.length + 1; iteration += 1) {
+            const actual = simulateActual();
+            let changed = false;
+            for (const candidate of unconnectedCandidates) {
+                const id = String(candidate.node.id);
+                if (displayedIds.has(id)) continue;
+                const externalConsumers = suppressorsOf(id, displayedIds);
+                if (externalConsumers.length > 0 && !externalConsumers.some(consumerId => actual.has(consumerId))) {
+                    displayedIds.add(id);
+                    rescuedIds.add(id);
+                    changed = true;
+                }
+            }
+            const actualRescuers = new Set([...rescuedIds].filter(id => actual.has(id)));
+            if (actualRescuers.size > 0) {
+                for (const candidate of unconnectedCandidates) {
+                    const id = String(candidate.node.id);
+                    if (!displayedIds.has(id) || rescuedIds.has(id)) continue;
+                    if (suppressorsOf(id, displayedIds).some(consumerId => actualRescuers.has(consumerId))) {
+                        displayedIds.delete(id);
+                        changed = true;
+                    }
+                }
+            }
+            if (!changed) break;
         }
         for (const candidate of unconnectedCandidates) {
             const id = String(candidate.node.id);
-            if (suppressed.has(id)) continue;
+            if (!displayedIds.has(id)) continue;
             if (!addUniqueBounded(result.unconnected, resultSeen.unconnected, {
                 label: candidate.node.title + noteSuffix(candidate.notes),
                 text: candidate.text,

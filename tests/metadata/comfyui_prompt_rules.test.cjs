@@ -825,6 +825,39 @@ test('suppression respects the display cap instead of hiding both sides', () => 
     assert.ok(texts(result.unconnected).some(text => /^text\d+$/.test(text)));
 });
 
+test('a consumed candidate is not suppressed by a consumer past the display cap', () => {
+    // 消費された側が先頭、表示候補 200 件が続き、消費した側が上限の後ろ。
+    // 消費した側は上限で表示されないので、消費された側は抑止されず残る。
+    const prompt = {};
+    prompt.victim = { class_type: 'CLIPTextEncode', inputs: { text: 'victim text' } };
+    for (let index = 0; index < 200; index += 1) {
+        prompt[`f${index}`] = { class_type: 'CLIPTextEncode', inputs: { text: `filler${index}` } };
+    }
+    prompt.consumer = { class_type: 'CLIPTextEncode', inputs: { text: ['victim', 0] } };
+    prompt.u = { class_type: 'CLIPTextEncode', inputs: { text: 'used' } };
+    prompt.k = { class_type: 'KSampler', inputs: { seed: 1, positive: ['u', 0] } };
+    prompt.s = { class_type: 'SaveImage', inputs: { images: ['k', 0] } };
+    const result = summarize({ prompt });
+    assert.equal(result.unconnected.length, 200);
+    assert.ok(texts(result.unconnected).includes('victim text'));
+});
+
+test('a third consumer of one side of a mutual pair does not duplicate its text', () => {
+    // A と B は相互参照。C が A を消費して同じ本文を持つとき、A は C に
+    // 消費されたものとして抑止され、同じ本文は重複しない。B は残る。
+    const result = summarize({ prompt: {
+        a: { class_type: 'CR Text Concatenate', inputs: { text1: ['b', 0], text2: ['alpha', 0], separator: ' ' } },
+        b: { class_type: 'CR Text Concatenate', inputs: { text1: ['a', 0], text2: ['beta', 0], separator: ' ' } },
+        alpha: { class_type: 'PrimitiveString', inputs: { value: 'alpha' } },
+        beta: { class_type: 'PrimitiveString', inputs: { value: 'beta' } },
+        c: { class_type: 'CLIPTextEncode', inputs: { text: ['a', 0] } },
+        used: { class_type: 'CLIPTextEncode', inputs: { text: 'used' } },
+        k: { class_type: 'KSampler', inputs: { seed: 1, positive: ['used', 0] } },
+        s: { class_type: 'SaveImage', inputs: { images: ['k', 0] } },
+    } });
+    assert.deepEqual(texts(result.unconnected), ['alpha beta', 'beta alpha']);
+});
+
 /* ------------------------------- 役割混在（両側接続）と空白のみのパーツ */
 
 test('a combine wired to both sides of one sampler is shown on both sides', () => {
