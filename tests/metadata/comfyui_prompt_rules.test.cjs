@@ -372,6 +372,39 @@ test('a template mixed into a combine adds the template note to the parts listin
     assert.deepEqual(texts(result.unattributed), ['{t}']);
 });
 
+test('a template behind an empty combine part is noted on the joined entry', () => {
+    // 空の部品の先にテンプレートがある場合も連結は成功するが、その事実は
+    // 連結結果の注記に残る（テンプレート自体は帰属不明側に残る）。
+    const result = summarize({ prompt: {
+        e1: { class_type: 'CLIPTextEncode', inputs: { text: 'first' } },
+        tpl: { class_type: 'DPRandomGenerator', inputs: { text: '{artist}, {quality}' } },
+        e2: { class_type: 'CLIPTextEncode', inputs: { text: ['tpl', 0] } },
+        comb: { class_type: 'ConditioningCombine', inputs: { conditioning_1: ['e1', 0], conditioning_2: ['e2', 0] } },
+        k: { class_type: 'KSampler', inputs: { seed: 1, positive: ['comb', 0] } },
+        s: { class_type: 'SaveImage', inputs: { images: ['k', 0] } },
+    } });
+    assert.deepEqual(texts(result.positive), ['first']);
+    assert.match(labels(result.positive)[0], /\(template\)$/);
+    assert.deepEqual(texts(result.unattributed), ['{artist}, {quality}']);
+});
+
+test('an annotated empty combine part keeps its note on the joined entry', () => {
+    // 部品のエンコーダが更にエンコーダ経由でテンプレートを指す空の部品でも、
+    // 連結結果の注記にテンプレートであることが残る。
+    const result = summarize({ prompt: {
+        e1: { class_type: 'CLIPTextEncode', inputs: { text: 'first' } },
+        tpl: { class_type: 'DPRandomGenerator', inputs: { text: '{t}' } },
+        inner: { class_type: 'CLIPTextEncode', inputs: { text: ['tpl', 0] } },
+        e2: { class_type: 'CLIPTextEncode', inputs: { text: ['inner', 0] } },
+        comb: { class_type: 'ConditioningCombine', inputs: { conditioning_1: ['e1', 0], conditioning_2: ['e2', 0] } },
+        k: { class_type: 'KSampler', inputs: { seed: 1, positive: ['comb', 0] } },
+        s: { class_type: 'SaveImage', inputs: { images: ['k', 0] } },
+    } });
+    assert.deepEqual(texts(result.positive), ['first']);
+    assert.match(labels(result.positive)[0], /\(template\)$/);
+    assert.deepEqual(texts(result.unattributed), ['{t}']);
+});
+
 /* --------------------------------- 区切りの三状態（無し・空・解決不能） */
 
 function crConcat(separatorInput, widgets = {}) {

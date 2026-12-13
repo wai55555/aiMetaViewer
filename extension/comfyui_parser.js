@@ -1663,8 +1663,16 @@
                             for (const template of empty.templates || []) {
                                 addUniqueBounded(templates, templateSeen, template, budget);
                             }
-                            const emptyNotes = (empty.templates || []).length > 0 ? ['template'] : [];
-                            if (emptyNotes.length > 0 && !partsNotes.includes('template')) partsNotes.push('template');
+                            // 空部品に付いた注記（incomplete / template 等）も落とさず、
+                            // 連結結果側にも引き継ぐ。テンプレート本文は帰属不明側に残す。
+                            const emptyNotes = [...new Set([
+                                ...(empty.notes || []),
+                                ...((empty.templates || []).length > 0 ? ['template'] : []),
+                            ])];
+                            for (const note of emptyNotes) {
+                                if (!innerNotes.includes(note)) innerNotes.push(note);
+                            }
+                            if (emptyNotes.includes('template') && !partsNotes.includes('template')) partsNotes.push('template');
                             partEntries.push({ entries: [], notes: emptyNotes });
                             continue;
                         }
@@ -1752,7 +1760,8 @@
                 }
                 if (joined) {
                     promptNodeIds.add(id);
-                    const labels = truncated ? [...innerNotes, 'incomplete'] : innerNotes;
+                    // 部品に混ざったテンプレートも、連結成功時に注記として残す。
+                    const labels = truncated ? [...innerNotes, ...partsNotes, 'incomplete'] : [...innerNotes, ...partsNotes];
                     const entry = { label: composeLabel(node.title, labels), text: joined };
                     if (zeroed) entry.zeroed = true;
                     if (!addUniqueBounded(found, foundSeen, entry, budget)) break;
