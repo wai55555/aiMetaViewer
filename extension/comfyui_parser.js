@@ -1118,6 +1118,29 @@
         return keys;
     }
 
+    /**
+     * そのノードの本文解決が実際に読む入力名（直接消費の辺の判定用）。
+     * clip 等の非テキスト入力は含めない。
+     * @param {Object} node
+     * @returns {string[]}
+     */
+    function textConsumptionFields(node) {
+        const resolver = node ? node.resolver : null;
+        if (resolver && resolver.role === 'concat') {
+            const fields = [...resolverParts(node, resolver)];
+            const delimiter = resolver.delimiterField || 'delimiter';
+            if (!fields.includes(delimiter)) fields.push(delimiter);
+            return fields;
+        }
+        if (resolver && Array.isArray(resolver.fields)) {
+            const fields = [...resolver.fields];
+            if (resolver.previewField && !fields.includes(resolver.previewField)) fields.push(resolver.previewField);
+            return fields;
+        }
+        const legacy = node ? legacyEncoderFields(node) : null;
+        return legacy ? [...legacy] : [];
+    }
+
     function resolveNodeText(node, ctx) {
         // 深さ上限の効果は残り深さで決まるため、メモ鍵に含める（深い経路の
         // 部分結果が浅い経路の結果を上書きしない）。
@@ -1237,6 +1260,7 @@
                     length += value.length;
                     values.push(value);
                 }
+                if (missing) ctx.notes.add('incomplete');
                 if (values.length === 0) return '';
                 ctx.consumed.add(node.id);
                 let joined = values.join(separator);
@@ -1544,11 +1568,28 @@
         let cut = false;
         let nestingCut = false;
         let unsafeCut = false;
+        // この走査の根が「解決済みの空」かどうか（結合で包まれた空部品用）。
+        let emptyResolved = false;
+        let emptyKind = '';
+        let emptyNotes = [];
         const seen = new Set();
         const foundSeen = new Set();
         const promptNodeIds = new Set();
         const state = textState || { memo: new Map(), work: { remaining: MAX_TEXT_WORK }, partMemo: new Map() };
         if (!state.partMemo) state.partMemo = new Map();
+        // 件数上限で欠けた結果も打ち切りとして伝播させる（完全扱いで連結・
+        // 再利用しない）。
+        const markCut = () => { cut = true; unsafeCut = true; };
+        const addFound = item => {
+            const ok = addUniqueBounded(found, foundSeen, item, budget);
+            if (!ok) markCut();
+            return ok;
+        };
+        const addTemplate = template => {
+            const ok = addUniqueBounded(templates, templateSeen, template, budget);
+            if (!ok) markCut();
+            return ok;
+        };
         // 子（テキスト解決側）の打ち切りも含めて検出する。
         const cutsAtEntry = state.cuts || 0;
         const stack = [{ id: String(startId), outputSlot, portName, zeroed: false }];
@@ -1563,8 +1604,11 @@
             let notes = null;
             if (isTemplateNode(node)) {
                 // テンプレートは生成文ではない（D-A6）。帰属不明側に注記付きで残す。
+                emptyResolved = true;
+                emptyKind = 'template';
+                emptyNotes = ['template'];
                 const templateText = templateTextOf(node);
-                addUniqueBounded(templates, templateSeen, {
+                addTemplate( {
                     label: `${TEMPLATE_NODE_TYPE} (template)`,
                     text: templateText,
                 }, budget);
@@ -1577,7 +1621,7 @@
                 for (const consumedId of ctx.consumed) promptNodeIds.add(consumedId);
                 if (ctx.notes && ctx.notes.size > 0) notes = ctx.notes;
                 for (const template of ctx.templates || []) {
-                    addUniqueBounded(templates, templateSeen, template, budget);
+                    addTemplate( template, budget);
                 }
             } else {
                 // Catalogue §4.1: an unknown node holding prompt text in a
@@ -1591,7 +1635,7 @@
                 // ConditioningZeroOut discards the conditioning it receives:
                 // the text stays visible, but not as an effective prompt.
                 if (current.zeroed) entry.zeroed = true;
-                if (!addUniqueBounded(found, foundSeen, entry, budget)) break;
+                if (!addFound( entry, budget)) break;
                 continue;
             }
             const zeroed = current.zeroed || /^ConditioningZeroOut$/i.test(node.type);
@@ -1601,7 +1645,8 @@
             if (combineParts && combineParts.length > 0) {
                 // 循環・深い入れ子は例外にせず、部分結果＋limited で返す。
                 if (nesting >= MAX_TEXT_NESTING || chain.has(id)) {
-                    budget.exhausted = true;
+                    // 予算は使わない。limited だけを立てる（後続ポートを止めない）。
+                    noteTextTruncation({ shared: state, truncations: state.truncations || 0 });
                     cut = true;
                     if (chain.has(id)) unsafeCut = true; else nestingCut = true;
                     continue;
@@ -1617,16 +1662,29 @@
                 let truncated = false;
                 let length = 0;
                 const nestedOptions = { nesting: nesting + 1, chain: new Set(chain).add(id) };
+                const foundAtCombineStart = found.length;
+                let unresolvedPart = false;
+                // 全部品が解決済み（空を含む）で本文が出なかった場合は「解決済みの
+                // 空」として外側へ伝える。未解決部品があれば空とは言わない。
+                const finishCombine = () => {
+                    if (found.length === foundAtCombineStart && !unresolvedPart) {
+                        emptyResolved = true;
+                        emptyKind = 'combine';
+                        emptyNotes = [...new Set([...innerNotes, ...partsNotes])];
+                    }
+                };
                 for (const part of combineParts) {
-                    if (!consumeGraphWork(budget)) { partsMode = true; break; }
+                    if (!consumeGraphWork(budget)) { partsMode = true; unresolvedPart = true; markCut(); break; }
                     // 入力そのものが無い／未接続は未解決（片側欠けを連結しない）。
                     if (part.state !== 'linked') {
                         partsMode = true;
+                        unresolvedPart = true;
                         continue;
                     }
                     const link = conditioningInputLink(graph, node, part.key);
                     if (!link) {
                         partsMode = true;
+                        unresolvedPart = true;
                         continue;
                     }
                     // 同じ部品を何度も辿らない（共有部品の倍々を線形にする）。
@@ -1634,7 +1692,17 @@
                     // （深い経路の部分結果が浅い経路の結果を上書きしない）。
                     const remainingNesting = MAX_TEXT_NESTING - (nesting + 1);
                     const partKey = `${link.originId}\0${link.originSlot == null ? '*' : link.originSlot}\0${current.portName}\0n${remainingNesting}`;
-                    const cachedPart = state.partMemo ? state.partMemo.get(partKey) : null;
+                    let cachedPart = state.partMemo ? state.partMemo.get(partKey) : null;
+                    // 経路上の祖先がキャッシュ済み走査に含まれている場合は再利用
+                    // しない（本来循環で切れる祖先の本文が復活するのを防ぐ）。
+                    if (cachedPart && cachedPart.visitedIds && chain.size > 0) {
+                        for (const ancestorId of chain) {
+                            if (cachedPart.visitedIds.has(ancestorId)) {
+                                cachedPart = null;
+                                break;
+                            }
+                        }
+                    }
                     const nested = cachedPart || textNodesFrom(
                         graph,
                         link.originId,
@@ -1650,13 +1718,15 @@
                     if (nested.cut) {
                         cut = true;
                         if (nested.cacheableCut) nestingCut = true; else unsafeCut = true;
+                        // 欠けた部品は連結結果にも incomplete として残す。
+                        if (!innerNotes.includes('incomplete')) innerNotes.push('incomplete');
                     }
                     if (!cachedPart && state.partMemo && (!nested.cut || nested.cacheableCut)) {
                         state.partMemo.set(partKey, nested);
                     }
                     for (const nestedId of nested.promptNodeIds) promptNodeIds.add(nestedId);
                     for (const template of nested.templates) {
-                        addUniqueBounded(templates, templateSeen, template, budget);
+                        addTemplate( template, budget);
                     }
                     // テンプレートが部品に混ざった場合は注記として残す。
                     const partNotes = nested.templates.length > 0 ? ['template'] : [];
@@ -1667,11 +1737,21 @@
                         continue;
                     }
                     if (nested.entries.length === 0) {
+                        // 結合で包まれた解決済みの空（空エンコーダ同士の結合や
+                        // テンプレート入りの結合）は空として連結し、注記を引き継ぐ。
+                        if (nested.emptyKind === 'combine' && nested.emptyResolved) {
+                            for (const note of nested.emptyNotes) {
+                                if (!innerNotes.includes(note)) innerNotes.push(note);
+                            }
+                            if (nested.emptyNotes.includes('template') && !partsNotes.includes('template')) partsNotes.push('template');
+                            partEntries.push({ entries: [], notes: nested.emptyNotes });
+                            continue;
+                        }
                         // 空エンコーダは空として連結する（D-A2）。未知の空は未解決。
                         const empty = combinePartEmptyState(graph, link, state);
                         if (empty && empty.missing) {
                             for (const template of empty.templates || []) {
-                                addUniqueBounded(templates, templateSeen, template, budget);
+                                addTemplate( template, budget);
                             }
                             // 空部品に付いた注記（incomplete / template 等）も落とさず、
                             // 連結結果側にも引き継ぐ。テンプレート本文は帰属不明側に残す。
@@ -1687,9 +1767,30 @@
                             continue;
                         }
                         partsMode = true;
+                        // テンプレート部品は解決済み（空）として数える。未知の空は未解決。
+                        if (nested.emptyKind !== 'template') unresolvedPart = true;
                         continue;
                     }
-                    const partText = nested.entries.map(entry => entry.text).join('');
+                    // 部品本文は連結に必要な長さで打ち切って組み立てる
+                    // （共有部品を多数の親が再利用してもコピーが膨らまない）。
+                    let partText = '';
+                    for (const entry of nested.entries) {
+                        partText += entry.text;
+                        if (partText.length >= MAX_RESOLVED_TEXT_LENGTH) {
+                            partText = partText.slice(0, MAX_RESOLVED_TEXT_LENGTH);
+                            break;
+                        }
+                    }
+                    // メモ命中時は走査とコピーの量を作業予算に計上する。足りない
+                    // 場合は部品列挙へ落とす（共有エントリの参照だけを出す）。
+                    if (cachedPart) {
+                        const overhead = (nested.promptNodeIds.size + nested.templates.length + nested.entries.length) * 32;
+                        if (!chargeCopyWork(budget, partText.length + overhead)) {
+                            partsMode = true;
+                            partEntries.push({ entries: nested.entries, notes: partNotes });
+                            continue;
+                        }
+                    }
                     if (!partText) {
                         partEntries.push({ entries: nested.entries, notes: partNotes });
                         continue;
@@ -1714,11 +1815,12 @@
                             };
                             // 外側がゼロ化されている場合、部品の本文も有効ではない。
                             if (entry.zeroed || zeroed) item.zeroed = true;
-                            if (!addUniqueBounded(found, foundSeen, item, budget)) return;
+                            if (!addFound( item, budget)) return;
                         }
                     }
                 };
                 if (partsMode) {
+                    finishCombine();
                     emitParts();
                     continue;
                 }
@@ -1761,6 +1863,7 @@
                 }
                 if (!joined && copyCut && partEntries.length > 0) {
                     // 残り予算が無く連結できない場合は、部品列挙で本文を残す。
+                    finishCombine();
                     emitParts();
                     continue;
                 }
@@ -1775,8 +1878,9 @@
                     const labels = truncated ? [...innerNotes, ...partsNotes, 'incomplete'] : [...innerNotes, ...partsNotes];
                     const entry = { label: composeLabel(node.title, labels), text: joined };
                     if (zeroed) entry.zeroed = true;
-                    if (!addUniqueBounded(found, foundSeen, entry, budget)) break;
+                    if (!addFound(entry, budget)) break;
                 }
+                finishCombine();
                 continue;
             }
             const links = inboundForOutput(graph, id, current.outputSlot, current.portName);
@@ -1789,7 +1893,7 @@
                     promptNodeIds.add(id);
                     const entry = { label: node.title, text: literal };
                     if (zeroed) entry.zeroed = true;
-                    if (!addUniqueBounded(found, foundSeen, entry, budget)) break;
+                    if (!addFound( entry, budget)) break;
                     continue;
                 }
             }
@@ -1808,7 +1912,9 @@
         }
         if (budget.remaining <= 0) unsafeCut = true;
         const cacheableCut = cut && nestingCut && !unsafeCut;
-        return { entries: found, promptNodeIds, templates, cut, cacheableCut };
+        const visitedIds = new Set();
+        for (const key of seen) visitedIds.add(key.slice(0, key.indexOf('\0')));
+        return { entries: found, promptNodeIds, templates, cut, cacheableCut, visitedIds, emptyResolved, emptyKind, emptyNotes };
     }
 
     /**
@@ -2152,7 +2258,7 @@
                             text: entry.text,
                         }, budget)) break;
                     }
-                    if (budget.exhausted) break;
+                    if (budget.remaining <= 0) break;
                 }
                 for (const port of ['positive', 'negative']) {
                     for (const portEntry of promptPorts) {
@@ -2181,9 +2287,9 @@
                             if (!addUniqueBounded(destination, destinationSeen, entry, budget)) break;
                             samplerContributions.push({ sampler, port, text: entry.text, label: entry.label });
                         }
-                        if (budget.exhausted) break;
+                        if (budget.remaining <= 0) break;
                     }
-                    if (budget.exhausted) break;
+                    if (budget.remaining <= 0) break;
                 }
                 if (!gridSources.includes(sampler)) continue;
                 const addSamplerValue = (keys, label) => {
@@ -2336,6 +2442,7 @@
             let notes = null;
             let templates = [];
             let consumed = null;
+            let directOrigins = new Set();
             if (carrier) {
                 const ctx = createTextContext(graph, textState);
                 text = resolveNodeText(node, ctx);
@@ -2345,6 +2452,19 @@
                     if (consumedId !== String(node.id)) consumedByCandidates.add(consumedId);
                 }
                 consumed = ctx.consumed;
+                // 直接の消費辺は、本文として実際に読まれた起源だけに限る
+                // （clip 等の非テキスト入力からの辺を含めない）。
+                for (const field of textConsumptionFields(node)) {
+                    const link = inboundLinkFor(graph, node, field);
+                    if (link) {
+                        directOrigins.add(String(link.originId));
+                        continue;
+                    }
+                    const key = inputKeyOf(node, field);
+                    if (!key) continue;
+                    const raw = node.inputs[key];
+                    if (Array.isArray(raw) && raw.length >= 1) directOrigins.add(String(raw[0]));
+                }
             } else {
                 text = genericTextField(node);
             }
@@ -2354,7 +2474,7 @@
                 if (!addUniqueBounded(result.unattributed, resultSeen.unattributed, template, budget)) break;
             }
             if (text) {
-                unconnectedCandidates.push({ node, text, notes, consumed: consumed || new Set() });
+                unconnectedCandidates.push({ node, text, notes, consumed: consumed || new Set(), directOrigins });
             }
         }
         // 他の未接続ノードが消費した本文は出さない。判定は一度索引化して線形に
@@ -2383,13 +2503,8 @@
         const directConsumersOf = new Map();
         for (const candidate of unconnectedCandidates) {
             const id = String(candidate.node.id);
-            const directOrigins = new Set();
-            for (const link of graph.inbound.get(id) || []) directOrigins.add(String(link.originId));
-            for (const value of Object.values(candidate.node.inputs || {})) {
-                if (Array.isArray(value) && value.length >= 1) directOrigins.add(String(value[0]));
-            }
-            const edges = [...directOrigins].filter(
-                originId => originId !== id && byId.has(originId));
+            const edges = [...(candidate.directOrigins || [])].filter(
+                originId => originId !== id && byId.has(originId) && candidate.consumed.has(originId));
             consumedEdges.set(id, edges);
             for (const originId of edges) {
                 let consumers = directConsumersOf.get(originId);
@@ -2445,6 +2560,30 @@
                 comps.push(members);
             }
         }
+        // 抑止の根拠になる表示中の消費者。単独候補は推移的な消費者、相互参照の
+        // 成員は成分の外から直接辺を辿って到達できる表示中の消費者（抑止されて
+        // いる中間消費者を経由してもよい。成分の中には入らない）。
+        const effectiveSuppressors = (id, displayed) => {
+            const compIndex = compOf.get(id);
+            if (comps[compIndex].length === 1) {
+                return [...(consumersOf.get(id) || [])]
+                    .filter(consumerId => compOf.get(consumerId) !== compIndex && displayed.has(consumerId));
+            }
+            const found = new Set();
+            const visited = new Set([id]);
+            const queue = [id];
+            for (let head = 0; head < queue.length; head += 1) {
+                for (const predecessor of directConsumersOf.get(queue[head]) || []) {
+                    if (compOf.get(predecessor) === compIndex) continue;
+                    if (displayed.has(predecessor)) found.add(predecessor);
+                    if (!visited.has(predecessor)) {
+                        visited.add(predecessor);
+                        queue.push(predecessor);
+                    }
+                }
+            }
+            return [...found];
+        };
         // 第1段: 成分を「消費した側が先」の順に処理し、表示対象を決める。
         // 成分の外から表示される消費者がいる候補だけを抑止する。相互参照の
         // 成分員同士では抑止し合わない。
@@ -2471,15 +2610,7 @@
                 // 単独の候補は推移的な消費者でも抑止する。相互参照の成分員は、
                 // 成分の外から直接消費する表示中の消費者にだけ抑止される
                 // （推移的な消費だけでは、成分員の異なる本文まで消える）。
-                const externallyConsumed = id => {
-                    const external = members.length === 1
-                        ? consumersOf.get(id)
-                        : directConsumersOf.get(id);
-                    for (const consumerId of external || []) {
-                        if (compOf.get(consumerId) !== compIndex && displayedIds.has(consumerId)) return true;
-                    }
-                    return false;
-                };
+                const externallyConsumed = id => effectiveSuppressors(id, displayedIds).length > 0;
                 if (members.length === 1) {
                     if (!externallyConsumed(members[0])) displayedIds.add(members[0]);
                 } else if (!members.some(externallyConsumed)) {
@@ -2508,54 +2639,52 @@
         const rescuedIds = new Set();
         const simulateActual = () => {
             const actual = new Set();
-            const seen = new Set(resultSeen.unconnected);
+            const seen = new Map();
+            for (const token of resultSeen.unconnected) seen.set(token, null);
             let slots = MAX_SUMMARY_ITEMS - result.unconnected.length;
             for (const candidate of unconnectedCandidates) {
                 const id = String(candidate.node.id);
                 if (!displayedIds.has(id)) continue;
                 const token = `${candidate.node.title + noteSuffix(candidate.notes)}\0${candidate.text}\0${0}`;
                 if (seen.has(token)) {
-                    actual.add(id);
+                    // 重複トークンの候補は枠を消費せず表示済みとして数える。ただし
+                    // トークンの出所がこの候補自身の消費先の場合は数えない
+                    // （救済された側と同一本文の消費者同士で循環させない）。
+                    const sourceId = seen.get(token);
+                    if (sourceId == null || !candidate.consumed.has(sourceId)) actual.add(id);
                     continue;
                 }
-                if (slots <= 0) break;
-                seen.add(token);
+                if (slots <= 0) continue;
+                seen.set(token, id);
                 slots -= 1;
                 actual.add(id);
             }
             return actual;
         };
-        // 抑止の根拠になる消費者（単独候補は推移的、成分員は直接の外部消費者）。
-        const suppressorsOf = (id, displayed) => {
-            const compIndex = compOf.get(id);
-            const external = comps[compIndex].length === 1
-                ? consumersOf.get(id)
-                : directConsumersOf.get(id);
-            return [...(external || [])]
-                .filter(consumerId => compOf.get(consumerId) !== compIndex && displayed.has(consumerId));
-        };
+        // 固定点: 実際に表示される抑止者がいる候補は抑止し、抑止者が実際に
+        // 表示されていない候補は救済する。救済した候補の抑止者や、その消費先も
+        // 同じ規則で見直す（状態の繰り返しで打ち切る）。
+        const seenStates = new Set();
         for (let iteration = 0; iteration <= unconnectedCandidates.length + 1; iteration += 1) {
             const actual = simulateActual();
+            const signature = [...displayedIds].sort().join('\0');
+            if (seenStates.has(signature)) break;
+            seenStates.add(signature);
             let changed = false;
             for (const candidate of unconnectedCandidates) {
                 const id = String(candidate.node.id);
-                if (displayedIds.has(id)) continue;
-                const externalConsumers = suppressorsOf(id, displayedIds);
-                if (externalConsumers.length > 0 && !externalConsumers.some(consumerId => actual.has(consumerId))) {
+                const suppressedByActual = effectiveSuppressors(id, displayedIds)
+                    .some(consumerId => actual.has(consumerId));
+                if (displayedIds.has(id)) {
+                    if (suppressedByActual) {
+                        displayedIds.delete(id);
+                        rescuedIds.delete(id);
+                        changed = true;
+                    }
+                } else if (!suppressedByActual) {
                     displayedIds.add(id);
                     rescuedIds.add(id);
                     changed = true;
-                }
-            }
-            const actualRescuers = new Set([...rescuedIds].filter(id => actual.has(id)));
-            if (actualRescuers.size > 0) {
-                for (const candidate of unconnectedCandidates) {
-                    const id = String(candidate.node.id);
-                    if (!displayedIds.has(id) || rescuedIds.has(id)) continue;
-                    if (suppressorsOf(id, displayedIds).some(consumerId => actualRescuers.has(consumerId))) {
-                        displayedIds.delete(id);
-                        changed = true;
-                    }
                 }
             }
             if (!changed) break;
