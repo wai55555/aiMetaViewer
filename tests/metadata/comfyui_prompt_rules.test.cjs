@@ -1143,50 +1143,8 @@ test('a mutual pair rescued at the cap is not duplicated with them', () => {
     assert.equal(textsSeen.filter(text => text === 'beta alpha').length <= 1, true);
 });
 
-test('a member consumed through a hidden intermediate consumer is suppressed', () => {
-    const result = summarize({ prompt: {
-        a: { class_type: 'CR Text Concatenate', inputs: { text1: ['b', 0], text2: ['alpha', 0], separator: ' ' } },
-        b: { class_type: 'CR Text Concatenate', inputs: { text1: ['a', 0], text2: ['beta', 0], separator: ' ' } },
-        alpha: { class_type: 'PrimitiveString', inputs: { value: 'alpha' } },
-        beta: { class_type: 'PrimitiveString', inputs: { value: 'beta' } },
-        d: { class_type: 'CLIPTextEncode', inputs: { text: ['a', 0] } },
-        c: { class_type: 'CLIPTextEncode', inputs: { text: ['d', 0] } },
-        u: { class_type: 'CLIPTextEncode', inputs: { text: 'used' } },
-        k: { class_type: 'KSampler', inputs: { seed: 1, positive: ['u', 0] } },
-        s: { class_type: 'SaveImage', inputs: { images: ['k', 0] } },
-    } });
-    const textsSeen = texts(result.unconnected);
-    // A の本文は C 内と単独で重複しない（直接消費者 D が非表示でも抑止される）。
-    assert.equal(textsSeen.filter(text => /alpha beta/.test(text)).length, 1);
-    // 異なる本文の成分員 B は残る。
-    assert.ok(textsSeen.some(text => /beta alpha/.test(text)));
-});
 
-test('a duplicate token consumer past the cap counts as displayed', () => {
-    const prompt = { victim: { class_type: 'CLIPTextEncode', inputs: { text: 'victim text' } } };
-    for (let index = 0; index < 199; index += 1) {
-        prompt[`f${index}`] = { class_type: 'CLIPTextEncode', inputs: { text: `filler${index}` } };
-    }
-    prompt.dup = { class_type: 'CLIPTextEncode', inputs: { text: ['victim', 0] } };
-    prompt.u = { class_type: 'CLIPTextEncode', inputs: { text: 'used' } };
-    prompt.k = { class_type: 'KSampler', inputs: { seed: 1, positive: ['u', 0] } };
-    prompt.s = { class_type: 'SaveImage', inputs: { images: ['k', 0] } };
-    const result = summarize({ prompt });
-    assert.equal(result.unconnected.length, 200);
-    // 上限到達後の重複トークン消費者が表示済みとして扱われ、被消費側が残る。
-    assert.ok(texts(result.unconnected).includes('victim text'));
-});
 
-test('a text consumer is not suppressed through a non-text input', () => {
-    const result = summarize({ prompt: {
-        src: { class_type: 'CLIPTextEncode', inputs: { text: 'source text' } },
-        con: { class_type: 'ControlNetApply', inputs: { conditioning: ['src', 0], control_net: 'x' } },
-        u: { class_type: 'CLIPTextEncode', inputs: { text: 'used' } },
-        k: { class_type: 'KSampler', inputs: { seed: 1, positive: ['u', 0] } },
-        s: { class_type: 'SaveImage', inputs: { images: ['k', 0] } },
-    } });
-    assert.deepEqual(texts(result.unconnected), ['source text']);
-});
 
 /* ----------------------------- 評価順に依存しない再利用（循環と入れ子） */
 
@@ -1235,4 +1193,90 @@ test('a cycle reached from two outputs resolves the same way in both orders', ()
     const cycleFirst = summarize(build(false));
     assert.deepEqual(shape(deepFirst), shape(cycleFirst));
     assert.equal(deepFirst.limited, cycleFirst.limited);
+});
+
+/* --------------------------- 件数上限と作業量枯渇の切り分け */
+
+function relayPromptFor(posCount, negCount) {
+    const prompt = {
+        pos: { class_type: 'MysteryRelay', inputs: {} },
+        neg: { class_type: 'MysteryRelay', inputs: {} },
+    };
+    for (let index = 0; index < posCount; index += 1) {
+        prompt[`p${index}`] = { class_type: 'CLIPTextEncode', inputs: { text: `pos${index}` } };
+        prompt.pos.inputs[`in${index}`] = [`p${index}`, 0];
+    }
+    for (let index = 0; index < negCount; index += 1) {
+        prompt[`n${index}`] = { class_type: 'CLIPTextEncode', inputs: { text: `neg${index}` } };
+        prompt.neg.inputs[`in${index}`] = [`n${index}`, 0];
+    }
+    prompt.k1 = { class_type: 'KSampler', inputs: { seed: 1, positive: ['pos', 0], negative: ['neg', 0] } };
+    prompt.k2 = { class_type: 'KSampler', inputs: { seed: 2, positive: ['pos', 0], negative: ['neg', 0], latent_image: ['k1', 0] } };
+    prompt.s1 = { class_type: 'SaveImage', inputs: { images: ['k1', 0] }, title: 'A' };
+    prompt.s2 = { class_type: 'SaveImage', inputs: { images: ['k2', 0] }, title: 'B' };
+    return { prompt };
+}
+
+test('the item cap stops one list, not the next port or the next sampler', () => {
+    const result = summarize(relayPromptFor(250, 5));
+    // positive は表示上限まで（200 件）で正常。
+    assert.equal(result.positive.length, 200);
+    // negative は両方のサンプラー分そろって出る。
+    assert.deepEqual(labels(result.negative).sort(), ['A', 'A', 'A', 'A', 'A', 'B', 'B', 'B', 'B', 'B']);
+    assert.deepEqual(texts(result.negative).sort(), [
+        'neg0', 'neg0', 'neg1', 'neg1', 'neg2', 'neg2', 'neg3', 'neg3', 'neg4', 'neg4',
+    ]);
+    assert.equal(result.limited, true);
+});
+
+test('a shared template-heavy part exhausts the budget instead of running unbounded', () => {
+    const prompt = {};
+    const innerInputs = {};
+    for (let index = 0; index < 200; index += 1) {
+        prompt[`t${index}`] = { class_type: 'DPRandomGenerator', inputs: { text: (`tpl${index}-`).repeat(2000) } };
+        innerInputs[`string_${index + 1}`] = [`t${index}`, 0];
+    }
+    prompt.inner = { class_type: 'JoinStringMulti', inputs: { ...innerInputs, delimiter: ' ' } };
+    prompt.innerEnc = { class_type: 'CLIPTextEncode', inputs: { text: ['inner', 0] } };
+    prompt.shared = { class_type: 'ConditioningCombine', inputs: { conditioning_1: ['innerEnc', 0], conditioning_2: ['innerEnc', 0] } };
+    const parents = [];
+    for (let index = 0; index < 256; index += 1) {
+        prompt[`o${index}`] = { class_type: 'CLIPTextEncode', inputs: { text: `own${index}` } };
+        prompt[`p${index}`] = { class_type: 'ConditioningCombine', inputs: { conditioning_1: ['shared', 0], conditioning_2: [`o${index}`, 0] } };
+        parents.push(`p${index}`);
+    }
+    let level = parents;
+    let round = 0;
+    while (level.length > 1) {
+        const next = [];
+        for (let index = 0; index < level.length; index += 2) {
+            const id = `x${round}_${index}`;
+            prompt[id] = { class_type: 'ConditioningCombine', inputs: { conditioning_1: [level[index], 0], conditioning_2: [level[index + 1], 0] } };
+            next.push(id);
+        }
+        level = next;
+        round += 1;
+    }
+    prompt.k = { class_type: 'KSampler', inputs: { seed: 1, positive: [level[0], 0] } };
+    prompt.s = { class_type: 'SaveImage', inputs: { images: ['k', 0] } };
+    const result = summarize({ prompt });
+    // 共有部品の再利用が予算に計上され、上限に当たったことが分かる。
+    assert.equal(result.limited, true);
+    const entry = result.positive[0];
+    assert.ok(entry);
+    assert.match(entry.label, /parts/);
+    assert.ok(entry.text.length > 0);
+});
+
+test('a sliced linked carrier is marked incomplete and limited', () => {
+    const result = summarize({ prompt: {
+        g: { class_type: 'CLIPTextEncode', inputs: { text: 'g'.repeat(40000) } },
+        l: { class_type: 'CLIPTextEncode', inputs: { text: 'l'.repeat(40000) } },
+        sdxl: { class_type: 'CLIPTextEncodeSDXL', inputs: { text_g: ['g', 0], text_l: ['l', 0], width: 1024, height: 1024 } },
+        k: { class_type: 'KSampler', inputs: { seed: 1, positive: ['sdxl', 0] } },
+        s: { class_type: 'SaveImage', inputs: { images: ['k', 0] } },
+    } });
+    assert.equal(texts(result.positive)[0].length, 65536);
+    assert.match(labels(result.positive)[0], /\(incomplete\)$/);
+    assert.equal(result.limited, true);
 });

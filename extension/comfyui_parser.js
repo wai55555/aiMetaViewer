@@ -644,14 +644,17 @@
     }
 
     function addUniqueBounded(items, seen, item, budget) {
+        // 件数上限は「その一覧が満杯」の意味だけ。作業量の枯渇とは分け、
+        // 後続のポート・サンプラー・出力の処理は止めない。判定は重複キーの
+        // 組み立てより先に行う（大きな本文で無駄に文字列を作らない）。
+        if (items.length >= MAX_SUMMARY_ITEMS) {
+            budget.capped = true;
+            return false;
+        }
         // ゼロ化された条件付けと有効なプロンプトは別物として扱う。同じ本文でも
         // 片方が他方を打ち消してはいけない。
         const token = `${item.label}\0${item.text}\0${item.zeroed === true ? 1 : 0}`;
         if (seen.has(token)) return true;
-        if (items.length >= MAX_SUMMARY_ITEMS) {
-            budget.exhausted = true;
-            return false;
-        }
         seen.add(token);
         items.push(item);
         return true;
@@ -1304,9 +1307,13 @@
             // 直接書かれた本文は切り詰めない（表示側が上限を当て、コピーは全文を
             // 返す）。リンクを辿った合成結果だけを、作業量の上限として切り詰める。
             if (!hasLinkedValue) return joined;
-            return joined.length > MAX_RESOLVED_TEXT_LENGTH
-                ? joined.slice(0, MAX_RESOLVED_TEXT_LENGTH)
-                : joined;
+            if (joined.length > MAX_RESOLVED_TEXT_LENGTH) {
+                // 連結経路と同じ扱い: 切り詰めたら incomplete と limited.
+                noteTextTruncation(ctx);
+                ctx.notes.add('incomplete');
+                return joined.slice(0, MAX_RESOLVED_TEXT_LENGTH);
+            }
+            return joined;
         } finally {
             ctx.depth -= 1;
             ctx.seen.delete(node.id);
@@ -1572,6 +1579,10 @@
         let emptyResolved = false;
         let emptyKind = '';
         let emptyNotes = [];
+        // 子孫の走査で見たノード（再利用ガードを推移的に効かせる）。
+        const subtreeVisited = new Set();
+        // この走査内で未解決だった部品があるか（呼び出し全体で共有）。
+        let unresolvedFound = false;
         const seen = new Set();
         const foundSeen = new Set();
         const promptNodeIds = new Set();
@@ -1667,10 +1678,13 @@
                 // 全部品が解決済み（空を含む）で本文が出なかった場合は「解決済みの
                 // 空」として外側へ伝える。未解決部品があれば空とは言わない。
                 const finishCombine = () => {
-                    if (found.length === foundAtCombineStart && !unresolvedPart) {
+                    if (unresolvedPart) unresolvedFound = true;
+                    if (found.length === foundAtCombineStart && !unresolvedPart && !unresolvedFound) {
                         emptyResolved = true;
                         emptyKind = 'combine';
                         emptyNotes = [...new Set([...innerNotes, ...partsNotes])];
+                    } else if (!emptyResolved) {
+                        emptyKind = '';
                     }
                 };
                 for (const part of combineParts) {
@@ -1693,15 +1707,20 @@
                     const remainingNesting = MAX_TEXT_NESTING - (nesting + 1);
                     const partKey = `${link.originId}\0${link.originSlot == null ? '*' : link.originSlot}\0${current.portName}\0n${remainingNesting}`;
                     let cachedPart = state.partMemo ? state.partMemo.get(partKey) : null;
-                    // 経路上の祖先がキャッシュ済み走査に含まれている場合は再利用
-                    // しない（本来循環で切れる祖先の本文が復活するのを防ぐ）。
-                    if (cachedPart && cachedPart.visitedIds && chain.size > 0) {
-                        for (const ancestorId of chain) {
-                            if (cachedPart.visitedIds.has(ancestorId)) {
-                                cachedPart = null;
-                                break;
+                    // 経路上の祖先（この結合ノード自身を含む）がキャッシュ済み走査に
+                    // 含まれている場合は再利用しない（本来循環で切れる祖先の本文が
+                    // 復活するのを防ぐ）。ガードは推移的に効かせる。
+                    if (cachedPart && cachedPart.visitedIds) {
+                        let blocked = cachedPart.visitedIds.has(id);
+                        if (!blocked) {
+                            for (const ancestorId of chain) {
+                                if (cachedPart.visitedIds.has(ancestorId)) {
+                                    blocked = true;
+                                    break;
+                                }
                             }
                         }
+                        if (blocked) cachedPart = null;
                     }
                     const nested = cachedPart || textNodesFrom(
                         graph,
@@ -1712,6 +1731,28 @@
                         state,
                         nestedOptions,
                     );
+                    // メモ命中は走査・重複排除・結合のすべてを予算に計上する。
+                    // 計上はマージより前に行う（テンプレート・ゼロ化・空の分岐も
+                    // 同じだけ費用がかかる）。
+                    if (cachedPart) {
+                        let size = 0;
+                        for (const entry of nested.entries) {
+                            size += entry.text.length;
+                            if (size >= MAX_RESOLVED_TEXT_LENGTH) { size = MAX_RESOLVED_TEXT_LENGTH; break; }
+                        }
+                        // テンプレート本文の複製も同じだけ費用がかかる。
+                        for (const template of nested.templates || []) {
+                            if (size >= MAX_RESOLVED_TEXT_LENGTH) break;
+                            size += String(template.text || '').length;
+                        }
+                        const overhead = (nested.promptNodeIds.size + (nested.templates || []).length + nested.entries.length) * 32;
+                        if (!chargeCopyWork(budget, size + overhead)) {
+                            // 予算が足りない場合は部品列挙へ落とす（マージしない）。
+                            partsMode = true;
+                            partEntries.push({ entries: nested.entries, notes: [] });
+                            continue;
+                        }
+                    }
                     // 子が打ち切られていたら、この結果も部分結果。入れ子上限だけで
                     // 打ち切られた子は鍵（残り段数付き）の範囲で再利用しても結果が
                     // 変わらないため共有し、それ以外は再利用しない。
@@ -1724,6 +1765,7 @@
                     if (!cachedPart && state.partMemo && (!nested.cut || nested.cacheableCut)) {
                         state.partMemo.set(partKey, nested);
                     }
+                    for (const nestedId of nested.visitedIds || []) subtreeVisited.add(nestedId);
                     for (const nestedId of nested.promptNodeIds) promptNodeIds.add(nestedId);
                     for (const template of nested.templates) {
                         addTemplate( template, budget);
@@ -1779,16 +1821,6 @@
                         if (partText.length >= MAX_RESOLVED_TEXT_LENGTH) {
                             partText = partText.slice(0, MAX_RESOLVED_TEXT_LENGTH);
                             break;
-                        }
-                    }
-                    // メモ命中時は走査とコピーの量を作業予算に計上する。足りない
-                    // 場合は部品列挙へ落とす（共有エントリの参照だけを出す）。
-                    if (cachedPart) {
-                        const overhead = (nested.promptNodeIds.size + nested.templates.length + nested.entries.length) * 32;
-                        if (!chargeCopyWork(budget, partText.length + overhead)) {
-                            partsMode = true;
-                            partEntries.push({ entries: nested.entries, notes: partNotes });
-                            continue;
                         }
                     }
                     if (!partText) {
@@ -1904,15 +1936,19 @@
         }
         if (stack.length && seen.size >= MAX_NODES) {
             budget.exhausted = true;
+            cut = true;
             unsafeCut = true;
         }
         if ((state.cuts || 0) !== cutsAtEntry) {
             cut = true;
             unsafeCut = true;
         }
-        if (budget.remaining <= 0) unsafeCut = true;
+        if (budget.remaining <= 0) {
+            cut = true;
+            unsafeCut = true;
+        }
         const cacheableCut = cut && nestingCut && !unsafeCut;
-        const visitedIds = new Set();
+        const visitedIds = new Set(subtreeVisited);
         for (const key of seen) visitedIds.add(key.slice(0, key.indexOf('\0')));
         return { entries: found, promptNodeIds, templates, cut, cacheableCut, visitedIds, emptyResolved, emptyKind, emptyNotes };
     }
@@ -2169,7 +2205,7 @@
         });
 
 
-        const budget = { remaining: MAX_GRAPH_WORK, exhausted: false };
+        const budget = { remaining: MAX_GRAPH_WORK, exhausted: false, capped: false };
         const result = {
             positive: [], negative: [], unconnected: [], unattributed: [],
             models: [], loras: [], grid: [], facts: [],
@@ -2185,7 +2221,7 @@
             const token = `${key}\0${text}`;
             if (!text || gridSeen.has(token)) return;
             if (result.grid.length >= MAX_SUMMARY_ITEMS) {
-                budget.exhausted = true;
+                budget.capped = true;
                 return;
             }
             gridSeen.add(token);
@@ -2704,7 +2740,7 @@
                 result.facts.push(fact);
             }
         }
-        if (budget.exhausted) result.limited = true;
+        if (budget.exhausted || budget.capped) result.limited = true;
         // 深さ上限などで本文の一部が欠けた場合も「上限に当たった」と伝える。
         if (textState.truncations > 0) result.limited = true;
         // 値の探索が共有予算を使い切った場合も、Grid の一部が欠けている。
