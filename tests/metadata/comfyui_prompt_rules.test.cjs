@@ -1732,25 +1732,6 @@ test('a node-capped walk still processes the negative port', () => {
 
 /* ------------------ 部品列挙の欠落注記は実際の欠落に合わせる */
 
-function partsListing(entriesSpec) {
-    const prompt = {
-        relay: { class_type: 'MysteryRelay', inputs: {} },
-        top: { class_type: 'ConditioningCombine', inputs: { conditioning_1: ['relay', 0] } },
-        k: { class_type: 'KSampler', inputs: { seed: 1, positive: ['top', 0] } },
-        s: { class_type: 'SaveImage', inputs: { images: ['k', 0] } },
-    };
-    for (const { tag, text, zeroed } of entriesSpec) {
-        const id = `${tag}${text}`;
-        prompt[id] = { class_type: 'CLIPTextEncode', inputs: { text } };
-        if (zeroed) {
-            prompt[`z${tag}${text}`] = { class_type: 'ConditioningZeroOut', inputs: { conditioning: [id, 0] } };
-            prompt.relay.inputs[`in${tag}${text}`] = [`z${tag}${text}`, 0];
-        } else {
-            prompt.relay.inputs[`in${tag}${text}`] = [id, 0];
-        }
-    }
-    return { prompt };
-}
 
 test('a parts listing with duplicate zeroed entries does not claim a loss', () => {
     // 同じ部品を 2 つの入力に持ち、もう 1 つを未解決にする。合算の生件数は 300 だが
@@ -1866,4 +1847,52 @@ test('filling both buckets and dropping more items is reported as a loss', () =>
     assert.equal(result.limited, true);
     // 入れ物が両方満杯で積めなかった項目は欠落として伝える。
     assert.ok(labels(result.positive).every(label => /incomplete/.test(label)), labels(result.positive).slice(0, 3).join(' | '));
+});
+
+/* ------------- 部品列挙の予測（最終形のみ）と大きな部品の課金 ------------- */
+
+test('a large parts listing keeps the effective prompts and the negative port', () => {
+    // 有効 201 件（各 65,536 字）＋ゼロ化 1 件。予測を二重に課金すると予算が尽きて
+    // positive が 1 件に減り、negative も処理されなくなる。
+    const prompt = {
+        relay: { class_type: 'MysteryRelay', inputs: {} },
+        broken: { class_type: 'ConditioningCombine', inputs: { conditioning_1: ['relay', 0] } },
+        neg: { class_type: 'CLIPTextEncode', inputs: { text: 'negative text' } },
+        k: { class_type: 'KSampler', inputs: { seed: 1, positive: ['broken', 0], negative: ['neg', 0] } },
+        s: { class_type: 'SaveImage', inputs: { images: ['k', 0] } },
+    };
+    const body = 'b'.repeat(65536);
+    for (let index = 0; index < 201; index += 1) {
+        prompt[`e${index}`] = { class_type: 'CLIPTextEncode', inputs: { text: `${String(index).padStart(4, '0')}${body}` } };
+        prompt.relay.inputs[`in${index}`] = [`e${index}`, 0];
+    }
+    prompt.z = { class_type: 'CLIPTextEncode', inputs: { text: 'zeroed text' } };
+    prompt.zo = { class_type: 'ConditioningZeroOut', inputs: { conditioning: ['z', 0] } };
+    prompt.relay.inputs.zz = ['zo', 0];
+    const result = summarize({ prompt });
+    assert.equal(result.positive.length, 200);
+    assert.deepEqual(texts(result.negative), ['negative text']);
+    assert.equal(result.limited, true);
+});
+
+test('a parts listing with colliding bodies still reports the loss', () => {
+    // ラベル・長さ・先頭/末尾が同じで中間だけ違う 201 件。
+    const prefix = 'p'.repeat(40);
+    const suffix = 's'.repeat(40);
+    const prompt = {
+        relay: { class_type: 'MysteryRelay', inputs: {} },
+        broken: { class_type: 'ConditioningCombine', inputs: { conditioning_1: ['relay', 0] } },
+        k: { class_type: 'KSampler', inputs: { seed: 1, positive: ['broken', 0] } },
+        s: { class_type: 'SaveImage', inputs: { images: ['k', 0] } },
+    };
+    for (let index = 0; index < 201; index += 1) {
+        prompt[`b${index}`] = {
+            class_type: 'CLIPTextEncode',
+            inputs: { text: `${prefix}${String(index).padStart(4, '0')}${'m'.repeat(20)}${suffix}` },
+        };
+        prompt.relay.inputs[`in${index}`] = [`b${index}`, 0];
+    }
+    const result = summarize({ prompt });
+    assert.equal(result.positive.length, 200);
+    assert.ok(labels(result.positive).every(label => /\(incomplete, parts\)$/.test(label)), labels(result.positive)[0]);
 });

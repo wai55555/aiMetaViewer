@@ -26,8 +26,6 @@
     const CAP_INDEX = new WeakMap();
     // 満杯時の候補絞り込みキーに使う標本の文字数（前後それぞれ）。
     const CAP_SAMPLE_CHARS = 32;
-    // 予測用の安いキー索引（一覧ごと）。
-    const CHEAP_INDEX = new WeakMap();
     const MAX_GRAPH_LINKS = 20000;
     const MAX_SUMMARY_ITEMS = 200;
     const MAX_SUMMARY_OUTPUTS = 100;
@@ -676,33 +674,6 @@
         return `${item.label}\0${item.zeroed === true ? 1 : 0}\0${text.length}\0${head}\0${tail}`;
     }
 
-    /**
-     * 一覧の「安いキー」索引（予測用）。追加時に同じキーを記録するので、予測側で
-     * 全文トークンを組み立てなくても既出かどうかを判定できる。
-     * @param {Set<string>} seen
-     * @returns {Set<string>}
-     */
-    function cheapIndexFor(seen) {
-        let index = CHEAP_INDEX.get(seen);
-        if (!index) {
-            index = new Set();
-            CHEAP_INDEX.set(seen, index);
-        }
-        return index;
-    }
-
-    /**
-     * 予測用の安いキー（ラベル・種別・長さ・前後の標本）。本文全体は連結しない。
-     * @param {{label: string, text: string, zeroed?: boolean}} item
-     * @returns {string}
-     */
-    function cheapKeyOf(item) {
-        const text = String(item.text == null ? '' : item.text);
-        const head = text.slice(0, CAP_SAMPLE_CHARS);
-        const tail = text.length > CAP_SAMPLE_CHARS * 2 ? text.slice(-CAP_SAMPLE_CHARS) : '';
-        return `${item.label}\0${item.zeroed === true ? 1 : 0}\0${text.length}\0${head}\0${tail}`;
-    }
-
     function addUniqueBounded(items, seen, item, budget) {
         // 件数上限は「その一覧が満杯」の意味だけ。作業量の枯渇とは分け、
         // 後続のポート・サンプラー・出力の処理は止めない。判定は重複キーの
@@ -710,6 +681,14 @@
         // 何百もの親が繰り返すグラフでは、この順序で数倍の差が出る）。
         if (items.length >= MAX_SUMMARY_ITEMS) {
             // 満杯でも「既にある項目」を足そうとしただけなら欠落ではない。
+            // まず完全トークンで既出かを確かめ、候補走査はその後に回す
+            // （予測側で重複と分かっている項目に確認費用を二重に払わない）。
+            const fullToken = `${item.label}\0${item.text}\0${item.zeroed === true ? 1 : 0}`;
+            if (!chargeCopyWork(budget, String(item.text == null ? '' : item.text).length + String(item.label || '').length)) {
+                budget.exhausted = true;
+                return false;
+            }
+            if (seen.has(fullToken)) return true;
             // 代理キーは候補の絞り込みにだけ使い、一致したら本文まで完全一致で
             // 確認する（代理キーの衝突で欠落を隠さない）。
             // 完全一致の確認は本文長に比例するので、比較の費用も計上する。
@@ -743,7 +722,6 @@
         const token = `${item.label}\0${item.text}\0${item.zeroed === true ? 1 : 0}`;
         if (seen.has(token)) return true;
         seen.add(token);
-        cheapIndexFor(seen).add(cheapKeyOf(item));
         items.push(item);
         // 満杯判定用の索引は、必要になったときだけ作る（大きな本文での
         // 費用を通常経路に持ち込まない）。
@@ -2021,23 +1999,24 @@
                         }
                     }
                     // 実際に落ちる項目があるかだけを見る（重複は欠落ではない）。
-                    // 予測は実追加と同じ完全トークンで行い、安いキーの衝突で欠落を
-                    // 隠さない。費用は本文長に比例して計上し、足りなければ欠落側に倒す。
-                    const buckets = [
-                        { seen: foundSeen, length: found.length, items: emitted.filter(item => item.zeroed !== true) },
-                        { seen: zeroedSeen, length: zeroedFound.length, items: emitted.filter(item => item.zeroed === true) },
-                    ];
-                    const simulate = notes => {
+                    // 判定は最終形のラベル（注記を付けた形）だけで 1 回行い、費用も
+                    // 1 回ぶんだけ計上する。素の形と注記付き形の両方を課金しない。
+                    const tentativeNotes = cut ? ['incomplete'] : [];
+                    const dropsWith = notes => {
                         let lost = false;
-                        for (const bucket of buckets) {
+                        for (const bucket of [
+                            { seen: foundSeen, length: found.length, items: emitted.filter(item => item.zeroed !== true) },
+                            { seen: zeroedSeen, length: zeroedFound.length, items: emitted.filter(item => item.zeroed === true) },
+                        ]) {
                             const fresh = new Set();
                             let used = bucket.length;
                             for (const item of bucket.items) {
-                                if (!chargeCopyWork(budget, String(item.text || '').length + MERGE_ID_COST_CHARS)) {
+                                const label = notes.length > 0 ? composeLabel(item.label, notes) : item.label;
+                                const cost = String(item.text == null ? '' : item.text).length + String(label).length + MERGE_ID_COST_CHARS;
+                                if (!chargeCopyWork(budget, cost)) {
                                     lost = true;
                                     break;
                                 }
-                                const label = notes.length > 0 ? composeLabel(item.label, notes) : item.label;
                                 const token = `${label}\0${item.text}\0${item.zeroed === true ? 1 : 0}`;
                                 if (bucket.seen.has(token) || fresh.has(token)) continue;
                                 if (used >= MAX_SUMMARY_ITEMS) {
@@ -2051,10 +2030,12 @@
                         }
                         return lost;
                     };
-                    let lost = simulate([]);
-                    if (cut || lost) {
-                        // 注記付きのラベルで実際に足すため、その形でも予測する。
-                        lost = simulate(['incomplete']) || lost;
+                    // cut が既に真なら注記付き形だけを見る（素の形は判定に寄与しない）。
+                    let lost = dropsWith(tentativeNotes);
+                    if (!cut && lost) {
+                        // 素の形で落ちるなら、実際に足す注記付き形でも落ちるかを見る
+                        // （注記付き形が既出なら欠落ではない）。
+                        lost = dropsWith(['incomplete']);
                     }
                     const finalNotes = (cut || lost) ? ['incomplete'] : [];
                     if (lost) {
