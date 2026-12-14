@@ -1359,5 +1359,177 @@ test('a duplicate template at the item cap does not hide later unconnected text'
     const result = summarize({ prompt });
     assert.equal(result.unattributed.length, 200);
     assert.deepEqual(texts(result.unconnected), ['lonely prompt']);
+    // 上限ちょうどで後から来たのは重複だけなので、欠落は無く limited は立たない。
+    assert.equal(result.limited, false);
+});
+
+/* --------------- ゼロ化の洪水と未接続収集（順序依存・表示枠の奪い合い） */
+
+function zeroedFlood(count, extraInputs = {}) {
+    const prompt = {
+        relay: { class_type: 'MysteryRelay', inputs: {} },
+        u: { class_type: 'CLIPTextEncode', inputs: { text: 'used' } },
+    };
+    // LIFO の走査で通常の本文が最後に処理されるよう、先に入力として並べる。
+    prompt.normal = { class_type: 'CLIPTextEncode', inputs: { text: 'normal positive' } };
+    prompt.relay.inputs.normal = ['normal', 0];
+    for (let index = 0; index < count; index += 1) {
+        prompt[`e${index}`] = { class_type: 'CLIPTextEncode', inputs: { text: `zeroed${index}` } };
+        prompt[`z${index}`] = { class_type: 'ConditioningZeroOut', inputs: { conditioning: [`e${index}`, 0] } };
+        prompt.relay.inputs[`in${index}`] = [`z${index}`, 0];
+    }
+    for (const [key, value] of Object.entries(extraInputs)) prompt.relay.inputs[key] = value;
+    prompt.k = { class_type: 'KSampler', inputs: { seed: 1, positive: ['relay', 0] } };
+    prompt.s = { class_type: 'SaveImage', inputs: { images: ['k', 0] } };
+    return { prompt };
+}
+
+test('a zeroed flood does not drop the effective prompt that follows it', () => {
+    for (const count of [3, 199, 205]) {
+        const result = summarize(zeroedFlood(count));
+        assert.deepEqual(texts(result.positive), ['normal positive'], `count=${count}`);
+    }
+});
+
+test('a zeroed flood does not hide later unconnected prompts', () => {
+    const graph = zeroedFlood(205);
+    graph.prompt.orphan = { class_type: 'CLIPTextEncode', inputs: { text: 'orphan prompt' } };
+    const result = summarize(graph);
+    assert.deepEqual(texts(result.positive), ['normal positive']);
+    // ゼロ化の印は有効な本文の後ろに回り、孤立プロンプトが消えない。
+    assert.ok(texts(result.unconnected).includes('orphan prompt'));
+    assert.equal(result.unconnected.length, 200);
+});
+
+test('a full unattributed list does not stop unconnected collection', () => {
+    const prompt = {};
+    for (let index = 0; index < 205; index += 1) {
+        prompt[`t${index}`] = { class_type: 'DPRandomGenerator', inputs: { text: `{t${index}}` } };
+    }
+    prompt.tpl2 = { class_type: 'DPRandomGenerator', inputs: { text: '{extra}' } };
+    prompt.encTpl = { class_type: 'CLIPTextEncode', inputs: { text: ['tpl2', 0] } };
+    prompt.orphan = { class_type: 'CLIPTextEncode', inputs: { text: 'orphan prompt' } };
+    prompt.u = { class_type: 'CLIPTextEncode', inputs: { text: 'used' } };
+    prompt.k = { class_type: 'KSampler', inputs: { seed: 1, positive: ['u', 0] } };
+    prompt.s = { class_type: 'SaveImage', inputs: { images: ['k', 0] } };
+    const result = summarize({ prompt });
+    assert.equal(result.unattributed.length, 200);
+    assert.deepEqual(texts(result.unconnected), ['orphan prompt']);
+});
+
+/* ------------------------- 予算計上と limited 申告（共有部品の再利用） */
+
+test('reusing a shared part charges the merge work to the budget', () => {
+    // 200 件の部品（各 1 万文字）を 256 の親が共有する。visitedIds の併合と
+    // 本文の連結がすべて予算に入り、有限時間で limited として申告される。
+    const prompt = {};
+    for (let index = 0; index < 200; index += 1) {
+        prompt[`e${index}`] = { class_type: 'CLIPTextEncode', inputs: { text: (`t${index}-`).repeat(2500) } };
+    }
+    prompt.shared = { class_type: 'CLIPTextEncode', inputs: {} };
+    for (let index = 0; index < 200; index += 1) prompt.shared.inputs[`f${index}`] = [`e${index}`, 0];
+    prompt.part = { class_type: 'ConditioningCombine', inputs: { conditioning_1: ['shared', 0], conditioning_2: ['shared', 0] } };
+    const parents = [];
+    for (let index = 0; index < 256; index += 1) {
+        prompt[`o${index}`] = { class_type: 'CLIPTextEncode', inputs: { text: `own${index}` } };
+        prompt[`p${index}`] = { class_type: 'ConditioningCombine', inputs: { conditioning_1: ['part', 0], conditioning_2: [`o${index}`, 0] } };
+        parents.push(`p${index}`);
+    }
+    let level = parents;
+    let round = 0;
+    while (level.length > 1) {
+        const next = [];
+        for (let index = 0; index < level.length; index += 2) {
+            const id = `x${round}_${index}`;
+            prompt[id] = { class_type: 'ConditioningCombine', inputs: { conditioning_1: [level[index], 0], conditioning_2: [level[index + 1], 0] } };
+            next.push(id);
+        }
+        level = next;
+        round += 1;
+    }
+    prompt.k = { class_type: 'KSampler', inputs: { seed: 1, positive: [level[0], 0] } };
+    prompt.s = { class_type: 'SaveImage', inputs: { images: ['k', 0] } };
+    const started = Date.now();
+    const result = summarize({ prompt });
+    const elapsed = Date.now() - started;
     assert.equal(result.limited, true);
+    assert.ok(elapsed < 2000, `elapsed ${elapsed}ms`);
+});
+
+test('a full list of duplicates does not report missing data', () => {
+    const prompt = {};
+    for (let index = 0; index < 200; index += 1) {
+        prompt[`t${index}`] = { class_type: 'DPRandomGenerator', inputs: { text: `{t${index}}` } };
+    }
+    for (let index = 0; index < 10; index += 1) {
+        prompt[`d${index}`] = { class_type: 'DPRandomGenerator', inputs: { text: `{t${index}}` } };
+    }
+    prompt.u = { class_type: 'CLIPTextEncode', inputs: { text: 'used' } };
+    prompt.k = { class_type: 'KSampler', inputs: { seed: 1, positive: ['u', 0] } };
+    prompt.s = { class_type: 'SaveImage', inputs: { images: ['k', 0] } };
+    const result = summarize({ prompt });
+    assert.equal(result.unattributed.length, 200);
+    assert.equal(result.limited, false);
+});
+
+/* ------------------- 打ち切り（truncated）と予算フォールバックの保持 */
+
+test('a node-capped positive does not stop the negative port', () => {
+    const prompt = {
+        part: { class_type: 'MysteryRelay', inputs: {} },
+        own: { class_type: 'CLIPTextEncode', inputs: { text: 'own text' } },
+        neg: { class_type: 'CLIPTextEncode', inputs: { text: 'negative text' } },
+        k: { class_type: 'KSampler', inputs: { seed: 1, positive: ['top', 0], negative: ['neg', 0] } },
+        s: { class_type: 'SaveImage', inputs: { images: ['k', 0] } },
+        top: { class_type: 'ConditioningCombine', inputs: { conditioning_1: ['part', 0], conditioning_2: ['own', 0] } },
+    };
+    // ノード上限（MAX_NODES）を超える鎖を positive 側だけに置く。
+    for (let index = 0; index < 30; index += 1) {
+        prompt[`t${index}`] = { class_type: 'CLIPTextEncode', inputs: { text: `part${index}` } };
+        prompt.part.inputs[`in${index}`] = [`t${index}`, 0];
+    }
+    for (let index = 0; index < 10600; index += 1) prompt[`x${index}`] = { class_type: 'NoOp', inputs: {} };
+    prompt.part.inputs.chain = ['x0', 0];
+    for (let index = 0; index < 10599; index += 1) prompt[`x${index}`].inputs.next = [`x${index + 1}`, 0];
+    const result = summarize({ prompt });
+    // ノード上限は「走査範囲の打ち切り」であり、作業量の枯渇ではない。
+    assert.equal(result.limited, true);
+    assert.deepEqual(texts(result.negative), ['negative text']);
+});
+
+test('a budget fallback for a cached part keeps the template note', () => {
+    const prompt = {};
+    const innerInputs = {};
+    for (let index = 0; index < 200; index += 1) {
+        prompt[`t${index}`] = { class_type: 'DPRandomGenerator', inputs: { text: (`tpl${index}-`).repeat(2000) } };
+        innerInputs[`string_${index + 1}`] = [`t${index}`, 0];
+    }
+    prompt.inner = { class_type: 'JoinStringMulti', inputs: { ...innerInputs, delimiter: ' ' } };
+    prompt.enc = { class_type: 'CLIPTextEncode', inputs: { text: ['inner', 0] } };
+    prompt.shared = { class_type: 'ConditioningCombine', inputs: { conditioning_1: ['enc', 0], conditioning_2: ['enc', 0] } };
+    const parents = [];
+    for (let index = 0; index < 256; index += 1) {
+        prompt[`o${index}`] = { class_type: 'CLIPTextEncode', inputs: { text: `own${index}` } };
+        prompt[`p${index}`] = { class_type: 'ConditioningCombine', inputs: { conditioning_1: ['shared', 0], conditioning_2: [`o${index}`, 0] } };
+        parents.push(`p${index}`);
+    }
+    let level = parents;
+    let round = 0;
+    while (level.length > 1) {
+        const next = [];
+        for (let index = 0; index < level.length; index += 2) {
+            const id = `x${round}_${index}`;
+            prompt[id] = { class_type: 'ConditioningCombine', inputs: { conditioning_1: [level[index], 0], conditioning_2: [level[index + 1], 0] } };
+            next.push(id);
+        }
+        level = next;
+        round += 1;
+    }
+    prompt.k = { class_type: 'KSampler', inputs: { seed: 1, positive: [level[0], 0] } };
+    prompt.s = { class_type: 'SaveImage', inputs: { images: ['k', 0] } };
+    const result = summarize({ prompt });
+    assert.equal(result.limited, true);
+    // 予算切れで連結できない部品は部品列挙に落ち、テンプレートの注記も残る。
+    assert.ok(labels(result.positive).some(label => /parts/.test(label)), labels(result.positive).join(','));
+    assert.ok(result.unattributed.length > 0);
 });

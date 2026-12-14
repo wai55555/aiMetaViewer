@@ -20,6 +20,8 @@
     // 連結でコピーした文字数 1 作業単位あたりの目安。文字列の肥大そのものを
     // 予算で頭打ちにするための換算で、既存の作業量の粒度を変えない。
     const COPIED_CHARS_PER_WORK = 256;
+    // 走査結果の併合（訪問済みノード id の複製）1 件あたりの換算文字数。
+    const MERGE_ID_COST_CHARS = 64;
     const MAX_GRAPH_LINKS = 20000;
     const MAX_SUMMARY_ITEMS = 200;
     const MAX_SUMMARY_OUTPUTS = 100;
@@ -654,12 +656,29 @@
         return true;
     }
 
+    /**
+     * 一覧が満杯のときの重複判定に使う軽い代理キー。本文全体を連結すると
+     * 大きな本文で費用が跳ね上がるため、ラベル・長さ・前後の断片だけを見る
+     * （取りこぼした重複は「満杯」として扱うので安全側）。
+     * @param {{label: string, text: string, zeroed?: boolean}} item
+     * @returns {string}
+     */
+    function capKeyOf(item) {
+        const text = String(item.text == null ? '' : item.text);
+        const head = text.length > 24 ? text.slice(0, 24) : text;
+        const tail = text.length > 48 ? text.slice(-24) : '';
+        return `${item.label}\0${text.length}\0${item.zeroed === true ? 1 : 0}\0${head}\0${tail}`;
+    }
+
     function addUniqueBounded(items, seen, item, budget) {
         // 件数上限は「その一覧が満杯」の意味だけ。作業量の枯渇とは分け、
         // 後続のポート・サンプラー・出力の処理は止めない。判定は重複キーの
         // 組み立てより先に行う（大きな本文で無駄に文字列を作らない。共有部品を
         // 何百もの親が繰り返すグラフでは、この順序で数倍の差が出る）。
         if (items.length >= MAX_SUMMARY_ITEMS) {
+            // 満杯でも「既にある項目」を足そうとしただけなら欠落ではない。
+            // 軽い代理キーで重複を判定してから上限イベントを立てる。
+            if (seen.has(capKeyOf(item))) return true;
             budget.capped = true;
             return false;
         }
@@ -668,6 +687,7 @@
         const token = `${item.label}\0${item.text}\0${item.zeroed === true ? 1 : 0}`;
         if (seen.has(token)) return true;
         seen.add(token);
+        seen.add(capKeyOf(item));
         items.push(item);
         return true;
     }
@@ -1579,6 +1599,10 @@
 
     function textNodesFrom(graph, startId, outputSlot, budget, portName = '', textState = null, options = null) {
         const found = [];
+        // ゼロ化された条件付けは有効なプロンプトではない。同じ走査で後から出る
+        // 有効な本文を件数上限で押し出さないよう、別の入れ物に集めて最後に回す。
+        const zeroedFound = [];
+        const zeroedSeen = new Set();
         const templates = [];
         const templateSeen = new Set();
         // 結合の入れ子段数と、その経路上の結合ノード（循環検出）。
@@ -1662,7 +1686,11 @@
                 const entry = { label: node.title + noteSuffix(notes), text };
                 // ConditioningZeroOut discards the conditioning it receives:
                 // the text stays visible, but not as an effective prompt.
-                if (current.zeroed) entry.zeroed = true;
+                if (current.zeroed) {
+                    entry.zeroed = true;
+                    addUniqueBounded(zeroedFound, zeroedSeen, entry, budget);
+                    continue;
+                }
                 if (!addFound(entry)) break;
                 continue;
             }
@@ -1789,9 +1817,16 @@
                     if (!cachedPart && state.partMemo && (!nested.cut || nested.cacheableCut)) {
                         state.partMemo.set(partKey, nested);
                     }
-                    for (const nestedId of nested.visitedIds || []) subtreeVisited.add(nestedId);
+                    // 併合・複製の量も作業量として計上する（大きな部品を多数の
+                    // 親が共有する構成で、実作業量と limited の申告を一致させる）。
+                    const nestedVisitedIds = nested.visitedIds || [];
+                    if (nestedVisitedIds.length > 0) {
+                        chargeCopyWork(budget, nestedVisitedIds.length * MERGE_ID_COST_CHARS);
+                        for (const nestedId of nestedVisitedIds) subtreeVisited.add(nestedId);
+                    }
                     for (const nestedId of nested.promptNodeIds) promptNodeIds.add(nestedId);
                     for (const template of nested.templates) {
+                        chargeCopyWork(budget, String(template.text || '').length);
                         addTemplate(template);
                     }
                     // テンプレートが部品に混ざった場合は注記として残す。
@@ -1977,7 +2012,7 @@
         // 空と本文あり（または未解決）が混在した走査は「空」ではない。
         const emptyResolved = emptyKind !== '' && !emptyConflict;
         return {
-            entries: found,
+            entries: [...found, ...zeroedFound],
             promptNodeIds,
             templates,
             cut,
@@ -2242,6 +2277,8 @@
 
 
         const budget = { remaining: MAX_GRAPH_WORK, exhausted: false, capped: false, truncated: false };
+        // ゼロ化の印は有効な未接続本文の後ろに回す（一覧の枠を食い尽くさない）。
+        const pendingZeroed = [];
         const result = {
             positive: [], negative: [], unconnected: [], unattributed: [],
             models: [], loras: [], grid: [], facts: [],
@@ -2350,10 +2387,12 @@
                             if (entry.zeroed || portZeroed) {
                                 // ゼロ化された条件付けは有効なプロンプトではない。
                                 // 消さずに、ゼロ化されたことが分かる形で残す。
-                                if (!addUniqueBounded(result.unconnected, resultSeen.unconnected, {
+                                // ゼロ化の印は有効な本文より後ろに回す。一覧の枠を
+                                // 食い尽くして後続の未接続プロンプトを落とさない。
+                                pendingZeroed.push({
                                     label: `${entry.label} (ConditioningZeroOut)`,
                                     text: entry.text,
-                                }, budget)) break;
+                                });
                                 continue;
                             }
                             if (!addUniqueBounded(destination, destinationSeen, entry, budget)) break;
@@ -2544,7 +2583,8 @@
             // 未接続のエンコーダがテンプレートを指している場合は、本文の代わりに
             // テンプレートを帰属不明へ回す。
             for (const template of templates) {
-                if (!addUniqueBounded(result.unattributed, resultSeen.unattributed, template, budget)) break;
+                // 満杯でも収集は止めない（後続の孤立エンコーダを落とさない）。
+                addUniqueBounded(result.unattributed, resultSeen.unattributed, template, budget);
             }
             if (text) {
                 unconnectedCandidates.push({ node, text, notes, consumed: consumed || new Set(), directOrigins });
@@ -2765,10 +2805,14 @@
         for (const candidate of unconnectedCandidates) {
             const id = String(candidate.node.id);
             if (!displayedIds.has(id)) continue;
-            if (!addUniqueBounded(result.unconnected, resultSeen.unconnected, {
+            // 満杯でも走査は続ける（以降の候補の判定・救済を止めない）。
+            addUniqueBounded(result.unconnected, resultSeen.unconnected, {
                 label: candidate.node.title + noteSuffix(candidate.notes),
                 text: candidate.text,
-            }, budget)) break;
+            }, budget);
+        }
+        for (const item of pendingZeroed) {
+            addUniqueBounded(result.unconnected, resultSeen.unconnected, item, budget);
         }
         // 生成アンカーが無い後処理グラフは、意味のある事実だけを抽出する。
         if (!hasGenerationAnchor) {
