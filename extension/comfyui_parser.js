@@ -24,8 +24,8 @@
     const MERGE_ID_COST_CHARS = 64;
     // 件数上限に当たったときだけ作る、完全一致判定用の一覧索引。
     const CAP_INDEX = new WeakMap();
-    // 満杯時の完全一致比較 1 回あたりに計上する上限文字数。
-    const COMPARE_COST_CHARS = 2048;
+    // 満杯時の候補絞り込みキーに使う標本の文字数（前後それぞれ）。
+    const CAP_SAMPLE_CHARS = 32;
     const MAX_GRAPH_LINKS = 20000;
     const MAX_SUMMARY_ITEMS = 200;
     const MAX_SUMMARY_OUTPUTS = 100;
@@ -661,30 +661,17 @@
     }
 
     /**
-     * 一覧が満杯のときの候補絞り込みに使う軽い代理キー。本文全体を連結すると
-     * 大きな本文で費用が跳ね上がるため、ラベル・長さ・前後の断片だけを見る。
-     * 一致した候補は必ず本文まで完全一致で確認する（衝突しても取りこぼさない）。
+     * 一覧が満杯のときの候補絞り込みキー。ラベル・種別・本文長・先頭/末尾の
+     * 標本だけで作り、本文全体の連結やハッシュはしない（費用は定数）。一致した
+     * 候補は実長を計上したうえで本文まで完全一致で確認する（衝突しても取りこぼさない）。
      * @param {{label: string, text: string, zeroed?: boolean}} item
      * @returns {string}
      */
     function capKeyOf(item) {
         const text = String(item.text == null ? '' : item.text);
-        // 本文のハッシュで候補を 1 件程度に絞る（衝突しても完全一致で確認する）。
-        return `${item.label}\0${item.zeroed === true ? 1 : 0}\0${textHash(text)}`;
-    }
-
-    /**
-     * 文字列のハッシュ（FNV-1a）。本文長に比例するが、確保は発生しない。
-     * @param {string} text
-     * @returns {number}
-     */
-    function textHash(text) {
-        let hash = 2166136261;
-        for (let index = 0; index < text.length; index += 1) {
-            hash ^= text.charCodeAt(index);
-            hash = Math.imul(hash, 16777619);
-        }
-        return hash >>> 0;
+        const head = text.slice(0, CAP_SAMPLE_CHARS);
+        const tail = text.length > CAP_SAMPLE_CHARS * 2 ? text.slice(-CAP_SAMPLE_CHARS) : '';
+        return `${item.label}\0${item.zeroed === true ? 1 : 0}\0${text.length}\0${head}\0${tail}`;
     }
 
     function addUniqueBounded(items, seen, item, budget) {
@@ -699,10 +686,17 @@
             // 完全一致の確認は本文長に比例するので、比較の費用も計上する。
             // 予算が尽きたら確認を打ち切り、打ち切りを limited に反映する
             // （黙って重複扱いにして欠落を隠さない）。
-            const candidates = capIndexFor(items).get(capKeyOf(item));
+            const candidates = capIndexFor(items, budget).get(capKeyOf(item));
             let confirmed = false;
             for (const existing of candidates || []) {
-                if (!chargeCopyWork(budget, Math.min(String(item.text || '').length, COMPARE_COST_CHARS) + MERGE_ID_COST_CHARS)) {
+                // 完全一致の確認は実長に比例するので、実長で計上する。予算が
+                // 尽きたら確認を打ち切って limited に反映する（黙って重複扱いに
+                // もせず、計上せずに作業を続けもしない）。
+                const compared = Math.min(
+                    String(item.text == null ? '' : item.text).length,
+                    String(existing.text == null ? '' : existing.text).length,
+                ) + MERGE_ID_COST_CHARS;
+                if (!chargeCopyWork(budget, compared)) {
                     budget.exhausted = true;
                     return false;
                 }
@@ -744,10 +738,12 @@
      * @param {Array} items
      * @returns {Map<string, Array>}
      */
-    function capIndexFor(items) {
+    function capIndexFor(items, budget) {
         let index = CAP_INDEX.get(items);
         if (index) return index;
         index = new Map();
+        // 索引の構築費用（標本のみ）を一覧ごとに 1 回計上する。
+        if (budget) chargeCopyWork(budget, items.length * CAP_SAMPLE_CHARS * 2);
         for (const item of items) {
             const key = capKeyOf(item);
             if (!index.has(key)) index.set(key, []);
@@ -1866,6 +1862,8 @@
                         if (!chargeCopyWork(budget, size + overhead)) {
                             // 予算が足りない場合は部品列挙へ落とす（マージしない）。
                             // テンプレート本文と注記は部品列挙側でも落とさない。
+                            // 保持する項目には欠落として注記する。
+                            markCut();
                             partsMode = true;
                             for (const template of nested.templates || []) addTemplate(template);
                             partEntries.push({
@@ -1889,14 +1887,21 @@
                     }
                     // 併合・複製の量も作業量として計上する（大きな部品を多数の
                     // 親が共有する構成で、実作業量と limited の申告を一致させる）。
+                    // 併合・複製の費用を計上し、予算が尽きたら大きな複製を続けない
+                    // （ゼロ化・有効本文の振り分けは後段で行う）。
                     const nestedVisitedIds = nested.visitedIds;
-                    if (nestedVisitedIds && nestedVisitedIds.size > 0) {
-                        chargeCopyWork(budget, nestedVisitedIds.size * MERGE_ID_COST_CHARS);
+                    if (nestedVisitedIds && nestedVisitedIds.size > 0 &&
+                        !chargeCopyWork(budget, nestedVisitedIds.size * MERGE_ID_COST_CHARS)) {
+                        markCut();
+                    } else if (nestedVisitedIds) {
                         for (const nestedId of nestedVisitedIds) subtreeVisited.add(nestedId);
                     }
                     for (const nestedId of nested.promptNodeIds) promptNodeIds.add(nestedId);
                     for (const template of nested.templates) {
-                        chargeCopyWork(budget, String(template.text || '').length);
+                        if (!chargeCopyWork(budget, String(template.text || '').length)) {
+                            markCut();
+                            break;
+                        }
                         addTemplate(template);
                     }
                     // テンプレートが部品に混ざった場合は注記として残す。
@@ -1985,11 +1990,28 @@
                             emitted.push(item);
                         }
                     }
-                    // ゼロ化一覧があふれる場合も欠落として扱う（列挙前に判定する）。
-                    const zeroedPending = emitted.filter(item => item.zeroed === true).length;
-                    const zeroedCapacity = MAX_SUMMARY_ITEMS - zeroedFound.length;
-                    const cutNotes = (cut || zeroedPending > zeroedCapacity) ? ['incomplete'] : [];
+                    // 実際に落ちる項目があるかだけを見る（重複は欠落ではない）。
+                    const losesItems = (bucketSeen, bucketLength, items) => {
+                        if (items.length === 0) return false;
+                        let used = bucketLength;
+                        const fresh = new Set();
+                        for (const item of items) {
+                            const token = `${item.label}\0${item.text}\0${item.zeroed === true ? 1 : 0}`;
+                            if (bucketSeen.has(token) || fresh.has(token)) continue;
+                            if (used >= MAX_SUMMARY_ITEMS) return true;
+                            fresh.add(token);
+                            used += 1;
+                        }
+                        return false;
+                    };
+                    const zeroedItems = emitted.filter(item => item.zeroed === true);
+                    const keptItems = emitted.filter(item => item.zeroed !== true);
+                    const lost = losesItems(zeroedSeen, zeroedFound.length, zeroedItems) ||
+                        losesItems(foundSeen, found.length, keptItems);
+                    const cutNotes = (cut || lost) ? ['incomplete'] : [];
                     for (const item of emitted) {
+                        // 両方の入れ物が満杯なら、それ以上は積まない（走査は続く）。
+                        if (found.length >= MAX_SUMMARY_ITEMS && zeroedFound.length >= MAX_SUMMARY_ITEMS) break;
                         const next = cutNotes.length > 0
                             ? { ...item, label: composeLabel(item.label, cutNotes) }
                             : item;

@@ -1530,8 +1530,10 @@ test('a budget fallback for a cached part keeps the template note', () => {
     const result = summarize({ prompt });
     assert.equal(result.limited, true);
     // 予算切れで連結できない部品は部品列挙に落ち、テンプレートの注記も残る。
+    // 予算切れでは大きな複製（テンプレート本文の転記）を続けないため、帰属不明側は
+    // 空になりうる。保持した項目には template 注記が残る。
     assert.ok(labels(result.positive).some(label => /parts/.test(label)), labels(result.positive).join(','));
-    assert.ok(result.unattributed.length > 0);
+    assert.ok(labels(result.positive).some(label => /template/.test(label)), labels(result.positive).join(','));
 });
 
 /* --------------- ゼロ化の洪水（全経路）と満杯時の完全一致判定 */
@@ -1564,9 +1566,10 @@ function zeroedFloodRoute(route, count) {
         prompt.wrap.inputs.conditioning_2 = ['own', 0];
         prompt.k = { class_type: 'KSampler', inputs: { seed: 1, positive: ['wrap', 0] } };
     } else {
-        // ポートリテラル経路: リンクの無いノードの positive リテラルを拾う。
+        // ポートリテラル経路: 検証済みの出力スロット（0=positive）を持つノードの
+        // positive リテラルを、ゼロ化された枝から拾う。
         for (let index = 0; index < count; index += 1) {
-            prompt[`lit${index}`] = { class_type: 'MysteryLiteral', inputs: { positive: `ml${index}` } };
+            prompt[`lit${index}`] = { class_type: 'ControlNetApplyAdvanced', inputs: { positive: `ml${index}` } };
             prompt[`lz${index}`] = { class_type: 'ConditioningZeroOut', inputs: { conditioning: [`lit${index}`, 0] } };
             prompt.relay.inputs[`m${index}`] = [`lz${index}`, 0];
         }
@@ -1615,7 +1618,7 @@ test('a part cut by the zeroed list is marked incomplete and not reused', () => 
     const result = summarize({ prompt });
     const all = labels(result.positive);
     assert.ok(all.length > 0, 'a partial prompt is still shown');
-    assert.ok(all.every(label => /incomplete/.test(label)), all.join(' | '));
+    assert.ok(all.every(label => /\(incomplete, parts\)$/.test(label)), all.join(' | '));
     assert.ok(texts(result.positive).some(text => /body/.test(text)));
     assert.ok(texts(result.positive).some(text => /second own/.test(text)));
 });
@@ -1716,4 +1719,49 @@ test('a node-capped walk still processes the negative port', () => {
     assert.equal(result.limited, true);
     // ノード上限は走査範囲の打ち切り。作業量の枯渇として扱うと negative が消える。
     assert.deepEqual(texts(result.negative), ['negative text']);
+});
+
+/* ------------------ 部品列挙の欠落注記は実際の欠落に合わせる */
+
+function partsListing(entriesSpec) {
+    const prompt = {
+        relay: { class_type: 'MysteryRelay', inputs: {} },
+        top: { class_type: 'ConditioningCombine', inputs: { conditioning_1: ['relay', 0] } },
+        k: { class_type: 'KSampler', inputs: { seed: 1, positive: ['top', 0] } },
+        s: { class_type: 'SaveImage', inputs: { images: ['k', 0] } },
+    };
+    for (const { tag, text, zeroed } of entriesSpec) {
+        const id = `${tag}${text}`;
+        prompt[id] = { class_type: 'CLIPTextEncode', inputs: { text } };
+        if (zeroed) {
+            prompt[`z${tag}${text}`] = { class_type: 'ConditioningZeroOut', inputs: { conditioning: [id, 0] } };
+            prompt.relay.inputs[`in${tag}${text}`] = [`z${tag}${text}`, 0];
+        } else {
+            prompt.relay.inputs[`in${tag}${text}`] = [id, 0];
+        }
+    }
+    return { prompt };
+}
+
+test('a parts listing with duplicate zeroed entries does not claim a loss', () => {
+    const spec = [];
+    // ゼロ化は 250 件ぶん並べるが、実体は 150 種（残りは重複）。
+    for (let index = 0; index < 150; index += 1) spec.push({ tag: 'a', text: `z${index}`, zeroed: true });
+    for (let index = 0; index < 100; index += 1) spec.push({ tag: 'b', text: `z${index}`, zeroed: true });
+    spec.push({ tag: 'c', text: 'body', zeroed: false });
+    const result = summarize(partsListing(spec));
+    const all = labels(result.positive);
+    assert.ok(all.length > 0);
+    // 重複は欠落ではないので (incomplete) を付けない。
+    assert.ok(all.every(label => /\(parts\)$/.test(label)), all.join(' | '));
+});
+
+test('a parts listing that loses effective bodies is marked incomplete', () => {
+    const spec = [];
+    for (let index = 0; index < 250; index += 1) spec.push({ tag: 'a', text: `body${index}`, zeroed: false });
+    const result = summarize(partsListing(spec));
+    const all = labels(result.positive);
+    assert.ok(all.length > 0);
+    // 有効本文が件数上限を超えて落ちるので欠落を伝える。
+    assert.ok(all.every(label => /\(incomplete, parts\)$/.test(label)), all.join(' | '));
 });
