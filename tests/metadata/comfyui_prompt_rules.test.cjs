@@ -1530,8 +1530,9 @@ test('a budget fallback for a cached part keeps the template note', () => {
     const result = summarize({ prompt });
     assert.equal(result.limited, true);
     // 予算切れで連結できない部品は部品列挙に落ち、テンプレートの注記も残る。
-    // 予算切れでは大きな複製（テンプレート本文の転記）を続けないため、帰属不明側は
-    // 空になりうる。保持した項目には template 注記が残る。
+    // 予算切れでは大きな複製（テンプレート本文の転記）を続けないため、帰属不明側へ
+    // 載せないのが意図した挙動。保持した項目には template 注記が残る。
+    assert.equal(result.unattributed.length, 0);
     assert.ok(labels(result.positive).some(label => /parts/.test(label)), labels(result.positive).join(','));
     assert.ok(labels(result.positive).some(label => /template/.test(label)), labels(result.positive).join(','));
 });
@@ -1591,6 +1592,14 @@ test('a zeroed flood keeps the effective prompt on every route', () => {
         // 同じグラフを順序違い（通常本文を先に積む）でも同じ結果になる。
         const small = summarize(zeroedFloodRoute(route, 3));
         assert.ok(texts(small.positive).some(text => /normal positive/.test(text)), `${route}: small`);
+        if (route === 'literal') {
+            // ポートリテラル抽出が空になると（ml が読まれないと）ここで落ちる。
+            assert.ok(
+                texts(small.unconnected).includes('ml0'),
+                `literal: ${JSON.stringify(texts(small.unconnected))}`,
+            );
+            assert.ok(labels(small.unconnected).includes('ControlNetApplyAdvanced (ConditioningZeroOut)'));
+        }
     }
 });
 
@@ -1744,24 +1753,117 @@ function partsListing(entriesSpec) {
 }
 
 test('a parts listing with duplicate zeroed entries does not claim a loss', () => {
-    const spec = [];
-    // ゼロ化は 250 件ぶん並べるが、実体は 150 種（残りは重複）。
-    for (let index = 0; index < 150; index += 1) spec.push({ tag: 'a', text: `z${index}`, zeroed: true });
-    for (let index = 0; index < 100; index += 1) spec.push({ tag: 'b', text: `z${index}`, zeroed: true });
-    spec.push({ tag: 'c', text: 'body', zeroed: false });
-    const result = summarize(partsListing(spec));
+    // 同じ部品を 2 つの入力に持ち、もう 1 つを未解決にする。合算の生件数は 300 だが
+    // 実体は 150 種なので欠落ではない。
+    const prompt = {
+        relay: { class_type: 'MysteryRelay', inputs: {} },
+        part: { class_type: 'ConditioningCombine', inputs: { conditioning_1: ['inner', 0] } },
+        inner: { class_type: 'ConditioningCombine', inputs: { conditioning_1: ['zenc', 0] } },
+        zenc: { class_type: 'CLIPTextEncode', inputs: { text: 'body text' } },
+        broken: { class_type: 'ConditioningCombine', inputs: { conditioning_1: ['relay', 0] } },
+        k: { class_type: 'KSampler', inputs: { seed: 1, positive: ['broken', 0] } },
+        s: { class_type: 'SaveImage', inputs: { images: ['k', 0] } },
+    };
+    for (let index = 0; index < 150; index += 1) {
+        prompt[`e${index}`] = { class_type: 'CLIPTextEncode', inputs: { text: `same${index}` } };
+        prompt[`z${index}`] = { class_type: 'ConditioningZeroOut', inputs: { conditioning: [`e${index}`, 0] } };
+        prompt.inner.inputs[`extra${index}`] = [`z${index}`, 0];
+        prompt.inner.inputs.conditioning_1 = ['zenc', 0];
+    }
+    // 同じ part を 2 つの入力に置き、3 つ目を未解決にする。
+    prompt.relay.inputs.a = ['part', 0];
+    prompt.relay.inputs.b = ['part', 0];
+    prompt.relay.inputs.c = ['missingNode', 0];
+    const result = summarize({ prompt });
     const all = labels(result.positive);
     assert.ok(all.length > 0);
     // 重複は欠落ではないので (incomplete) を付けない。
     assert.ok(all.every(label => /\(parts\)$/.test(label)), all.join(' | '));
+    assert.equal(result.limited, false);
 });
 
 test('a parts listing that loses effective bodies is marked incomplete', () => {
-    const spec = [];
-    for (let index = 0; index < 250; index += 1) spec.push({ tag: 'a', text: `body${index}`, zeroed: false });
-    const result = summarize(partsListing(spec));
+    // 相異なる有効本文を 2 組（合算 300 > 200）並べる。
+    const prompt = {
+        relay: { class_type: 'MysteryRelay', inputs: {} },
+        broken: { class_type: 'ConditioningCombine', inputs: { conditioning_1: ['relay', 0] } },
+        k: { class_type: 'KSampler', inputs: { seed: 1, positive: ['broken', 0] } },
+        s: { class_type: 'SaveImage', inputs: { images: ['k', 0] } },
+    };
+    let slot = 0;
+    for (let group = 0; group < 2; group += 1) {
+        for (let index = 0; index < 150; index += 1) {
+            prompt[`b${group}_${index}`] = { class_type: 'CLIPTextEncode', inputs: { text: `body${group}_${index}` } };
+            prompt.relay.inputs[`in${slot}`] = [`b${group}_${index}`, 0];
+            slot += 1;
+        }
+    }
+    const result = summarize({ prompt });
     const all = labels(result.positive);
     assert.ok(all.length > 0);
-    // 有効本文が件数上限を超えて落ちるので欠落を伝える。
     assert.ok(all.every(label => /\(incomplete, parts\)$/.test(label)), all.join(' | '));
+});
+
+/* ---------- 共有部品の visitedIds 併合が予算に効いていること ---------- */
+
+test('merging visited ids of a shared part is charged to the budget', () => {
+    // 本文はごく短いが訪問済み id が多い共有部品を 16 親が使う。併合の計上が
+    // 無いと limited が立たない規模に調整している。
+    const prompt = {};
+    for (let index = 0; index < 5000; index += 1) {
+        prompt[`e${index}`] = { class_type: 'CLIPTextEncode', inputs: { text: 'x' } };
+    }
+    prompt.shared = { class_type: 'CLIPTextEncode', inputs: {} };
+    for (let index = 0; index < 5000; index += 1) prompt.shared.inputs[`f${index}`] = [`e${index}`, 0];
+    prompt.part = { class_type: 'ConditioningCombine', inputs: { conditioning_1: ['shared', 0], conditioning_2: ['shared', 0] } };
+    const parents = [];
+    for (let index = 0; index < 16; index += 1) {
+        prompt[`o${index}`] = { class_type: 'CLIPTextEncode', inputs: { text: `own${index}` } };
+        prompt[`p${index}`] = { class_type: 'ConditioningCombine', inputs: { conditioning_1: ['part', 0], conditioning_2: [`o${index}`, 0] } };
+        parents.push(`p${index}`);
+    }
+    let level = parents;
+    let round = 0;
+    while (level.length > 1) {
+        const next = [];
+        for (let index = 0; index < level.length; index += 2) {
+            const id = `x${round}_${index}`;
+            prompt[id] = { class_type: 'ConditioningCombine', inputs: { conditioning_1: [level[index], 0], conditioning_2: [level[index + 1], 0] } };
+            next.push(id);
+        }
+        level = next;
+        round += 1;
+    }
+    prompt.k = { class_type: 'KSampler', inputs: { seed: 1, positive: [level[0], 0] } };
+    prompt.s = { class_type: 'SaveImage', inputs: { images: ['k', 0] } };
+    const result = summarize({ prompt });
+    // 併合の計上が外れると（`.length` 参照でも）ここが false になる。
+    assert.equal(result.limited, true);
+    assert.ok(result.positive.length > 0);
+});
+
+test('filling both buckets and dropping more items is reported as a loss', () => {
+    // 有効 200 件＋ゼロ化 200 件で両方の入れ物をちょうど満たし、さらに新規を並べる。
+    const prompt = {
+        relay: { class_type: 'MysteryRelay', inputs: {} },
+        broken: { class_type: 'ConditioningCombine', inputs: { conditioning_1: ['relay', 0] } },
+        k: { class_type: 'KSampler', inputs: { seed: 1, positive: ['broken', 0] } },
+        s: { class_type: 'SaveImage', inputs: { images: ['k', 0] } },
+    };
+    for (let index = 0; index < 200; index += 1) {
+        prompt[`b${index}`] = { class_type: 'CLIPTextEncode', inputs: { text: `body${index}` } };
+        prompt.relay.inputs[`b${index}`] = [`b${index}`, 0];
+        prompt[`e${index}`] = { class_type: 'CLIPTextEncode', inputs: { text: `zeroed${index}` } };
+        prompt[`z${index}`] = { class_type: 'ConditioningZeroOut', inputs: { conditioning: [`e${index}`, 0] } };
+        prompt.relay.inputs[`z${index}`] = [`z${index}`, 0];
+    }
+    prompt.extraBody = { class_type: 'CLIPTextEncode', inputs: { text: 'extra body' } };
+    prompt.relay.inputs.extraBody = ['extraBody', 0];
+    prompt.extraZero = { class_type: 'CLIPTextEncode', inputs: { text: 'extra zeroed' } };
+    prompt.extraZeroOut = { class_type: 'ConditioningZeroOut', inputs: { conditioning: ['extraZero', 0] } };
+    prompt.relay.inputs.extraZero = ['extraZeroOut', 0];
+    const result = summarize({ prompt });
+    assert.equal(result.limited, true);
+    // 入れ物が両方満杯で積めなかった項目は欠落として伝える。
+    assert.ok(labels(result.positive).every(label => /incomplete/.test(label)), labels(result.positive).slice(0, 3).join(' | '));
 });
