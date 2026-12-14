@@ -22,6 +22,8 @@
     const COPIED_CHARS_PER_WORK = 256;
     // 走査結果の併合（訪問済みノード id の複製）1 件あたりの換算文字数。
     const MERGE_ID_COST_CHARS = 64;
+    // 件数上限に当たったときだけ作る、完全一致判定用の一覧索引。
+    const CAP_INDEX = new WeakMap();
     const MAX_GRAPH_LINKS = 20000;
     const MAX_SUMMARY_ITEMS = 200;
     const MAX_SUMMARY_OUTPUTS = 100;
@@ -657,9 +659,9 @@
     }
 
     /**
-     * 一覧が満杯のときの重複判定に使う軽い代理キー。本文全体を連結すると
-     * 大きな本文で費用が跳ね上がるため、ラベル・長さ・前後の断片だけを見る
-     * （取りこぼした重複は「満杯」として扱うので安全側）。
+     * 一覧が満杯のときの候補絞り込みに使う軽い代理キー。本文全体を連結すると
+     * 大きな本文で費用が跳ね上がるため、ラベル・長さ・前後の断片だけを見る。
+     * 一致した候補は必ず本文まで完全一致で確認する（衝突しても取りこぼさない）。
      * @param {{label: string, text: string, zeroed?: boolean}} item
      * @returns {string}
      */
@@ -677,8 +679,10 @@
         // 何百もの親が繰り返すグラフでは、この順序で数倍の差が出る）。
         if (items.length >= MAX_SUMMARY_ITEMS) {
             // 満杯でも「既にある項目」を足そうとしただけなら欠落ではない。
-            // 軽い代理キーで重複を判定してから上限イベントを立てる。
-            if (seen.has(capKeyOf(item))) return true;
+            // 代理キーは候補の絞り込みにだけ使い、一致したら本文まで完全一致で
+            // 確認する（代理キーの衝突で欠落を隠さない）。
+            const candidates = capIndexFor(items).get(capKeyOf(item));
+            if (candidates && candidates.some(existing => sameItem(existing, item))) return true;
             budget.capped = true;
             return false;
         }
@@ -687,9 +691,41 @@
         const token = `${item.label}\0${item.text}\0${item.zeroed === true ? 1 : 0}`;
         if (seen.has(token)) return true;
         seen.add(token);
-        seen.add(capKeyOf(item));
         items.push(item);
+        // 満杯判定用の索引は、必要になったときだけ作る（大きな本文での
+        // 費用を通常経路に持ち込まない）。
+        const index = CAP_INDEX.get(items);
+        if (index) {
+            const key = capKeyOf(item);
+            if (!index.has(key)) index.set(key, []);
+            index.get(key).push(item);
+        }
         return true;
+    }
+
+    /** 2 つの項目が同じ表示項目か（完全一致）。 */
+    function sameItem(left, right) {
+        return String(left.label) === String(right.label) &&
+            String(left.text) === String(right.text) &&
+            (left.zeroed === true) === (right.zeroed === true);
+    }
+
+    /**
+     * 満杯判定用の索引（一覧ごと）。件数上限に当たったときだけ作る。
+     * @param {Array} items
+     * @returns {Map<string, Array>}
+     */
+    function capIndexFor(items) {
+        let index = CAP_INDEX.get(items);
+        if (index) return index;
+        index = new Map();
+        for (const item of items) {
+            const key = capKeyOf(item);
+            if (!index.has(key)) index.set(key, []);
+            index.get(key).push(item);
+        }
+        CAP_INDEX.set(items, index);
+        return index;
     }
 
     function ancestors(graph, startId, budget) {
@@ -1631,6 +1667,15 @@
         // 再利用しない）。
         const markCut = () => { cut = true; unsafeCut = true; };
         const addFound = item => {
+            // ゼロ化された条件付けは有効なプロンプトではない。どの経路（担体・
+            // 部品列挙・連結結果・ポートリテラル）でも有効な本文の後ろに回し、
+            // 件数上限で有効な本文を押し出さない。
+            if (item.zeroed === true) {
+                const ok = addUniqueBounded(zeroedFound, zeroedSeen, item, budget);
+                if (!ok) markCut();
+                // found の上限とは無関係なので、呼び出し側の走査は続ける。
+                return true;
+            }
             const ok = addUniqueBounded(found, foundSeen, item, budget);
             if (!ok) markCut();
             return ok;
@@ -1686,11 +1731,7 @@
                 const entry = { label: node.title + noteSuffix(notes), text };
                 // ConditioningZeroOut discards the conditioning it receives:
                 // the text stays visible, but not as an effective prompt.
-                if (current.zeroed) {
-                    entry.zeroed = true;
-                    addUniqueBounded(zeroedFound, zeroedSeen, entry, budget);
-                    continue;
-                }
+                if (current.zeroed) entry.zeroed = true;
                 if (!addFound(entry)) break;
                 continue;
             }
@@ -1901,7 +1942,10 @@
                     for (const part of partEntries) {
                         for (const entry of part.entries) {
                             const item = {
-                                label: composeLabel(entry.label, ['parts', ...partsNotes, ...(part.notes || [])]),
+                                // 走査が打ち切られていれば、部品列挙でも欠落を伝える。
+                                label: composeLabel(entry.label, [
+                                    'parts', ...partsNotes, ...(part.notes || []), ...(cut ? ['incomplete'] : []),
+                                ]),
                                 text: entry.text,
                             };
                             // 外側がゼロ化されている場合、部品の本文も有効ではない。

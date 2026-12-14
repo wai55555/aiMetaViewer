@@ -1533,3 +1533,73 @@ test('a budget fallback for a cached part keeps the template note', () => {
     assert.ok(labels(result.positive).some(label => /parts/.test(label)), labels(result.positive).join(','));
     assert.ok(result.unattributed.length > 0);
 });
+
+/* --------------- ゼロ化の洪水（全経路）と満杯時の完全一致判定 */
+
+function zeroedFloodRoute(route, count) {
+    const prompt = {
+        relay: { class_type: 'MysteryRelay', inputs: {} },
+        normal: { class_type: 'CLIPTextEncode', inputs: { text: 'normal positive' } },
+        u: { class_type: 'CLIPTextEncode', inputs: { text: 'used' } },
+        s: { class_type: 'SaveImage', inputs: { images: ['k', 0] } },
+    };
+    prompt.relay.inputs.normal = ['normal', 0];
+    for (let index = 0; index < count; index += 1) {
+        prompt[`a${index}`] = { class_type: 'CLIPTextEncode', inputs: { text: `pa${index}` } };
+        prompt[`b${index}`] = { class_type: 'CLIPTextEncode', inputs: { text: `pb${index}` } };
+        prompt[`c${index}`] = { class_type: 'ConditioningCombine', inputs: { conditioning_1: [`a${index}`, 0], conditioning_2: [`b${index}`, 0] } };
+        prompt[`z${index}`] = { class_type: 'ConditioningZeroOut', inputs: { conditioning: [`c${index}`, 0] } };
+        prompt.relay.inputs[`in${index}`] = [`z${index}`, 0];
+    }
+    if (route === 'carrier') {
+        prompt.k = { class_type: 'KSampler', inputs: { seed: 1, positive: ['relay', 0] } };
+    } else if (route === 'parts') {
+        prompt.broken = { class_type: 'ConditioningCombine', inputs: { conditioning_1: ['relay', 0] } };
+        prompt.k = { class_type: 'KSampler', inputs: { seed: 1, positive: ['broken', 0] } };
+    } else {
+        prompt.wrap = { class_type: 'ConditioningCombine', inputs: {} };
+        prompt.enc = { class_type: 'CLIPTextEncode', inputs: { text: ['relay', 0] } };
+        prompt.own = { class_type: 'CLIPTextEncode', inputs: { text: 'own text' } };
+        prompt.wrap.inputs.conditioning_1 = ['enc', 0];
+        prompt.wrap.inputs.conditioning_2 = ['own', 0];
+        prompt.k = { class_type: 'KSampler', inputs: { seed: 1, positive: ['wrap', 0] } };
+    }
+    return { prompt };
+}
+
+test('a zeroed flood keeps the effective prompt on every route', () => {
+    for (const route of ['carrier', 'parts', 'joined']) {
+        const flooded = summarize(zeroedFloodRoute(route, 205));
+        assert.ok(
+            texts(flooded.positive).some(text => /normal positive/.test(text)),
+            `${route}: positive=${JSON.stringify(texts(flooded.positive).slice(0, 3))}`,
+        );
+        // ゼロ化の印は未接続側に残り、上限は 200 件のまま。
+        assert.equal(flooded.unconnected.length, 200, `${route}: unconnected`);
+        assert.equal(flooded.limited, true, `${route}: limited`);
+        // 同じグラフを順序違い（通常本文を先に積む）でも同じ結果になる。
+        const small = summarize(zeroedFloodRoute(route, 3));
+        assert.ok(texts(small.positive).some(text => /normal positive/.test(text)), `${route}: small`);
+    }
+});
+
+test('a part cut by the zeroed list is marked incomplete and not reused', () => {
+    const prompt = {
+        relay: { class_type: 'MysteryRelay', inputs: {} },
+        normal: { class_type: 'CLIPTextEncode', inputs: { text: 'body' } },
+        own: { class_type: 'CLIPTextEncode', inputs: { text: 'own text' } },
+        k: { class_type: 'KSampler', inputs: { seed: 1, positive: ['top', 0] } },
+        s: { class_type: 'SaveImage', inputs: { images: ['k', 0] } },
+        top: { class_type: 'ConditioningCombine', inputs: { conditioning_1: ['relay', 0], conditioning_2: ['own', 0] } },
+    };
+    prompt.relay.inputs.normal = ['normal', 0];
+    for (let index = 0; index < 205; index += 1) {
+        prompt[`e${index}`] = { class_type: 'CLIPTextEncode', inputs: { text: `z${index}` } };
+        prompt[`z${index}`] = { class_type: 'ConditioningZeroOut', inputs: { conditioning: [`e${index}`, 0] } };
+        prompt.relay.inputs[`in${index}`] = [`z${index}`, 0];
+    }
+    const result = summarize({ prompt });
+    assert.ok(texts(result.positive).some(text => /body/.test(text)));
+    assert.match(labels(result.positive)[0], /\(incomplete, parts\)$/, labels(result.positive)[0]);
+});
+
