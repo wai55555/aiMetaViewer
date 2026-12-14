@@ -24,6 +24,8 @@
     const MERGE_ID_COST_CHARS = 64;
     // 件数上限に当たったときだけ作る、完全一致判定用の一覧索引。
     const CAP_INDEX = new WeakMap();
+    // 満杯時の完全一致比較 1 回あたりに計上する上限文字数。
+    const COMPARE_COST_CHARS = 2048;
     const MAX_GRAPH_LINKS = 20000;
     const MAX_SUMMARY_ITEMS = 200;
     const MAX_SUMMARY_OUTPUTS = 100;
@@ -667,9 +669,22 @@
      */
     function capKeyOf(item) {
         const text = String(item.text == null ? '' : item.text);
-        const head = text.length > 24 ? text.slice(0, 24) : text;
-        const tail = text.length > 48 ? text.slice(-24) : '';
-        return `${item.label}\0${text.length}\0${item.zeroed === true ? 1 : 0}\0${head}\0${tail}`;
+        // 本文のハッシュで候補を 1 件程度に絞る（衝突しても完全一致で確認する）。
+        return `${item.label}\0${item.zeroed === true ? 1 : 0}\0${textHash(text)}`;
+    }
+
+    /**
+     * 文字列のハッシュ（FNV-1a）。本文長に比例するが、確保は発生しない。
+     * @param {string} text
+     * @returns {number}
+     */
+    function textHash(text) {
+        let hash = 2166136261;
+        for (let index = 0; index < text.length; index += 1) {
+            hash ^= text.charCodeAt(index);
+            hash = Math.imul(hash, 16777619);
+        }
+        return hash >>> 0;
     }
 
     function addUniqueBounded(items, seen, item, budget) {
@@ -681,8 +696,22 @@
             // 満杯でも「既にある項目」を足そうとしただけなら欠落ではない。
             // 代理キーは候補の絞り込みにだけ使い、一致したら本文まで完全一致で
             // 確認する（代理キーの衝突で欠落を隠さない）。
+            // 完全一致の確認は本文長に比例するので、比較の費用も計上する。
+            // 予算が尽きたら確認を打ち切り、打ち切りを limited に反映する
+            // （黙って重複扱いにして欠落を隠さない）。
             const candidates = capIndexFor(items).get(capKeyOf(item));
-            if (candidates && candidates.some(existing => sameItem(existing, item))) return true;
+            let confirmed = false;
+            for (const existing of candidates || []) {
+                if (!chargeCopyWork(budget, Math.min(String(item.text || '').length, COMPARE_COST_CHARS) + MERGE_ID_COST_CHARS)) {
+                    budget.exhausted = true;
+                    return false;
+                }
+                if (sameItem(existing, item)) {
+                    confirmed = true;
+                    break;
+                }
+            }
+            if (confirmed) return true;
             budget.capped = true;
             return false;
         }
@@ -1860,9 +1889,9 @@
                     }
                     // 併合・複製の量も作業量として計上する（大きな部品を多数の
                     // 親が共有する構成で、実作業量と limited の申告を一致させる）。
-                    const nestedVisitedIds = nested.visitedIds || [];
-                    if (nestedVisitedIds.length > 0) {
-                        chargeCopyWork(budget, nestedVisitedIds.length * MERGE_ID_COST_CHARS);
+                    const nestedVisitedIds = nested.visitedIds;
+                    if (nestedVisitedIds && nestedVisitedIds.size > 0) {
+                        chargeCopyWork(budget, nestedVisitedIds.size * MERGE_ID_COST_CHARS);
                         for (const nestedId of nestedVisitedIds) subtreeVisited.add(nestedId);
                     }
                     for (const nestedId of nested.promptNodeIds) promptNodeIds.add(nestedId);
@@ -1939,19 +1968,32 @@
                 // 部品列挙（未解決入力があった場合と、コピー予算が残っていない
                 // 場合の受け皿）。
                 const emitParts = () => {
+                    // 打ち切りの有無は列挙の途中で決まる（ゼロ化一覧があふれる等）。
+                    // 先に組み立ててから注記を付け、保持した項目のどれにも欠落を
+                    // 伝える（列挙の後半だけ欠けているように見せない）。
+                    const emitted = [];
                     for (const part of partEntries) {
                         for (const entry of part.entries) {
                             const item = {
-                                // 走査が打ち切られていれば、部品列挙でも欠落を伝える。
                                 label: composeLabel(entry.label, [
-                                    'parts', ...partsNotes, ...(part.notes || []), ...(cut ? ['incomplete'] : []),
+                                    'parts', ...partsNotes, ...(part.notes || []),
                                 ]),
                                 text: entry.text,
                             };
                             // 外側がゼロ化されている場合、部品の本文も有効ではない。
                             if (entry.zeroed || zeroed) item.zeroed = true;
-                            if (!addFound(item)) return;
+                            emitted.push(item);
                         }
+                    }
+                    // ゼロ化一覧があふれる場合も欠落として扱う（列挙前に判定する）。
+                    const zeroedPending = emitted.filter(item => item.zeroed === true).length;
+                    const zeroedCapacity = MAX_SUMMARY_ITEMS - zeroedFound.length;
+                    const cutNotes = (cut || zeroedPending > zeroedCapacity) ? ['incomplete'] : [];
+                    for (const item of emitted) {
+                        const next = cutNotes.length > 0
+                            ? { ...item, label: composeLabel(item.label, cutNotes) }
+                            : item;
+                        addFound(next);
                     }
                 };
                 if (partsMode) {
