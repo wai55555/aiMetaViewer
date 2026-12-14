@@ -2021,46 +2021,52 @@
                         }
                     }
                     // 実際に落ちる項目があるかだけを見る（重複は欠落ではない）。
-                    // 予測は安いキーで行い、費用は本文長に比例して計上する
-                    // （予測自体が予算と無関係に増えない）。
-                    const predictLoss = (bucketSeen, bucketLength, items, notes) => {
-                        if (items.length === 0) return false;
-                        const seen = cheapIndexFor(bucketSeen);
-                        const fresh = new Set();
-                        let used = bucketLength;
-                        for (const item of items) {
-                            const label = notes.length > 0 ? composeLabel(item.label, notes) : item.label;
-                            const key = cheapKeyOf({ ...item, label });
-                            if (!chargeCopyWork(budget, Math.min(String(item.text || '').length, 256))) return true;
-                            if (seen.has(key) || fresh.has(key)) continue;
-                            if (used >= MAX_SUMMARY_ITEMS) return true;
-                            fresh.add(key);
-                            used += 1;
+                    // 予測は実追加と同じ完全トークンで行い、安いキーの衝突で欠落を
+                    // 隠さない。費用は本文長に比例して計上し、足りなければ欠落側に倒す。
+                    const buckets = [
+                        { seen: foundSeen, length: found.length, items: emitted.filter(item => item.zeroed !== true) },
+                        { seen: zeroedSeen, length: zeroedFound.length, items: emitted.filter(item => item.zeroed === true) },
+                    ];
+                    const simulate = notes => {
+                        let lost = false;
+                        for (const bucket of buckets) {
+                            const fresh = new Set();
+                            let used = bucket.length;
+                            for (const item of bucket.items) {
+                                if (!chargeCopyWork(budget, String(item.text || '').length + MERGE_ID_COST_CHARS)) {
+                                    lost = true;
+                                    break;
+                                }
+                                const label = notes.length > 0 ? composeLabel(item.label, notes) : item.label;
+                                const token = `${label}\0${item.text}\0${item.zeroed === true ? 1 : 0}`;
+                                if (bucket.seen.has(token) || fresh.has(token)) continue;
+                                if (used >= MAX_SUMMARY_ITEMS) {
+                                    lost = true;
+                                    break;
+                                }
+                                fresh.add(token);
+                                used += 1;
+                            }
+                            if (lost) break;
                         }
-                        return false;
+                        return lost;
                     };
-                    const zeroedItems = emitted.filter(item => item.zeroed === true);
-                    const keptItems = emitted.filter(item => item.zeroed !== true);
-                    const predicts = notes => predictLoss(zeroedSeen, zeroedFound.length, zeroedItems, notes) ||
-                        predictLoss(foundSeen, found.length, keptItems, notes);
-                    let lost = predicts([]);
-                    const cutNotes = (cut || lost) ? ['incomplete'] : [];
-                    if (cutNotes.length > 0 && !lost) {
+                    let lost = simulate([]);
+                    if (cut || lost) {
                         // 注記付きのラベルで実際に足すため、その形でも予測する。
-                        lost = predicts(cutNotes);
+                        lost = simulate(['incomplete']) || lost;
                     }
-                    // 落ちる項目があるなら、満杯で打ち切る場合も欠落として伝える。
-                    if (lost) markCut();
-                    for (let index = 0; index < emitted.length; index += 1) {
-                        // 両方の入れ物が満杯なら、それ以上は積まない（走査は続く）。
-                        // 積めずに残る項目があれば、欠落として親へ伝える。
-                        if (found.length >= MAX_SUMMARY_ITEMS && zeroedFound.length >= MAX_SUMMARY_ITEMS) {
-                            markCut();
-                            break;
-                        }
-                        const item = emitted[index];
-                        const next = cutNotes.length > 0
-                            ? { ...item, label: composeLabel(item.label, cutNotes) }
+                    const finalNotes = (cut || lost) ? ['incomplete'] : [];
+                    if (lost) {
+                        // 件数上限による欠落として limited にも反映する。
+                        budget.capped = true;
+                        markCut();
+                    }
+                    for (const item of emitted) {
+                        // 両方の入れ物が満杯なら、以降は積めない（残りは予測済み）。
+                        if (found.length >= MAX_SUMMARY_ITEMS && zeroedFound.length >= MAX_SUMMARY_ITEMS) break;
+                        const next = finalNotes.length > 0
+                            ? { ...item, label: composeLabel(item.label, finalNotes) }
                             : item;
                         addFound(next);
                     }
