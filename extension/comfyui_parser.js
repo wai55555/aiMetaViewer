@@ -22,10 +22,10 @@
     const COPIED_CHARS_PER_WORK = 256;
     // 走査結果の併合（訪問済みノード id の複製）1 件あたりの換算文字数。
     const MERGE_ID_COST_CHARS = 64;
+    // 部品列挙の欠落予測 1 項目あたりに計上する上限文字数（大きな部品を多数
+    // 並べても予測だけで予算を食い潰さない）。
+    const PREDICT_ITEM_COST_CHARS = 2048;
     // 件数上限に当たったときだけ作る、完全一致判定用の一覧索引。
-    const CAP_INDEX = new WeakMap();
-    // 満杯時の候補絞り込みキーに使う標本の文字数（前後それぞれ）。
-    const CAP_SAMPLE_CHARS = 32;
     const MAX_GRAPH_LINKS = 20000;
     const MAX_SUMMARY_ITEMS = 200;
     const MAX_SUMMARY_OUTPUTS = 100;
@@ -660,60 +660,15 @@
         return true;
     }
 
-    /**
-     * 一覧が満杯のときの候補絞り込みキー。ラベル・種別・本文長・先頭/末尾の
-     * 標本だけで作り、本文全体の連結やハッシュはしない（費用は定数）。一致した
-     * 候補は実長を計上したうえで本文まで完全一致で確認する（衝突しても取りこぼさない）。
-     * @param {{label: string, text: string, zeroed?: boolean}} item
-     * @returns {string}
-     */
-    function capKeyOf(item) {
-        const text = String(item.text == null ? '' : item.text);
-        const head = text.slice(0, CAP_SAMPLE_CHARS);
-        const tail = text.length > CAP_SAMPLE_CHARS * 2 ? text.slice(-CAP_SAMPLE_CHARS) : '';
-        return `${item.label}\0${item.zeroed === true ? 1 : 0}\0${text.length}\0${head}\0${tail}`;
-    }
-
     function addUniqueBounded(items, seen, item, budget) {
         // 件数上限は「その一覧が満杯」の意味だけ。作業量の枯渇とは分け、
-        // 後続のポート・サンプラー・出力の処理は止めない。判定は重複キーの
-        // 組み立てより先に行う（大きな本文で無駄に文字列を作らない。共有部品を
-        // 何百もの親が繰り返すグラフでは、この順序で数倍の差が出る）。
+        // 後続のポート・サンプラー・出力の処理は止めない。
         if (items.length >= MAX_SUMMARY_ITEMS) {
             // 満杯でも「既にある項目」を足そうとしただけなら欠落ではない。
-            // まず完全トークンで既出かを確かめ、候補走査はその後に回す
-            // （予測側で重複と分かっている項目に確認費用を二重に払わない）。
-            const fullToken = `${item.label}\0${item.text}\0${item.zeroed === true ? 1 : 0}`;
-            if (!chargeCopyWork(budget, String(item.text == null ? '' : item.text).length + String(item.label || '').length)) {
-                budget.exhausted = true;
-                return false;
-            }
-            if (seen.has(fullToken)) return true;
-            // 代理キーは候補の絞り込みにだけ使い、一致したら本文まで完全一致で
-            // 確認する（代理キーの衝突で欠落を隠さない）。
-            // 完全一致の確認は本文長に比例するので、比較の費用も計上する。
-            // 予算が尽きたら確認を打ち切り、打ち切りを limited に反映する
-            // （黙って重複扱いにして欠落を隠さない）。
-            const candidates = capIndexFor(items, budget).get(capKeyOf(item));
-            let confirmed = false;
-            for (const existing of candidates || []) {
-                // 完全一致の確認は実長に比例するので、実長で計上する。予算が
-                // 尽きたら確認を打ち切って limited に反映する（黙って重複扱いに
-                // もせず、計上せずに作業を続けもしない）。
-                const compared = Math.min(
-                    String(item.text == null ? '' : item.text).length,
-                    String(existing.text == null ? '' : existing.text).length,
-                ) + MERGE_ID_COST_CHARS;
-                if (!chargeCopyWork(budget, compared)) {
-                    budget.exhausted = true;
-                    return false;
-                }
-                if (sameItem(existing, item)) {
-                    confirmed = true;
-                    break;
-                }
-            }
-            if (confirmed) return true;
+            // 既出かどうかは完全トークンの seen で判定できる（候補走査をしても
+            // 同じ条件になるため、課金だけが増えて結果は変わらない）。
+            const cappedToken = `${item.label}\0${item.text}\0${item.zeroed === true ? 1 : 0}`;
+            if (seen.has(cappedToken)) return true;
             budget.capped = true;
             return false;
         }
@@ -723,43 +678,9 @@
         if (seen.has(token)) return true;
         seen.add(token);
         items.push(item);
-        // 満杯判定用の索引は、必要になったときだけ作る（大きな本文での
-        // 費用を通常経路に持ち込まない）。
-        const index = CAP_INDEX.get(items);
-        if (index) {
-            const key = capKeyOf(item);
-            if (!index.has(key)) index.set(key, []);
-            index.get(key).push(item);
-        }
         return true;
     }
 
-    /** 2 つの項目が同じ表示項目か（完全一致）。 */
-    function sameItem(left, right) {
-        return String(left.label) === String(right.label) &&
-            String(left.text) === String(right.text) &&
-            (left.zeroed === true) === (right.zeroed === true);
-    }
-
-    /**
-     * 満杯判定用の索引（一覧ごと）。件数上限に当たったときだけ作る。
-     * @param {Array} items
-     * @returns {Map<string, Array>}
-     */
-    function capIndexFor(items, budget) {
-        let index = CAP_INDEX.get(items);
-        if (index) return index;
-        index = new Map();
-        // 索引の構築費用（標本のみ）を一覧ごとに 1 回計上する。
-        if (budget) chargeCopyWork(budget, items.length * CAP_SAMPLE_CHARS * 2);
-        for (const item of items) {
-            const key = capKeyOf(item);
-            if (!index.has(key)) index.set(key, []);
-            index.get(key).push(item);
-        }
-        CAP_INDEX.set(items, index);
-        return index;
-    }
 
     function ancestors(graph, startId, budget) {
         const seen = new Set();
@@ -1999,46 +1920,61 @@
                         }
                     }
                     // 実際に落ちる項目があるかだけを見る（重複は欠落ではない）。
-                    // 判定は最終形のラベル（注記を付けた形）だけで 1 回行い、費用も
-                    // 1 回ぶんだけ計上する。素の形と注記付き形の両方を課金しない。
-                    const tentativeNotes = cut ? ['incomplete'] : [];
-                    const dropsWith = notes => {
-                        let lost = false;
+                    // 素の形と注記付き形を 1 回の走査で判定し、課金は 1 項目 1 回に
+                    // 抑える。実際に足すのは判定に使った形（注記付き）と同じ形。
+                    const inspect = () => {
+                        let lostPlain = false;
+                        let lostAnnotated = false;
                         for (const bucket of [
                             { seen: foundSeen, length: found.length, items: emitted.filter(item => item.zeroed !== true) },
                             { seen: zeroedSeen, length: zeroedFound.length, items: emitted.filter(item => item.zeroed === true) },
                         ]) {
-                            const fresh = new Set();
-                            let used = bucket.length;
+                            const freshPlain = new Set();
+                            const freshAnnotated = new Set();
+                            let usedPlain = bucket.length;
+                            let usedAnnotated = bucket.length;
                             for (const item of bucket.items) {
-                                const label = notes.length > 0 ? composeLabel(item.label, notes) : item.label;
-                                const cost = String(item.text == null ? '' : item.text).length + String(label).length + MERGE_ID_COST_CHARS;
+                                const annotated = composeLabel(item.label, ['incomplete']);
+                                const cost = Math.min(
+                                    String(item.text == null ? '' : item.text).length + String(annotated).length + MERGE_ID_COST_CHARS,
+                                    PREDICT_ITEM_COST_CHARS,
+                                );
                                 if (!chargeCopyWork(budget, cost)) {
-                                    lost = true;
+                                    lostPlain = true;
+                                    lostAnnotated = true;
                                     break;
                                 }
-                                const token = `${label}\0${item.text}\0${item.zeroed === true ? 1 : 0}`;
-                                if (bucket.seen.has(token) || fresh.has(token)) continue;
-                                if (used >= MAX_SUMMARY_ITEMS) {
-                                    lost = true;
-                                    break;
+                                const plainToken = `${item.label}\0${item.text}\0${item.zeroed === true ? 1 : 0}`;
+                                const annotatedToken = `${annotated}\0${item.text}\0${item.zeroed === true ? 1 : 0}`;
+                                if (!lostPlain) {
+                                    if (bucket.seen.has(plainToken) || freshPlain.has(plainToken)) {
+                                        // 既出。
+                                    } else if (usedPlain >= MAX_SUMMARY_ITEMS) {
+                                        lostPlain = true;
+                                    } else {
+                                        freshPlain.add(plainToken);
+                                        usedPlain += 1;
+                                    }
                                 }
-                                fresh.add(token);
-                                used += 1;
+                                if (!lostAnnotated) {
+                                    if (bucket.seen.has(annotatedToken) || freshAnnotated.has(annotatedToken)) {
+                                        // 既出。
+                                    } else if (usedAnnotated >= MAX_SUMMARY_ITEMS) {
+                                        lostAnnotated = true;
+                                    } else {
+                                        freshAnnotated.add(annotatedToken);
+                                        usedAnnotated += 1;
+                                    }
+                                }
                             }
-                            if (lost) break;
+                            if (lostPlain && lostAnnotated) break;
                         }
-                        return lost;
+                        return { lostPlain, lostAnnotated };
                     };
-                    // cut が既に真なら注記付き形だけを見る（素の形は判定に寄与しない）。
-                    let lost = dropsWith(tentativeNotes);
-                    if (!cut && lost) {
-                        // 素の形で落ちるなら、実際に足す注記付き形でも落ちるかを見る
-                        // （注記付き形が既出なら欠落ではない）。
-                        lost = dropsWith(['incomplete']);
-                    }
-                    const finalNotes = (cut || lost) ? ['incomplete'] : [];
-                    if (lost) {
+                    const { lostPlain, lostAnnotated } = inspect();
+                    // 実際に足す形（注記付き）で欠落するかどうかで注記を決める。
+                    const finalNotes = (cut || lostAnnotated) ? ['incomplete'] : [];
+                    if (lostPlain || lostAnnotated) {
                         // 件数上限による欠落として limited にも反映する。
                         budget.capped = true;
                         markCut();

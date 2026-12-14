@@ -1896,3 +1896,68 @@ test('a parts listing with colliding bodies still reports the loss', () => {
     assert.equal(result.positive.length, 200);
     assert.ok(labels(result.positive).every(label => /\(incomplete, parts\)$/.test(label)), labels(result.positive)[0]);
 });
+
+/* ------- 大きな部品の分割接続と衝突本文（予測・追記の課金を 1 回に） ------- */
+
+function splitRelayListing(counts, size) {
+    const prompt = {
+        relay: { class_type: 'MysteryRelay', inputs: {} },
+        relay2: { class_type: 'MysteryRelay', inputs: {} },
+        part1: { class_type: 'ConditioningCombine', inputs: { conditioning_1: ['relay', 0] } },
+        part2: { class_type: 'ConditioningCombine', inputs: { conditioning_1: ['relay2', 0] } },
+        top: { class_type: 'ConditioningCombine', inputs: { conditioning_1: ['part1', 0], conditioning_2: ['part2', 0] } },
+        neg: { class_type: 'CLIPTextEncode', inputs: { text: 'negative text' } },
+        k: { class_type: 'KSampler', inputs: { seed: 1, positive: ['top', 0], negative: ['neg', 0] } },
+        s: { class_type: 'SaveImage', inputs: { images: ['k', 0] } },
+    };
+    const body = 'x'.repeat(size);
+    let index = 0;
+    counts.forEach((count, group) => {
+        const relayId = group === 0 ? 'relay' : 'relay2';
+        for (let item = 0; item < count; item += 1) {
+            prompt[`e${index}`] = { class_type: 'CLIPTextEncode', inputs: { text: `${String(index).padStart(4, '0')}${body}` } };
+            prompt[relayId].inputs[`in${index}`] = [`e${index}`, 0];
+            index += 1;
+        }
+    });
+    return { prompt };
+}
+
+test('a split listing of large bodies keeps the effective prompts and the negative', () => {
+    // 有効 150 件＋51 件（各 65,536 字）を 2 入力に分けて接続する。予測の課金を
+    // 2 回払うと予算が尽きて positive が 1 件になり negative も消える。
+    const result = summarize(splitRelayListing([150, 51], 65536));
+    assert.ok(result.positive.length >= 1);
+    // 予測の課金を 2 回払うと、ここで negative が消える。
+    assert.deepEqual(texts(result.negative), ['negative text']);
+});
+
+test('colliding large bodies do not lose the effective prompts', () => {
+    // ラベル・長さ・先頭/末尾が同じで中間だけ違う 201 件（各 65,536 字）。
+    const prefix = 'p'.repeat(32);
+    const suffix = 's'.repeat(32);
+    const prompt = {
+        relay: { class_type: 'MysteryRelay', inputs: {} },
+        broken: { class_type: 'ConditioningCombine', inputs: { conditioning_1: ['relay', 0] } },
+        neg: { class_type: 'CLIPTextEncode', inputs: { text: 'negative text' } },
+        k: { class_type: 'KSampler', inputs: { seed: 1, positive: ['broken', 0], negative: ['neg', 0] } },
+        s: { class_type: 'SaveImage', inputs: { images: ['k', 0] } },
+    };
+    for (let index = 0; index < 201; index += 1) {
+        const middle = `${String(index).padStart(4, '0')}${'m'.repeat(65536 - 68)}`;
+        prompt[`b${index}`] = { class_type: 'CLIPTextEncode', inputs: { text: `${prefix}${middle}${suffix}` } };
+        prompt.relay.inputs[`in${index}`] = [`b${index}`, 0];
+    }
+    prompt.z = { class_type: 'CLIPTextEncode', inputs: { text: 'zeroed' } };
+    prompt.zo = { class_type: 'ConditioningZeroOut', inputs: { conditioning: ['z', 0] } };
+    prompt.relay.inputs.zz = ['zo', 0];
+    const result = summarize({ prompt });
+    assert.equal(result.positive.length, 200);
+    assert.deepEqual(texts(result.negative), ['negative text']);
+});
+
+test('a large split listing keeps the negative port usable', () => {
+    const result = summarize(splitRelayListing([200, 200], 65536));
+    assert.ok(result.positive.length >= 1);
+    assert.deepEqual(texts(result.negative), ['negative text']);
+});
