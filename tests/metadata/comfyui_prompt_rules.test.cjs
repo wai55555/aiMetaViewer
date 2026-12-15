@@ -1359,5 +1359,863 @@ test('a duplicate template at the item cap does not hide later unconnected text'
     const result = summarize({ prompt });
     assert.equal(result.unattributed.length, 200);
     assert.deepEqual(texts(result.unconnected), ['lonely prompt']);
+    // 上限ちょうどで後から来たのは重複だけなので、欠落は無く limited は立たない。
+    assert.equal(result.limited, false);
+});
+
+/* --------------- ゼロ化の洪水と未接続収集（順序依存・表示枠の奪い合い） */
+
+function zeroedFlood(count, extraInputs = {}) {
+    const prompt = {
+        relay: { class_type: 'MysteryRelay', inputs: {} },
+        u: { class_type: 'CLIPTextEncode', inputs: { text: 'used' } },
+    };
+    // LIFO の走査で通常の本文が最後に処理されるよう、先に入力として並べる。
+    prompt.normal = { class_type: 'CLIPTextEncode', inputs: { text: 'normal positive' } };
+    prompt.relay.inputs.normal = ['normal', 0];
+    for (let index = 0; index < count; index += 1) {
+        prompt[`e${index}`] = { class_type: 'CLIPTextEncode', inputs: { text: `zeroed${index}` } };
+        prompt[`z${index}`] = { class_type: 'ConditioningZeroOut', inputs: { conditioning: [`e${index}`, 0] } };
+        prompt.relay.inputs[`in${index}`] = [`z${index}`, 0];
+    }
+    for (const [key, value] of Object.entries(extraInputs)) prompt.relay.inputs[key] = value;
+    prompt.k = { class_type: 'KSampler', inputs: { seed: 1, positive: ['relay', 0] } };
+    prompt.s = { class_type: 'SaveImage', inputs: { images: ['k', 0] } };
+    return { prompt };
+}
+
+test('a zeroed flood does not drop the effective prompt that follows it', () => {
+    for (const count of [3, 199, 205]) {
+        const result = summarize(zeroedFlood(count));
+        assert.deepEqual(texts(result.positive), ['normal positive'], `count=${count}`);
+    }
+});
+
+test('a zeroed flood does not hide later unconnected prompts', () => {
+    const graph = zeroedFlood(205);
+    graph.prompt.orphan = { class_type: 'CLIPTextEncode', inputs: { text: 'orphan prompt' } };
+    const result = summarize(graph);
+    assert.deepEqual(texts(result.positive), ['normal positive']);
+    // ゼロ化の印は有効な本文の後ろに回り、孤立プロンプトが消えない。
+    assert.ok(texts(result.unconnected).includes('orphan prompt'));
+    assert.equal(result.unconnected.length, 200);
+});
+
+test('a full unattributed list does not stop unconnected collection', () => {
+    const prompt = {};
+    for (let index = 0; index < 205; index += 1) {
+        prompt[`t${index}`] = { class_type: 'DPRandomGenerator', inputs: { text: `{t${index}}` } };
+    }
+    prompt.tpl2 = { class_type: 'DPRandomGenerator', inputs: { text: '{extra}' } };
+    prompt.encTpl = { class_type: 'CLIPTextEncode', inputs: { text: ['tpl2', 0] } };
+    prompt.orphan = { class_type: 'CLIPTextEncode', inputs: { text: 'orphan prompt' } };
+    prompt.u = { class_type: 'CLIPTextEncode', inputs: { text: 'used' } };
+    prompt.k = { class_type: 'KSampler', inputs: { seed: 1, positive: ['u', 0] } };
+    prompt.s = { class_type: 'SaveImage', inputs: { images: ['k', 0] } };
+    const result = summarize({ prompt });
+    assert.equal(result.unattributed.length, 200);
+    assert.deepEqual(texts(result.unconnected), ['orphan prompt']);
+});
+
+/* ------------------------- 予算計上と limited 申告（共有部品の再利用） */
+
+test('reusing a shared part charges the merge work to the budget', () => {
+    // 200 件の部品（各 1 万文字）を 256 の親が共有する。visitedIds の併合と
+    // 本文の連結がすべて予算に入り、有限時間で limited として申告される。
+    const prompt = {};
+    for (let index = 0; index < 200; index += 1) {
+        prompt[`e${index}`] = { class_type: 'CLIPTextEncode', inputs: { text: (`t${index}-`).repeat(2500) } };
+    }
+    prompt.shared = { class_type: 'CLIPTextEncode', inputs: {} };
+    for (let index = 0; index < 200; index += 1) prompt.shared.inputs[`f${index}`] = [`e${index}`, 0];
+    prompt.part = { class_type: 'ConditioningCombine', inputs: { conditioning_1: ['shared', 0], conditioning_2: ['shared', 0] } };
+    const parents = [];
+    for (let index = 0; index < 256; index += 1) {
+        prompt[`o${index}`] = { class_type: 'CLIPTextEncode', inputs: { text: `own${index}` } };
+        prompt[`p${index}`] = { class_type: 'ConditioningCombine', inputs: { conditioning_1: ['part', 0], conditioning_2: [`o${index}`, 0] } };
+        parents.push(`p${index}`);
+    }
+    let level = parents;
+    let round = 0;
+    while (level.length > 1) {
+        const next = [];
+        for (let index = 0; index < level.length; index += 2) {
+            const id = `x${round}_${index}`;
+            prompt[id] = { class_type: 'ConditioningCombine', inputs: { conditioning_1: [level[index], 0], conditioning_2: [level[index + 1], 0] } };
+            next.push(id);
+        }
+        level = next;
+        round += 1;
+    }
+    prompt.k = { class_type: 'KSampler', inputs: { seed: 1, positive: [level[0], 0] } };
+    prompt.s = { class_type: 'SaveImage', inputs: { images: ['k', 0] } };
+    const started = Date.now();
+    const result = summarize({ prompt });
+    const elapsed = Date.now() - started;
+    assert.equal(result.limited, true);
+    assert.ok(elapsed < 2000, `elapsed ${elapsed}ms`);
+});
+
+test('a full list of duplicates does not report missing data', () => {
+    const prompt = {};
+    for (let index = 0; index < 200; index += 1) {
+        prompt[`t${index}`] = { class_type: 'DPRandomGenerator', inputs: { text: `{t${index}}` } };
+    }
+    for (let index = 0; index < 10; index += 1) {
+        prompt[`d${index}`] = { class_type: 'DPRandomGenerator', inputs: { text: `{t${index}}` } };
+    }
+    prompt.u = { class_type: 'CLIPTextEncode', inputs: { text: 'used' } };
+    prompt.k = { class_type: 'KSampler', inputs: { seed: 1, positive: ['u', 0] } };
+    prompt.s = { class_type: 'SaveImage', inputs: { images: ['k', 0] } };
+    const result = summarize({ prompt });
+    assert.equal(result.unattributed.length, 200);
+    assert.equal(result.limited, false);
+});
+
+/* ------------------- 打ち切り（truncated）と予算フォールバックの保持 */
+
+test('a node-capped positive does not stop the negative port', () => {
+    const prompt = {
+        part: { class_type: 'MysteryRelay', inputs: {} },
+        own: { class_type: 'CLIPTextEncode', inputs: { text: 'own text' } },
+        neg: { class_type: 'CLIPTextEncode', inputs: { text: 'negative text' } },
+        k: { class_type: 'KSampler', inputs: { seed: 1, positive: ['top', 0], negative: ['neg', 0] } },
+        s: { class_type: 'SaveImage', inputs: { images: ['k', 0] } },
+        top: { class_type: 'ConditioningCombine', inputs: { conditioning_1: ['part', 0], conditioning_2: ['own', 0] } },
+    };
+    // ノード上限（MAX_NODES）を超える鎖を positive 側だけに置く。
+    for (let index = 0; index < 30; index += 1) {
+        prompt[`t${index}`] = { class_type: 'CLIPTextEncode', inputs: { text: `part${index}` } };
+        prompt.part.inputs[`in${index}`] = [`t${index}`, 0];
+    }
+    for (let index = 0; index < 10600; index += 1) prompt[`x${index}`] = { class_type: 'NoOp', inputs: {} };
+    prompt.part.inputs.chain = ['x0', 0];
+    for (let index = 0; index < 10599; index += 1) prompt[`x${index}`].inputs.next = [`x${index + 1}`, 0];
+    const result = summarize({ prompt });
+    // ノード上限は「走査範囲の打ち切り」であり、作業量の枯渇ではない。
+    assert.equal(result.limited, true);
+    assert.deepEqual(texts(result.negative), ['negative text']);
+});
+
+test('a budget fallback for a cached part keeps the template note', () => {
+    const prompt = {};
+    const innerInputs = {};
+    for (let index = 0; index < 200; index += 1) {
+        prompt[`t${index}`] = { class_type: 'DPRandomGenerator', inputs: { text: (`tpl${index}-`).repeat(2000) } };
+        innerInputs[`string_${index + 1}`] = [`t${index}`, 0];
+    }
+    prompt.inner = { class_type: 'JoinStringMulti', inputs: { ...innerInputs, delimiter: ' ' } };
+    prompt.enc = { class_type: 'CLIPTextEncode', inputs: { text: ['inner', 0] } };
+    prompt.shared = { class_type: 'ConditioningCombine', inputs: { conditioning_1: ['enc', 0], conditioning_2: ['enc', 0] } };
+    const parents = [];
+    for (let index = 0; index < 256; index += 1) {
+        prompt[`o${index}`] = { class_type: 'CLIPTextEncode', inputs: { text: `own${index}` } };
+        prompt[`p${index}`] = { class_type: 'ConditioningCombine', inputs: { conditioning_1: ['shared', 0], conditioning_2: [`o${index}`, 0] } };
+        parents.push(`p${index}`);
+    }
+    let level = parents;
+    let round = 0;
+    while (level.length > 1) {
+        const next = [];
+        for (let index = 0; index < level.length; index += 2) {
+            const id = `x${round}_${index}`;
+            prompt[id] = { class_type: 'ConditioningCombine', inputs: { conditioning_1: [level[index], 0], conditioning_2: [level[index + 1], 0] } };
+            next.push(id);
+        }
+        level = next;
+        round += 1;
+    }
+    prompt.k = { class_type: 'KSampler', inputs: { seed: 1, positive: [level[0], 0] } };
+    prompt.s = { class_type: 'SaveImage', inputs: { images: ['k', 0] } };
+    const result = summarize({ prompt });
+    assert.equal(result.limited, true);
+    // 予算切れで連結できない部品は部品列挙に落ち、テンプレートの注記も残る。
+    // 予算切れでは大きな複製（テンプレート本文の転記）を続けないため、帰属不明側へ
+    // 載せないのが意図した挙動。保持した項目には template 注記が残る。
+    assert.equal(result.unattributed.length, 0);
+    assert.ok(labels(result.positive).some(label => /parts/.test(label)), labels(result.positive).join(','));
+    assert.ok(labels(result.positive).some(label => /template/.test(label)), labels(result.positive).join(','));
+});
+
+/* --------------- ゼロ化の洪水（全経路）と満杯時の完全一致判定 */
+
+function zeroedFloodRoute(route, count) {
+    const prompt = {
+        relay: { class_type: 'MysteryRelay', inputs: {} },
+        normal: { class_type: 'CLIPTextEncode', inputs: { text: 'normal positive' } },
+        u: { class_type: 'CLIPTextEncode', inputs: { text: 'used' } },
+        s: { class_type: 'SaveImage', inputs: { images: ['k', 0] } },
+    };
+    prompt.relay.inputs.normal = ['normal', 0];
+    for (let index = 0; index < count; index += 1) {
+        prompt[`a${index}`] = { class_type: 'CLIPTextEncode', inputs: { text: `pa${index}` } };
+        prompt[`b${index}`] = { class_type: 'CLIPTextEncode', inputs: { text: `pb${index}` } };
+        prompt[`c${index}`] = { class_type: 'ConditioningCombine', inputs: { conditioning_1: [`a${index}`, 0], conditioning_2: [`b${index}`, 0] } };
+        prompt[`z${index}`] = { class_type: 'ConditioningZeroOut', inputs: { conditioning: [`c${index}`, 0] } };
+        prompt.relay.inputs[`in${index}`] = [`z${index}`, 0];
+    }
+    if (route === 'carrier') {
+        prompt.k = { class_type: 'KSampler', inputs: { seed: 1, positive: ['relay', 0] } };
+    } else if (route === 'parts') {
+        prompt.broken = { class_type: 'ConditioningCombine', inputs: { conditioning_1: ['relay', 0] } };
+        prompt.k = { class_type: 'KSampler', inputs: { seed: 1, positive: ['broken', 0] } };
+    } else if (route === 'joined') {
+        prompt.wrap = { class_type: 'ConditioningCombine', inputs: {} };
+        prompt.enc = { class_type: 'CLIPTextEncode', inputs: { text: ['relay', 0] } };
+        prompt.own = { class_type: 'CLIPTextEncode', inputs: { text: 'own text' } };
+        prompt.wrap.inputs.conditioning_1 = ['enc', 0];
+        prompt.wrap.inputs.conditioning_2 = ['own', 0];
+        prompt.k = { class_type: 'KSampler', inputs: { seed: 1, positive: ['wrap', 0] } };
+    } else {
+        // ポートリテラル経路: 検証済みの出力スロット（0=positive）を持つノードの
+        // positive リテラルを、ゼロ化された枝から拾う。
+        for (let index = 0; index < count; index += 1) {
+            prompt[`lit${index}`] = { class_type: 'ControlNetApplyAdvanced', inputs: { positive: `ml${index}` } };
+            prompt[`lz${index}`] = { class_type: 'ConditioningZeroOut', inputs: { conditioning: [`lit${index}`, 0] } };
+            prompt.relay.inputs[`m${index}`] = [`lz${index}`, 0];
+        }
+        prompt.k = { class_type: 'KSampler', inputs: { seed: 1, positive: ['relay', 0] } };
+    }
+    return { prompt };
+}
+
+test('a zeroed flood keeps the effective prompt on every route', () => {
+    for (const route of ['carrier', 'parts', 'joined', 'literal']) {
+        const flooded = summarize(zeroedFloodRoute(route, 205));
+        assert.ok(
+            texts(flooded.positive).some(text => /normal positive/.test(text)),
+            `${route}: positive=${JSON.stringify(texts(flooded.positive).slice(0, 3))}`,
+        );
+        // ゼロ化の印は未接続側に残り、上限は 200 件のまま。
+        assert.equal(flooded.unconnected.length, 200, `${route}: unconnected`);
+        assert.equal(flooded.limited, true, `${route}: limited`);
+        // 同じグラフを順序違い（通常本文を先に積む）でも同じ結果になる。
+        const small = summarize(zeroedFloodRoute(route, 3));
+        assert.ok(texts(small.positive).some(text => /normal positive/.test(text)), `${route}: small`);
+        if (route === 'literal') {
+            // ポートリテラル抽出が空になると（ml が読まれないと）ここで落ちる。
+            assert.ok(
+                texts(small.unconnected).includes('ml0'),
+                `literal: ${JSON.stringify(texts(small.unconnected))}`,
+            );
+            assert.ok(labels(small.unconnected).includes('ControlNetApplyAdvanced (ConditioningZeroOut)'));
+        }
+    }
+});
+
+test('a part cut by the zeroed list is marked incomplete and not reused', () => {
+    const prompt = {
+        relay: { class_type: 'MysteryRelay', inputs: {} },
+        normal: { class_type: 'CLIPTextEncode', inputs: { text: 'body' } },
+        own: { class_type: 'CLIPTextEncode', inputs: { text: 'own text' } },
+        k: { class_type: 'KSampler', inputs: { seed: 1, positive: ['top', 0] } },
+        s: { class_type: 'SaveImage', inputs: { images: ['k', 0] } },
+        top: { class_type: 'ConditioningCombine', inputs: { conditioning_1: ['relay', 0], conditioning_2: ['own', 0] } },
+    };
+    prompt.relay.inputs.normal = ['normal', 0];
+    for (let index = 0; index < 205; index += 1) {
+        prompt[`e${index}`] = { class_type: 'CLIPTextEncode', inputs: { text: `z${index}` } };
+        prompt[`z${index}`] = { class_type: 'ConditioningZeroOut', inputs: { conditioning: [`e${index}`, 0] } };
+        prompt.relay.inputs[`in${index}`] = [`z${index}`, 0];
+    }
+    // 同じ打ち切り部品を 2 つの親が使っても、どちらも欠落を伴って同じ本文になる
+    // （打ち切られた結果をキャッシュして共有しない）。
+    prompt.own2 = { class_type: 'CLIPTextEncode', inputs: { text: 'second own' } };
+    prompt.top2 = { class_type: 'ConditioningCombine', inputs: { conditioning_1: ['relay', 0], conditioning_2: ['own2', 0] } };
+    prompt.outer = { class_type: 'ConditioningCombine', inputs: { conditioning_1: ['top', 0], conditioning_2: ['top2', 0] } };
+    prompt.k.inputs.positive = ['outer', 0];
+    const result = summarize({ prompt });
+    const all = labels(result.positive);
+    assert.ok(all.length > 0, 'a partial prompt is still shown');
+    assert.ok(all.every(label => /\(incomplete, parts\)$/.test(label)), all.join(' | '));
+    assert.ok(texts(result.positive).some(text => /body/.test(text)));
+    assert.ok(texts(result.positive).some(text => /second own/.test(text)));
+});
+
+
+/* ---------------- 満杯時の完全一致比較の予算と、部分列挙での欠落表示 */
+
+test('a collision-heavy full list stays bounded and reports the loss', () => {
+    const prefix = 'p'.repeat(50);
+    const suffix = 's'.repeat(50);
+    const body = index => `${prefix}${String(index).padStart(8, '0')}${'m'.repeat(16384 - 108)}${suffix}`;
+    const prompt = {};
+    for (let index = 0; index < 200; index += 1) {
+        prompt[`t${index}`] = { class_type: 'DPRandomGenerator', inputs: { text: body(index) } };
+    }
+    for (let index = 0; index < 2000; index += 1) {
+        // ラベル・長さ・先頭/末尾が同じで中間だけ違う＝代理キーが衝突する項目。
+        prompt[`c${index}`] = {
+            class_type: 'DPRandomGenerator',
+            inputs: { text: `${prefix}${'z'.repeat(8)}${'m'.repeat(16384 - 108)}${suffix}` },
+        };
+    }
+    prompt.u = { class_type: 'CLIPTextEncode', inputs: { text: 'used' } };
+    prompt.k = { class_type: 'KSampler', inputs: { seed: 1, positive: ['u', 0] } };
+    prompt.s = { class_type: 'SaveImage', inputs: { images: ['k', 0] } };
+    const started = Date.now();
+    const result = summarize({ prompt });
+    const elapsed = Date.now() - started;
+    assert.equal(result.unattributed.length, 200);
+    // 衝突した別項目は「既にある項目」ではないので欠落として報告する。
+    assert.equal(result.limited, true);
+    assert.ok(elapsed < 2000, `elapsed ${elapsed}ms`);
+});
+
+test('a colliding item at a full list is not judged a duplicate', () => {
+    const prefix = 'p'.repeat(100);
+    const suffix = 's'.repeat(100);
+    const prompt = {};
+    for (let index = 0; index < 200; index += 1) {
+        prompt[`t${index}`] = {
+            class_type: 'DPRandomGenerator',
+            inputs: { text: `${prefix}${String(index).padStart(8, '0')}${suffix}` },
+        };
+    }
+    prompt.collide = { class_type: 'DPRandomGenerator', inputs: { text: `${prefix}${'z'.repeat(8)}${suffix}` } };
+    prompt.u = { class_type: 'CLIPTextEncode', inputs: { text: 'used' } };
+    prompt.k = { class_type: 'KSampler', inputs: { seed: 1, positive: ['u', 0] } };
+    prompt.s = { class_type: 'SaveImage', inputs: { images: ['k', 0] } };
+    const result = summarize({ prompt });
+    assert.equal(result.unattributed.length, 200);
+    assert.equal(result.limited, true);
+});
+
+test('a zeroed overflow while listing parts marks the kept entries incomplete', () => {
+    const prompt = {
+        top: { class_type: 'ConditioningCombine', inputs: {} },
+        u: { class_type: 'CLIPTextEncode', inputs: { text: 'used' } },
+        k: { class_type: 'KSampler', inputs: { seed: 1, positive: ['top', 0] } },
+        s: { class_type: 'SaveImage', inputs: { images: ['k', 0] } },
+    };
+    for (const [tag, body, zeroed] of [['a', 'body a', 150], ['b', 'body b', 100]]) {
+        prompt[`${tag}relay`] = { class_type: 'MysteryRelay', inputs: {} };
+        prompt[`${tag}enc`] = { class_type: 'CLIPTextEncode', inputs: { text: body } };
+        prompt[`${tag}relay`].inputs.normal = [`${tag}enc`, 0];
+        for (let index = 0; index < zeroed; index += 1) {
+            prompt[`${tag}e${index}`] = { class_type: 'CLIPTextEncode', inputs: { text: `${tag}z${index}` } };
+            prompt[`${tag}z${index}`] = { class_type: 'ConditioningZeroOut', inputs: { conditioning: [`${tag}e${index}`, 0] } };
+            prompt[`${tag}relay`].inputs[`in${index}`] = [`${tag}z${index}`, 0];
+        }
+        prompt[`${tag}broken`] = { class_type: 'ConditioningCombine', inputs: { conditioning_1: [`${tag}relay`, 0] } };
+    }
+    prompt.top.inputs.conditioning_1 = ['abroken', 0];
+    prompt.top.inputs.conditioning_2 = ['bbroken', 0];
+    const result = summarize({ prompt });
+    const kept = labels(result.positive);
+    assert.ok(kept.length > 0);
+    // 合算でゼロ化一覧があふれるため、保持した項目にも欠落を伝える。
+    assert.ok(kept.every(label => /\(incomplete, parts\)$/.test(label)), kept.join(' | '));
+});
+
+test('a node-capped walk still processes the negative port', () => {
+    const prompt = {
+        part: { class_type: 'MysteryRelay', inputs: {} },
+        own: { class_type: 'CLIPTextEncode', inputs: { text: 'own text' } },
+        neg: { class_type: 'CLIPTextEncode', inputs: { text: 'negative text' } },
+        k: { class_type: 'KSampler', inputs: { seed: 1, positive: ['top', 0], negative: ['neg', 0] } },
+        s: { class_type: 'SaveImage', inputs: { images: ['k', 0] } },
+        top: { class_type: 'ConditioningCombine', inputs: { conditioning_1: ['part', 0], conditioning_2: ['own', 0] } },
+    };
+    // スロット違いのリンクで訪問数がノード上限（MAX_NODES）を超える。
+    for (let index = 0; index < 6000; index += 1) {
+        prompt[`x${index}`] = { class_type: 'NoOp', inputs: {} };
+        prompt.part.inputs[`in${index}_0`] = [`x${index}`, 0];
+        prompt.part.inputs[`in${index}_1`] = [`x${index}`, 1];
+        if (index > 0) prompt[`x${index}`].inputs.prev = [`x${index - 1}`, 0];
+    }
+    const result = summarize({ prompt });
+    assert.equal(result.limited, true);
+    // ノード上限は走査範囲の打ち切り。作業量の枯渇として扱うと negative が消える。
+    assert.deepEqual(texts(result.negative), ['negative text']);
+});
+
+/* ------------------ 部品列挙の欠落注記は実際の欠落に合わせる */
+
+
+test('a parts listing with duplicate zeroed entries does not claim a loss', () => {
+    // 同じ部品を 2 つの入力に持ち、もう 1 つを未解決にする。合算の生件数は 300 だが
+    // 実体は 150 種なので欠落ではない。
+    const prompt = {
+        relay: { class_type: 'MysteryRelay', inputs: {} },
+        part: { class_type: 'ConditioningCombine', inputs: { conditioning_1: ['inner', 0] } },
+        inner: { class_type: 'ConditioningCombine', inputs: { conditioning_1: ['zenc', 0] } },
+        zenc: { class_type: 'CLIPTextEncode', inputs: { text: 'body text' } },
+        broken: { class_type: 'ConditioningCombine', inputs: { conditioning_1: ['relay', 0] } },
+        k: { class_type: 'KSampler', inputs: { seed: 1, positive: ['broken', 0] } },
+        s: { class_type: 'SaveImage', inputs: { images: ['k', 0] } },
+    };
+    for (let index = 0; index < 150; index += 1) {
+        prompt[`e${index}`] = { class_type: 'CLIPTextEncode', inputs: { text: `same${index}` } };
+        prompt[`z${index}`] = { class_type: 'ConditioningZeroOut', inputs: { conditioning: [`e${index}`, 0] } };
+        prompt.inner.inputs[`extra${index}`] = [`z${index}`, 0];
+        prompt.inner.inputs.conditioning_1 = ['zenc', 0];
+    }
+    // 同じ part を 2 つの入力に置き、3 つ目を未解決にする。
+    prompt.relay.inputs.a = ['part', 0];
+    prompt.relay.inputs.b = ['part', 0];
+    prompt.relay.inputs.c = ['missingNode', 0];
+    const result = summarize({ prompt });
+    const all = labels(result.positive);
+    assert.ok(all.length > 0);
+    // 重複は欠落ではないので (incomplete) を付けない。
+    assert.ok(all.every(label => /\(parts\)$/.test(label)), all.join(' | '));
+    assert.equal(result.limited, false);
+});
+
+test('a parts listing that loses effective bodies is marked incomplete', () => {
+    // 相異なる有効本文を 2 組（合算 300 > 200）並べる。
+    const prompt = {
+        relay: { class_type: 'MysteryRelay', inputs: {} },
+        broken: { class_type: 'ConditioningCombine', inputs: { conditioning_1: ['relay', 0] } },
+        k: { class_type: 'KSampler', inputs: { seed: 1, positive: ['broken', 0] } },
+        s: { class_type: 'SaveImage', inputs: { images: ['k', 0] } },
+    };
+    let slot = 0;
+    for (let group = 0; group < 2; group += 1) {
+        for (let index = 0; index < 150; index += 1) {
+            prompt[`b${group}_${index}`] = { class_type: 'CLIPTextEncode', inputs: { text: `body${group}_${index}` } };
+            prompt.relay.inputs[`in${slot}`] = [`b${group}_${index}`, 0];
+            slot += 1;
+        }
+    }
+    const result = summarize({ prompt });
+    const all = labels(result.positive);
+    assert.ok(all.length > 0);
+    assert.ok(all.every(label => /\(incomplete, parts\)$/.test(label)), all.join(' | '));
+});
+
+/* ---------- 共有部品の visitedIds 併合が予算に効いていること ---------- */
+
+test('merging visited ids of a shared part is charged to the budget', () => {
+    // 本文はごく短いが訪問済み id が多い共有部品を 16 親が使う。併合の計上が
+    // 無いと limited が立たない規模に調整している。
+    const prompt = {};
+    for (let index = 0; index < 5000; index += 1) {
+        prompt[`e${index}`] = { class_type: 'CLIPTextEncode', inputs: { text: 'x' } };
+    }
+    prompt.shared = { class_type: 'CLIPTextEncode', inputs: {} };
+    for (let index = 0; index < 5000; index += 1) prompt.shared.inputs[`f${index}`] = [`e${index}`, 0];
+    prompt.part = { class_type: 'ConditioningCombine', inputs: { conditioning_1: ['shared', 0], conditioning_2: ['shared', 0] } };
+    const parents = [];
+    for (let index = 0; index < 16; index += 1) {
+        prompt[`o${index}`] = { class_type: 'CLIPTextEncode', inputs: { text: `own${index}` } };
+        prompt[`p${index}`] = { class_type: 'ConditioningCombine', inputs: { conditioning_1: ['part', 0], conditioning_2: [`o${index}`, 0] } };
+        parents.push(`p${index}`);
+    }
+    let level = parents;
+    let round = 0;
+    while (level.length > 1) {
+        const next = [];
+        for (let index = 0; index < level.length; index += 2) {
+            const id = `x${round}_${index}`;
+            prompt[id] = { class_type: 'ConditioningCombine', inputs: { conditioning_1: [level[index], 0], conditioning_2: [level[index + 1], 0] } };
+            next.push(id);
+        }
+        level = next;
+        round += 1;
+    }
+    prompt.k = { class_type: 'KSampler', inputs: { seed: 1, positive: [level[0], 0] } };
+    prompt.s = { class_type: 'SaveImage', inputs: { images: ['k', 0] } };
+    const result = summarize({ prompt });
+    // 併合の計上が外れると（`.length` 参照でも）ここが false になる。
+    assert.equal(result.limited, true);
+    assert.ok(result.positive.length > 0);
+});
+
+test('filling both buckets and dropping more items is reported as a loss', () => {
+    // 有効 200 件＋ゼロ化 200 件で両方の入れ物をちょうど満たし、さらに新規を並べる。
+    const prompt = {
+        relay: { class_type: 'MysteryRelay', inputs: {} },
+        broken: { class_type: 'ConditioningCombine', inputs: { conditioning_1: ['relay', 0] } },
+        k: { class_type: 'KSampler', inputs: { seed: 1, positive: ['broken', 0] } },
+        s: { class_type: 'SaveImage', inputs: { images: ['k', 0] } },
+    };
+    for (let index = 0; index < 200; index += 1) {
+        prompt[`b${index}`] = { class_type: 'CLIPTextEncode', inputs: { text: `body${index}` } };
+        prompt.relay.inputs[`b${index}`] = [`b${index}`, 0];
+        prompt[`e${index}`] = { class_type: 'CLIPTextEncode', inputs: { text: `zeroed${index}` } };
+        prompt[`z${index}`] = { class_type: 'ConditioningZeroOut', inputs: { conditioning: [`e${index}`, 0] } };
+        prompt.relay.inputs[`z${index}`] = [`z${index}`, 0];
+    }
+    prompt.extraBody = { class_type: 'CLIPTextEncode', inputs: { text: 'extra body' } };
+    prompt.relay.inputs.extraBody = ['extraBody', 0];
+    prompt.extraZero = { class_type: 'CLIPTextEncode', inputs: { text: 'extra zeroed' } };
+    prompt.extraZeroOut = { class_type: 'ConditioningZeroOut', inputs: { conditioning: ['extraZero', 0] } };
+    prompt.relay.inputs.extraZero = ['extraZeroOut', 0];
+    const result = summarize({ prompt });
+    assert.equal(result.limited, true);
+    // 入れ物が両方満杯で積めなかった項目は欠落として伝える。
+    assert.ok(labels(result.positive).every(label => /incomplete/.test(label)), labels(result.positive).slice(0, 3).join(' | '));
+});
+
+/* ------------- 部品列挙の予測（最終形のみ）と大きな部品の課金 ------------- */
+
+test('a large parts listing keeps the effective prompts and the negative port', () => {
+    // 有効 201 件（各 65,536 字）＋ゼロ化 1 件。予測を二重に課金すると予算が尽きて
+    // positive が 1 件に減り、negative も処理されなくなる。
+    const prompt = {
+        relay: { class_type: 'MysteryRelay', inputs: {} },
+        broken: { class_type: 'ConditioningCombine', inputs: { conditioning_1: ['relay', 0] } },
+        neg: { class_type: 'CLIPTextEncode', inputs: { text: 'negative text' } },
+        k: { class_type: 'KSampler', inputs: { seed: 1, positive: ['broken', 0], negative: ['neg', 0] } },
+        s: { class_type: 'SaveImage', inputs: { images: ['k', 0] } },
+    };
+    const body = 'b'.repeat(65536);
+    for (let index = 0; index < 201; index += 1) {
+        prompt[`e${index}`] = { class_type: 'CLIPTextEncode', inputs: { text: `${String(index).padStart(4, '0')}${body}` } };
+        prompt.relay.inputs[`in${index}`] = [`e${index}`, 0];
+    }
+    prompt.z = { class_type: 'CLIPTextEncode', inputs: { text: 'zeroed text' } };
+    prompt.zo = { class_type: 'ConditioningZeroOut', inputs: { conditioning: ['z', 0] } };
+    prompt.relay.inputs.zz = ['zo', 0];
+    const result = summarize({ prompt });
+    assert.equal(result.positive.length, 200);
+    assert.deepEqual(texts(result.negative), ['negative text']);
+    assert.equal(result.limited, true);
+});
+
+test('a parts listing with colliding bodies still reports the loss', () => {
+    // ラベル・長さ・先頭/末尾が同じで中間だけ違う 201 件。
+    const prefix = 'p'.repeat(40);
+    const suffix = 's'.repeat(40);
+    const prompt = {
+        relay: { class_type: 'MysteryRelay', inputs: {} },
+        broken: { class_type: 'ConditioningCombine', inputs: { conditioning_1: ['relay', 0] } },
+        k: { class_type: 'KSampler', inputs: { seed: 1, positive: ['broken', 0] } },
+        s: { class_type: 'SaveImage', inputs: { images: ['k', 0] } },
+    };
+    for (let index = 0; index < 201; index += 1) {
+        prompt[`b${index}`] = {
+            class_type: 'CLIPTextEncode',
+            inputs: { text: `${prefix}${String(index).padStart(4, '0')}${'m'.repeat(20)}${suffix}` },
+        };
+        prompt.relay.inputs[`in${index}`] = [`b${index}`, 0];
+    }
+    const result = summarize({ prompt });
+    assert.equal(result.positive.length, 200);
+    assert.ok(labels(result.positive).every(label => /\(incomplete, parts\)$/.test(label)), labels(result.positive)[0]);
+});
+
+/* ------- 大きな部品の分割接続と衝突本文（予測・追記の課金を 1 回に） ------- */
+
+function splitRelayListing(counts, size) {
+    const prompt = {
+        relay: { class_type: 'MysteryRelay', inputs: {} },
+        relay2: { class_type: 'MysteryRelay', inputs: {} },
+        part1: { class_type: 'ConditioningCombine', inputs: { conditioning_1: ['relay', 0] } },
+        part2: { class_type: 'ConditioningCombine', inputs: { conditioning_1: ['relay2', 0] } },
+        top: { class_type: 'ConditioningCombine', inputs: { conditioning_1: ['part1', 0], conditioning_2: ['part2', 0] } },
+        neg: { class_type: 'CLIPTextEncode', inputs: { text: 'negative text' } },
+        k: { class_type: 'KSampler', inputs: { seed: 1, positive: ['top', 0], negative: ['neg', 0] } },
+        s: { class_type: 'SaveImage', inputs: { images: ['k', 0] } },
+    };
+    const body = 'x'.repeat(size);
+    let index = 0;
+    counts.forEach((count, group) => {
+        const relayId = group === 0 ? 'relay' : 'relay2';
+        for (let item = 0; item < count; item += 1) {
+            prompt[`e${index}`] = { class_type: 'CLIPTextEncode', inputs: { text: `${String(index).padStart(4, '0')}${body}` } };
+            prompt[relayId].inputs[`in${index}`] = [`e${index}`, 0];
+            index += 1;
+        }
+    });
+    return { prompt };
+}
+
+test('a split listing of large bodies keeps the effective prompts and the negative', () => {
+    // 有効 150 件＋51 件（各 65,536 字）を 2 入力に分けて接続する。予測の課金を
+    // 2 回払うと予算が尽きて positive が 1 件になり negative も消える。
+    const result = summarize(splitRelayListing([150, 51], 65536));
+    assert.ok(result.positive.length >= 1);
+    // 予測の課金を 2 回払うと、ここで negative が消える。
+    assert.deepEqual(texts(result.negative), ['negative text']);
+});
+
+test('colliding large bodies do not lose the effective prompts', () => {
+    // ラベル・長さ・先頭/末尾が同じで中間だけ違う 201 件（各 65,536 字）。
+    const prefix = 'p'.repeat(32);
+    const suffix = 's'.repeat(32);
+    const prompt = {
+        relay: { class_type: 'MysteryRelay', inputs: {} },
+        broken: { class_type: 'ConditioningCombine', inputs: { conditioning_1: ['relay', 0] } },
+        neg: { class_type: 'CLIPTextEncode', inputs: { text: 'negative text' } },
+        k: { class_type: 'KSampler', inputs: { seed: 1, positive: ['broken', 0], negative: ['neg', 0] } },
+        s: { class_type: 'SaveImage', inputs: { images: ['k', 0] } },
+    };
+    for (let index = 0; index < 201; index += 1) {
+        const middle = `${String(index).padStart(4, '0')}${'m'.repeat(65536 - 68)}`;
+        prompt[`b${index}`] = { class_type: 'CLIPTextEncode', inputs: { text: `${prefix}${middle}${suffix}` } };
+        prompt.relay.inputs[`in${index}`] = [`b${index}`, 0];
+    }
+    prompt.z = { class_type: 'CLIPTextEncode', inputs: { text: 'zeroed' } };
+    prompt.zo = { class_type: 'ConditioningZeroOut', inputs: { conditioning: ['z', 0] } };
+    prompt.relay.inputs.zz = ['zo', 0];
+    const result = summarize({ prompt });
+    assert.equal(result.positive.length, 200);
+    assert.deepEqual(texts(result.negative), ['negative text']);
+});
+
+test('a large split listing keeps the negative port usable', () => {
+    const result = summarize(splitRelayListing([200, 200], 65536));
+    assert.ok(result.positive.length >= 1);
+    assert.deepEqual(texts(result.negative), ['negative text']);
+});
+
+/* ---------- 部品列挙の上限近傍（重複・順序・素形/注記形の混在） ---------- */
+
+function listingGraph(groups) {
+    // 未解決入りの中継で部品列挙を強制し、複数の中継から同じ本文を重複提示する。
+    const prompt = {
+        container: { class_type: 'MysteryRelay', inputs: {} },
+        k: { class_type: 'KSampler', inputs: { seed: 1, positive: ['container', 0] } },
+        s: { class_type: 'SaveImage', inputs: { images: ['k', 0] } },
+    };
+    groups.forEach((texts, group) => {
+        prompt[`relay${group}`] = { class_type: 'MysteryRelay', inputs: {} };
+        texts.forEach((text, index) => {
+            prompt[`g${group}e${index}`] = { class_type: 'CLIPTextEncode', inputs: { text } };
+            prompt[`relay${group}`].inputs[`i${index}`] = [`g${group}e${index}`, 0];
+        });
+        prompt.container.inputs[`g${group}`] = [`relay${group}`, 0];
+    });
+    prompt.container.inputs.unresolved = ['missingNode', 0];
+    return { prompt };
+}
+
+test('a duplicate re-presentation does not push out a new item near the cap', () => {
+    // 先行 199 件＋既出項目 t0 の再提示＋新規 NEW。
+    const distinct = Array.from({ length: 199 }, (unused, index) => `t${index}`);
+    const result = summarize(listingGraph([distinct, ['t0', 'NEW']]));
+    const all = texts(result.positive);
+    assert.equal(new Set(all).size, 200);
+    assert.ok(all.includes('NEW'), 'the new item is kept');
+    assert.equal(result.limited, false);
+});
+
+test('re-listing the same items reports no loss', () => {
+    const distinct = Array.from({ length: 199 }, (unused, index) => `t${index}`);
+    const result = summarize(listingGraph([distinct, ['t199']]));
+    assert.equal(new Set(texts(result.positive)).size, 200);
+    assert.equal(result.limited, false);
+});
+
+test('listing invariants hold for generated combinations near the cap', () => {
+    // 決定的な乱数で重複・順序・件数（上限未満／ちょうど／超過）を混ぜる。
+    let seed = 20240613;
+    const rand = () => {
+        seed = (seed * 1103515245 + 12345) & 0x7fffffff;
+        return seed / 0x7fffffff;
+    };
+    const shuffle = list => {
+        const copy = list.slice();
+        for (let index = copy.length - 1; index > 0; index -= 1) {
+            const swap = Math.floor(rand() * (index + 1));
+            [copy[index], copy[swap]] = [copy[swap], copy[index]];
+        }
+        return copy;
+    };
+    for (let round = 0; round < 12; round += 1) {
+        const total = [150, 199, 200, 201, 250][round % 5];
+        const poolSize = 1 + Math.floor(rand() * total);
+        const pool = Array.from({ length: poolSize }, (unused, index) => `p${index}`);
+        const items = Array.from({ length: total }, () => pool[Math.floor(rand() * poolSize)]);
+        const groups = [];
+        let offset = 0;
+        while (offset < items.length) {
+            const size = Math.min(items.length - offset, 40 + Math.floor(rand() * 80));
+            groups.push(shuffle(items.slice(offset, offset + size)));
+            offset += size;
+        }
+        const result = summarize(listingGraph(groups));
+        const kept = texts(result.positive);
+        const distinctPool = new Set(items);
+        // 参照実装: distinct を上限まで保持し、超過した distinct があれば実欠落。
+        const expectedKept = Math.min(distinctPool.size, 200);
+        const expectedLost = distinctPool.size > 200;
+        assert.equal(new Set(kept).size, expectedKept, `round ${round} (${total} items, pool ${poolSize})`);
+        assert.equal(result.limited, expectedLost, `round ${round} (${total} items, pool ${poolSize})`);
+    }
+});
+
+/* ------- 部品列挙での素形／注記形の混在（emitParts 経路） ------- */
+
+function mixedPartsGraph(relayAItems, relayBItems) {
+    // ゼロ化入りの部品を混ぜて部品列挙（(parts) ラベル）を強制する。
+    const prompt = {
+        relayA: { class_type: 'MysteryRelay', inputs: {} },
+        relayB: { class_type: 'MysteryRelay', inputs: {} },
+        broken: { class_type: 'ConditioningCombine', inputs: { conditioning_1: ['relayA', 0], conditioning_2: ['relayB', 0] } },
+        k: { class_type: 'KSampler', inputs: { seed: 1, positive: ['broken', 0] } },
+        s: { class_type: 'SaveImage', inputs: { images: ['k', 0] } },
+        zb: { class_type: 'CLIPTextEncode', inputs: { text: 'zeroed' } },
+        zbo: { class_type: 'ConditioningZeroOut', inputs: { conditioning: ['zb', 0] } },
+    };
+    relayAItems.forEach(([title, text], index) => {
+        prompt[`a${index}`] = { class_type: 'CLIPTextEncode', title, inputs: { text } };
+        prompt.relayA.inputs[`i${index}`] = [`a${index}`, 0];
+    });
+    relayBItems.forEach(([title, text], index) => {
+        prompt[`b${index}`] = { class_type: 'CLIPTextEncode', title, inputs: { text } };
+        prompt.relayB.inputs[`i${index}`] = [`b${index}`, 0];
+    });
+    prompt.relayB.inputs.zz = ['zbo', 0];
+    return { prompt };
+}
+
+test('an annotated duplicate does not consume a slot (annotated first)', () => {
+    const plain = Array.from({ length: 199 }, (unused, index) => [`t${index}`, `v${index}`]);
+    const result = summarize(mixedPartsGraph([['t0 (incomplete)', 'v0'], ...plain], [['NEWNODE', 'NEW']]));
+    const all = texts(result.positive);
+    assert.equal(new Set(all).size, 200);
+    assert.ok(all.includes('NEW'));
+    assert.equal(result.limited, false);
+    assert.ok(labels(result.positive).every(label => /\(parts\)$/.test(label)));
+});
+
+test('an annotated duplicate does not consume a slot (annotated last)', () => {
+    const plain = Array.from({ length: 199 }, (unused, index) => [`t${index}`, `v${index}`]);
+    const result = summarize(mixedPartsGraph([...plain, ['t0 (incomplete)', 'v0']], [['NEWNODE', 'NEW']]));
+    const all = texts(result.positive);
+    assert.equal(new Set(all).size, 200);
+    assert.ok(all.includes('NEW'));
+    assert.equal(result.limited, false);
+});
+
+test('mixed-form listing invariants hold for generated combinations', () => {
+    let seed = 987654321;
+    const rand = () => {
+        seed = (seed * 1103515245 + 12345) & 0x7fffffff;
+        return seed / 0x7fffffff;
+    };
+    const shuffle = list => {
+        const copy = list.slice();
+        for (let index = copy.length - 1; index > 0; index -= 1) {
+            const swap = Math.floor(rand() * (index + 1));
+            [copy[index], copy[swap]] = [copy[swap], copy[index]];
+        }
+        return copy;
+    };
+    for (let round = 0; round < 10; round += 1) {
+        // 上限（200）に到達する件数を中心に、未満・ちょうど・超過を作る。
+        const distinctCount = [150, 199, 200, 201, 240][round % 5];
+        const items = [];
+        for (let index = 0; index < distinctCount; index += 1) {
+            const annotated = rand() < 0.3;
+            items.push([annotated ? `d${index} (incomplete)` : `d${index}`, `v${index}`]);
+        }
+        // 重複（素形・注記形の混合）をいくつか足す。
+        const duplicates = 1 + Math.floor(rand() * 5);
+        for (let index = 0; index < duplicates; index += 1) {
+            const source = Math.floor(rand() * distinctCount);
+            items.push([rand() < 0.5 ? `d${source} (incomplete)` : `d${source}`, `v${source}`]);
+        }
+        const shuffled = shuffle(items);
+        const half = Math.ceil(shuffled.length / 2);
+        const result = summarize(mixedPartsGraph(shuffled.slice(0, half), shuffled.slice(half)));
+        const kept = texts(result.positive);
+        // 参照実装: 注記を落とした同一性で distinct を数え、上限まで保持。
+        const expectedKept = Math.min(distinctCount, 200);
+        const expectedLost = distinctCount > 200;
+        assert.equal(new Set(kept).size, expectedKept, `round ${round}: distinct ${distinctCount}`);
+        assert.equal(result.limited, expectedLost, `round ${round}: distinct ${distinctCount}`);
+    }
+});
+
+test('repeated listings of a shared part stay bounded by the work budget', () => {
+    // 共有部品（200 件×10,000 字）を 200 回再列挙する。重複の処理も課金されるので
+    // 実作業は予算で頭打ちになる。
+    const prompt = {};
+    for (let index = 0; index < 200; index += 1) {
+        prompt[`e${index}`] = { class_type: 'CLIPTextEncode', inputs: { text: `b${index}-${'x'.repeat(10000)}` } };
+    }
+    prompt.shared = { class_type: 'CLIPTextEncode', inputs: {} };
+    for (let index = 0; index < 200; index += 1) prompt.shared.inputs[`f${index}`] = [`e${index}`, 0];
+    prompt.zb = { class_type: 'CLIPTextEncode', inputs: { text: 'zeroed' } };
+    prompt.zbo = { class_type: 'ConditioningZeroOut', inputs: { conditioning: ['zb', 0] } };
+    const parents = [];
+    for (let index = 0; index < 200; index += 1) {
+        prompt[`p${index}`] = { class_type: 'ConditioningCombine', inputs: { conditioning_1: ['shared', 0], conditioning_2: ['zbo', 0] } };
+        parents.push(`p${index}`);
+    }
+    prompt.top = { class_type: 'MysteryRelay', inputs: {} };
+    parents.forEach((id, index) => { prompt.top.inputs[`p${index}`] = [id, 0]; });
+    prompt.k = { class_type: 'KSampler', inputs: { seed: 1, positive: ['top', 0] } };
+    prompt.s = { class_type: 'SaveImage', inputs: { images: ['k', 0] } };
+    const started = Date.now();
+    const result = summarize({ prompt });
+    const elapsed = Date.now() - started;
+    assert.equal(result.limited, true);
+    assert.ok(elapsed < 3000, `elapsed ${elapsed}ms`);
+});
+
+/* ---------- 予算枯渇時にも収集済みの部品列挙を崩壊させない ---------- */
+
+function sharedListing(parents, extraDistinct = 0) {
+    const prompt = {
+        zb: { class_type: 'CLIPTextEncode', inputs: { text: 'zeroed' } },
+        zbo: { class_type: 'ConditioningZeroOut', inputs: { conditioning: ['zb', 0] } },
+        neg: { class_type: 'CLIPTextEncode', inputs: { text: 'negative text' } },
+        top: { class_type: 'MysteryRelay', inputs: {} },
+        k: { class_type: 'KSampler', inputs: { seed: 1, positive: ['top', 0], negative: ['neg', 0] } },
+        s: { class_type: 'SaveImage', inputs: { images: ['k', 0] } },
+    };
+    for (let index = 0; index < 200; index += 1) {
+        prompt[`e${index}`] = { class_type: 'CLIPTextEncode', inputs: { text: `b${index}-${'x'.repeat(10000)}` } };
+    }
+    prompt.shared = { class_type: 'CLIPTextEncode', inputs: {} };
+    for (let index = 0; index < 200; index += 1) prompt.shared.inputs[`f${index}`] = [`e${index}`, 0];
+    // 実欠落を作るための追加 distinct（共有部品の入力に足す）。
+    for (let extra = 0; extra < extraDistinct; extra += 1) {
+        prompt[`x${extra}`] = { class_type: 'CLIPTextEncode', inputs: { text: `extra${extra}` } };
+        prompt.shared.inputs[`g${extra}`] = [`x${extra}`, 0];
+    }
+    for (let parent = 0; parent < parents; parent += 1) {
+        prompt[`p${parent}`] = { class_type: 'ConditioningCombine', inputs: { conditioning_1: ['shared', 0], conditioning_2: ['zbo', 0] } };
+        prompt.top.inputs[`p${parent}`] = [`p${parent}`, 0];
+    }
+    return { prompt };
+}
+
+test('budget exhaustion does not collapse a collected parts listing', () => {
+    const result = summarize(sharedListing(60));
+    const kept = texts(result.positive);
+    // 収集済みの distinct 200 件が保持され、negative も残る。
+    assert.equal(kept.length, 200);
+    assert.equal(new Set(kept).size, 200);
+    assert.deepEqual(texts(result.negative), ['negative text']);
+    // 実欠落は無いので注記は付かない。
+    assert.ok(labels(result.positive).every(label => !/incomplete/.test(label)), labels(result.positive)[0]);
+});
+
+test('budget exhaustion with a real loss is reported as limited and incomplete', () => {
+    // 201 件目の distinct を足し、上限超過の実欠落を作る。
+    const result = summarize(sharedListing(60, 5));
+    const kept = texts(result.positive);
+    assert.equal(new Set(kept).size, 200);
+    assert.deepEqual(texts(result.negative), ['negative text']);
+    assert.equal(result.limited, true);
+    assert.ok(labels(result.positive).every(label => /\(incomplete/.test(label)), labels(result.positive)[0]);
+});
+
+test('an annotated duplicate already seen in plain form does not take a slot', () => {
+    // 先に素形 199 件を保持し、その後に注記形の既出項目＋新規項目が来る。
+    const plain = Array.from({ length: 199 }, (unused, index) => [`t${index}`, `v${index}`]);
+    const result = summarize(mixedPartsGraph(plain, [['t0 (incomplete)', 'v0'], ['NEWNODE', 'NEW']]));
+    const all = texts(result.positive);
+    assert.equal(new Set(all).size, 200);
+    assert.ok(all.includes('NEW'));
+    assert.equal(result.limited, false);
+    assert.ok(labels(result.positive).every(label => /\(parts\)$/.test(label)));
+});
+
+test('a failed prediction charge does not mark a duplicate as lost', () => {
+    // 繰り返し列挙で予測枠を使い切っても、既出項目の再提示は欠落ではない。
+    const result = summarize(sharedListing(120));
+    const kept = texts(result.positive);
+    assert.equal(new Set(kept).size, 200);
+    assert.deepEqual(texts(result.negative), ['negative text']);
+    // 実欠落が無いので (incomplete) は付かない（予測枠の枯渇は limited のみ）。
+    assert.ok(labels(result.positive).every(label => !/incomplete/.test(label)), labels(result.positive)[0]);
     assert.equal(result.limited, true);
 });

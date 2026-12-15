@@ -20,6 +20,14 @@
     // 連結でコピーした文字数 1 作業単位あたりの目安。文字列の肥大そのものを
     // 予算で頭打ちにするための換算で、既存の作業量の粒度を変えない。
     const COPIED_CHARS_PER_WORK = 256;
+    // 走査結果の併合（訪問済みノード id の複製）1 件あたりの換算文字数。
+    const MERGE_ID_COST_CHARS = 64;
+    // 一覧ごとの同一性索引（注記を無視した形）。
+    const IDENTITY_INDEX = new WeakMap();
+    // 部品列挙の欠落予測 1 項目あたりに計上する上限文字数（大きな部品を多数
+    // 並べても予測だけで予算を食い潰さない）。
+    const PREDICT_ITEM_COST_CHARS = 2048;
+    // 件数上限に当たったときだけ作る、完全一致判定用の一覧索引。
     const MAX_GRAPH_LINKS = 20000;
     const MAX_SUMMARY_ITEMS = 200;
     const MAX_SUMMARY_OUTPUTS = 100;
@@ -654,12 +662,71 @@
         return true;
     }
 
+    /**
+     * ラベル末尾の注記（incomplete / parts / template）を落とした素のラベル。
+     * 素形と注記形を同じ項目として数えるための正規化。
+     * @param {string} label
+     * @returns {string}
+     */
+    function stripLabelNote(label) {
+        return String(label == null ? '' : label)
+            .replace(/ \((?:incomplete|parts|template)(?:, (?:incomplete|parts|template))*\)$/, '');
+    }
+
+    /**
+     * 項目の同一性（注記の有無を無視した形）。素形・注記形の混在重複を
+     * 1 件として数えるために使う。
+     * @param {{label: string, text: string, zeroed?: boolean}} item
+     * @returns {string}
+     */
+    function identityOf(item) {
+        return `${stripLabelNote(item.label)}\0${item.text}\0${item.zeroed === true ? 1 : 0}`;
+    }
+
+    /**
+     * 一覧の同一性索引（注記を無視した形）。追加時に記録する。
+     * @param {Set<string>} seen
+     * @returns {Set<string>}
+     */
+    function identityIndexFor(seen) {
+        let index = IDENTITY_INDEX.get(seen);
+        if (!index) {
+            index = new Set();
+            IDENTITY_INDEX.set(seen, index);
+        }
+        return index;
+    }
+
+    /**
+     * 部品列挙の予測・重複判定の費用を、走査用の予算とは別の枠に計上する。
+     * 走査用の予算を削らないので、予測で枯渇しても収集済みの項目や後続ポートは
+     * 崩壊しない。枯渇は `capped`（→`limited`）として伝え、走査は止めない。
+     * @param {{predictRemaining?: number}} state
+     * @param {{capped?: boolean}} budget
+     * @param {number} chars
+     * @returns {boolean} 予測枠が残っているか
+     */
+    function chargePredictWork(state, budget, chars) {
+        if (!state) return true;
+        if (state.predictRemaining == null) state.predictRemaining = MAX_GRAPH_WORK;
+        state.predictRemaining -= Math.ceil(chars / COPIED_CHARS_PER_WORK);
+        if (state.predictRemaining <= 0) {
+            state.predictRemaining = 0;
+            if (budget) budget.capped = true;
+            return false;
+        }
+        return true;
+    }
+
     function addUniqueBounded(items, seen, item, budget) {
         // 件数上限は「その一覧が満杯」の意味だけ。作業量の枯渇とは分け、
-        // 後続のポート・サンプラー・出力の処理は止めない。判定は重複キーの
-        // 組み立てより先に行う（大きな本文で無駄に文字列を作らない。共有部品を
-        // 何百もの親が繰り返すグラフでは、この順序で数倍の差が出る）。
+        // 後続のポート・サンプラー・出力の処理は止めない。
         if (items.length >= MAX_SUMMARY_ITEMS) {
+            // 満杯でも「既にある項目」を足そうとしただけなら欠落ではない。
+            // 既出かどうかは完全トークンの seen で判定できる（候補走査をしても
+            // 同じ条件になるため、課金だけが増えて結果は変わらない）。
+            const cappedToken = `${item.label}\0${item.text}\0${item.zeroed === true ? 1 : 0}`;
+            if (seen.has(cappedToken)) return true;
             budget.capped = true;
             return false;
         }
@@ -668,9 +735,11 @@
         const token = `${item.label}\0${item.text}\0${item.zeroed === true ? 1 : 0}`;
         if (seen.has(token)) return true;
         seen.add(token);
+        identityIndexFor(seen).add(identityOf(item));
         items.push(item);
         return true;
     }
+
 
     function ancestors(graph, startId, budget) {
         const seen = new Set();
@@ -1579,6 +1648,10 @@
 
     function textNodesFrom(graph, startId, outputSlot, budget, portName = '', textState = null, options = null) {
         const found = [];
+        // ゼロ化された条件付けは有効なプロンプトではない。同じ走査で後から出る
+        // 有効な本文を件数上限で押し出さないよう、別の入れ物に集めて最後に回す。
+        const zeroedFound = [];
+        const zeroedSeen = new Set();
         const templates = [];
         const templateSeen = new Set();
         // 結合の入れ子段数と、その経路上の結合ノード（循環検出）。
@@ -1607,6 +1680,15 @@
         // 再利用しない）。
         const markCut = () => { cut = true; unsafeCut = true; };
         const addFound = item => {
+            // ゼロ化された条件付けは有効なプロンプトではない。どの経路（担体・
+            // 部品列挙・連結結果・ポートリテラル）でも有効な本文の後ろに回し、
+            // 件数上限で有効な本文を押し出さない。
+            if (item.zeroed === true) {
+                const ok = addUniqueBounded(zeroedFound, zeroedSeen, item, budget);
+                if (!ok) markCut();
+                // found の上限とは無関係なので、呼び出し側の走査は続ける。
+                return true;
+            }
             const ok = addUniqueBounded(found, foundSeen, item, budget);
             if (!ok) markCut();
             return ok;
@@ -1768,6 +1850,8 @@
                         if (!chargeCopyWork(budget, size + overhead)) {
                             // 予算が足りない場合は部品列挙へ落とす（マージしない）。
                             // テンプレート本文と注記は部品列挙側でも落とさない。
+                            // 保持する項目には欠落として注記する。
+                            markCut();
                             partsMode = true;
                             for (const template of nested.templates || []) addTemplate(template);
                             partEntries.push({
@@ -1789,9 +1873,23 @@
                     if (!cachedPart && state.partMemo && (!nested.cut || nested.cacheableCut)) {
                         state.partMemo.set(partKey, nested);
                     }
-                    for (const nestedId of nested.visitedIds || []) subtreeVisited.add(nestedId);
+                    // 併合・複製の量も作業量として計上する（大きな部品を多数の
+                    // 親が共有する構成で、実作業量と limited の申告を一致させる）。
+                    // 併合・複製の費用を計上し、予算が尽きたら大きな複製を続けない
+                    // （ゼロ化・有効本文の振り分けは後段で行う）。
+                    const nestedVisitedIds = nested.visitedIds;
+                    if (nestedVisitedIds && nestedVisitedIds.size > 0 &&
+                        !chargeCopyWork(budget, nestedVisitedIds.size * MERGE_ID_COST_CHARS)) {
+                        markCut();
+                    } else if (nestedVisitedIds) {
+                        for (const nestedId of nestedVisitedIds) subtreeVisited.add(nestedId);
+                    }
                     for (const nestedId of nested.promptNodeIds) promptNodeIds.add(nestedId);
                     for (const template of nested.templates) {
+                        if (!chargeCopyWork(budget, String(template.text || '').length)) {
+                            markCut();
+                            break;
+                        }
                         addTemplate(template);
                     }
                     // テンプレートが部品に混ざった場合は注記として残す。
@@ -1863,16 +1961,66 @@
                 // 部品列挙（未解決入力があった場合と、コピー予算が残っていない
                 // 場合の受け皿）。
                 const emitParts = () => {
+                    // 打ち切りの有無は列挙の途中で決まる（ゼロ化一覧があふれる等）。
+                    // 先に組み立ててから注記を付け、保持した項目のどれにも欠落を
+                    // 伝える（列挙の後半だけ欠けているように見せない）。
+                    const emitted = [];
                     for (const part of partEntries) {
                         for (const entry of part.entries) {
                             const item = {
-                                label: composeLabel(entry.label, ['parts', ...partsNotes, ...(part.notes || [])]),
+                                label: composeLabel(entry.label, [
+                                    'parts', ...partsNotes, ...(part.notes || []),
+                                ]),
                                 text: entry.text,
                             };
                             // 外側がゼロ化されている場合、部品の本文も有効ではない。
                             if (entry.zeroed || zeroed) item.zeroed = true;
-                            if (!addFound(item)) return;
+                            emitted.push(item);
                         }
+                    }
+                    // 実際に落ちる項目があるかだけを見る（重複は欠落ではない）。
+                    // 素形と注記形は同じ項目として数え、既出は枠を消費しない。
+                    // 費用は重複も含めて計上し、繰り返し列挙でも予算で bound する
+                    // （計上に失敗しても欠落扱いにはしない）。
+                    const plan = [];
+                    let lost = false;
+                    for (const bucket of [
+                        { seen: foundSeen, used: found.length, items: emitted.filter(item => item.zeroed !== true) },
+                        { seen: zeroedSeen, used: zeroedFound.length, items: emitted.filter(item => item.zeroed === true) },
+                    ]) {
+                        const known = identityIndexFor(bucket.seen);
+                        const fresh = new Set();
+                        for (const item of bucket.items) {
+                            const cost = Math.min(
+                                String(item.text == null ? '' : item.text).length + String(item.label).length + MERGE_ID_COST_CHARS,
+                                PREDICT_ITEM_COST_CHARS,
+                            );
+                            // 既出でも費用は計上する（無課金だと実作業が bound されない）。
+                            // 計上先は予測専用の枠で、走査用の予算は削らない。
+                            chargePredictWork(state, budget, cost);
+                            const identity = identityOf(item);
+                            if (known.has(identity) || fresh.has(identity)) continue;
+                            if (bucket.used >= MAX_SUMMARY_ITEMS) {
+                                // 上限超過の distinct 項目＝実欠落。
+                                lost = true;
+                                continue;
+                            }
+                            bucket.used += 1;
+                            fresh.add(identity);
+                            plan.push(item);
+                        }
+                    }
+                    const finalNotes = (cut || lost) ? ['incomplete'] : [];
+                    for (const item of plan) {
+                        const next = finalNotes.length > 0
+                            ? { ...item, label: composeLabel(item.label, finalNotes) }
+                            : item;
+                        addFound(next);
+                    }
+                    if (lost) {
+                        // 件数上限による欠落として limited にも反映する。
+                        budget.capped = true;
+                        markCut();
                     }
                 };
                 if (partsMode) {
@@ -1977,7 +2125,7 @@
         // 空と本文あり（または未解決）が混在した走査は「空」ではない。
         const emptyResolved = emptyKind !== '' && !emptyConflict;
         return {
-            entries: found,
+            entries: [...found, ...zeroedFound],
             promptNodeIds,
             templates,
             cut,
@@ -2242,6 +2390,8 @@
 
 
         const budget = { remaining: MAX_GRAPH_WORK, exhausted: false, capped: false, truncated: false };
+        // ゼロ化の印は有効な未接続本文の後ろに回す（一覧の枠を食い尽くさない）。
+        const pendingZeroed = [];
         const result = {
             positive: [], negative: [], unconnected: [], unattributed: [],
             models: [], loras: [], grid: [], facts: [],
@@ -2350,10 +2500,12 @@
                             if (entry.zeroed || portZeroed) {
                                 // ゼロ化された条件付けは有効なプロンプトではない。
                                 // 消さずに、ゼロ化されたことが分かる形で残す。
-                                if (!addUniqueBounded(result.unconnected, resultSeen.unconnected, {
+                                // ゼロ化の印は有効な本文より後ろに回す。一覧の枠を
+                                // 食い尽くして後続の未接続プロンプトを落とさない。
+                                pendingZeroed.push({
                                     label: `${entry.label} (ConditioningZeroOut)`,
                                     text: entry.text,
-                                }, budget)) break;
+                                });
                                 continue;
                             }
                             if (!addUniqueBounded(destination, destinationSeen, entry, budget)) break;
@@ -2544,7 +2696,8 @@
             // 未接続のエンコーダがテンプレートを指している場合は、本文の代わりに
             // テンプレートを帰属不明へ回す。
             for (const template of templates) {
-                if (!addUniqueBounded(result.unattributed, resultSeen.unattributed, template, budget)) break;
+                // 満杯でも収集は止めない（後続の孤立エンコーダを落とさない）。
+                addUniqueBounded(result.unattributed, resultSeen.unattributed, template, budget);
             }
             if (text) {
                 unconnectedCandidates.push({ node, text, notes, consumed: consumed || new Set(), directOrigins });
@@ -2765,10 +2918,14 @@
         for (const candidate of unconnectedCandidates) {
             const id = String(candidate.node.id);
             if (!displayedIds.has(id)) continue;
-            if (!addUniqueBounded(result.unconnected, resultSeen.unconnected, {
+            // 満杯でも走査は続ける（以降の候補の判定・救済を止めない）。
+            addUniqueBounded(result.unconnected, resultSeen.unconnected, {
                 label: candidate.node.title + noteSuffix(candidate.notes),
                 text: candidate.text,
-            }, budget)) break;
+            }, budget);
+        }
+        for (const item of pendingZeroed) {
+            addUniqueBounded(result.unconnected, resultSeen.unconnected, item, budget);
         }
         // 生成アンカーが無い後処理グラフは、意味のある事実だけを抽出する。
         if (!hasGenerationAnchor) {
