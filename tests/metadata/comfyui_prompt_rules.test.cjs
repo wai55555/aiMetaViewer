@@ -2037,3 +2037,114 @@ test('listing invariants hold for generated combinations near the cap', () => {
         assert.equal(result.limited, expectedLost, `round ${round} (${total} items, pool ${poolSize})`);
     }
 });
+
+/* ------- 部品列挙での素形／注記形の混在（emitParts 経路） ------- */
+
+function mixedPartsGraph(relayAItems, relayBItems) {
+    // ゼロ化入りの部品を混ぜて部品列挙（(parts) ラベル）を強制する。
+    const prompt = {
+        relayA: { class_type: 'MysteryRelay', inputs: {} },
+        relayB: { class_type: 'MysteryRelay', inputs: {} },
+        broken: { class_type: 'ConditioningCombine', inputs: { conditioning_1: ['relayA', 0], conditioning_2: ['relayB', 0] } },
+        k: { class_type: 'KSampler', inputs: { seed: 1, positive: ['broken', 0] } },
+        s: { class_type: 'SaveImage', inputs: { images: ['k', 0] } },
+        zb: { class_type: 'CLIPTextEncode', inputs: { text: 'zeroed' } },
+        zbo: { class_type: 'ConditioningZeroOut', inputs: { conditioning: ['zb', 0] } },
+    };
+    relayAItems.forEach(([title, text], index) => {
+        prompt[`a${index}`] = { class_type: 'CLIPTextEncode', title, inputs: { text } };
+        prompt.relayA.inputs[`i${index}`] = [`a${index}`, 0];
+    });
+    relayBItems.forEach(([title, text], index) => {
+        prompt[`b${index}`] = { class_type: 'CLIPTextEncode', title, inputs: { text } };
+        prompt.relayB.inputs[`i${index}`] = [`b${index}`, 0];
+    });
+    prompt.relayB.inputs.zz = ['zbo', 0];
+    return { prompt };
+}
+
+test('an annotated duplicate does not consume a slot (annotated first)', () => {
+    const plain = Array.from({ length: 199 }, (unused, index) => [`t${index}`, `v${index}`]);
+    const result = summarize(mixedPartsGraph([['t0 (incomplete)', 'v0'], ...plain], [['NEWNODE', 'NEW']]));
+    const all = texts(result.positive);
+    assert.equal(new Set(all).size, 200);
+    assert.ok(all.includes('NEW'));
+    assert.equal(result.limited, false);
+    assert.ok(labels(result.positive).every(label => /\(parts\)$/.test(label)));
+});
+
+test('an annotated duplicate does not consume a slot (annotated last)', () => {
+    const plain = Array.from({ length: 199 }, (unused, index) => [`t${index}`, `v${index}`]);
+    const result = summarize(mixedPartsGraph([...plain, ['t0 (incomplete)', 'v0']], [['NEWNODE', 'NEW']]));
+    const all = texts(result.positive);
+    assert.equal(new Set(all).size, 200);
+    assert.ok(all.includes('NEW'));
+    assert.equal(result.limited, false);
+});
+
+test('mixed-form listing invariants hold for generated combinations', () => {
+    let seed = 987654321;
+    const rand = () => {
+        seed = (seed * 1103515245 + 12345) & 0x7fffffff;
+        return seed / 0x7fffffff;
+    };
+    const shuffle = list => {
+        const copy = list.slice();
+        for (let index = copy.length - 1; index > 0; index -= 1) {
+            const swap = Math.floor(rand() * (index + 1));
+            [copy[index], copy[swap]] = [copy[swap], copy[index]];
+        }
+        return copy;
+    };
+    for (let round = 0; round < 10; round += 1) {
+        // 上限（200）に到達する件数を中心に、未満・ちょうど・超過を作る。
+        const distinctCount = [150, 199, 200, 201, 240][round % 5];
+        const items = [];
+        for (let index = 0; index < distinctCount; index += 1) {
+            const annotated = rand() < 0.3;
+            items.push([annotated ? `d${index} (incomplete)` : `d${index}`, `v${index}`]);
+        }
+        // 重複（素形・注記形の混合）をいくつか足す。
+        const duplicates = 1 + Math.floor(rand() * 5);
+        for (let index = 0; index < duplicates; index += 1) {
+            const source = Math.floor(rand() * distinctCount);
+            items.push([rand() < 0.5 ? `d${source} (incomplete)` : `d${source}`, `v${source}`]);
+        }
+        const shuffled = shuffle(items);
+        const half = Math.ceil(shuffled.length / 2);
+        const result = summarize(mixedPartsGraph(shuffled.slice(0, half), shuffled.slice(half)));
+        const kept = texts(result.positive);
+        // 参照実装: 注記を落とした同一性で distinct を数え、上限まで保持。
+        const expectedKept = Math.min(distinctCount, 200);
+        const expectedLost = distinctCount > 200;
+        assert.equal(new Set(kept).size, expectedKept, `round ${round}: distinct ${distinctCount}`);
+        assert.equal(result.limited, expectedLost, `round ${round}: distinct ${distinctCount}`);
+    }
+});
+
+test('repeated listings of a shared part stay bounded by the work budget', () => {
+    // 共有部品（200 件×10,000 字）を 200 回再列挙する。重複の処理も課金されるので
+    // 実作業は予算で頭打ちになる。
+    const prompt = {};
+    for (let index = 0; index < 200; index += 1) {
+        prompt[`e${index}`] = { class_type: 'CLIPTextEncode', inputs: { text: `b${index}-${'x'.repeat(10000)}` } };
+    }
+    prompt.shared = { class_type: 'CLIPTextEncode', inputs: {} };
+    for (let index = 0; index < 200; index += 1) prompt.shared.inputs[`f${index}`] = [`e${index}`, 0];
+    prompt.zb = { class_type: 'CLIPTextEncode', inputs: { text: 'zeroed' } };
+    prompt.zbo = { class_type: 'ConditioningZeroOut', inputs: { conditioning: ['zb', 0] } };
+    const parents = [];
+    for (let index = 0; index < 200; index += 1) {
+        prompt[`p${index}`] = { class_type: 'ConditioningCombine', inputs: { conditioning_1: ['shared', 0], conditioning_2: ['zbo', 0] } };
+        parents.push(`p${index}`);
+    }
+    prompt.top = { class_type: 'MysteryRelay', inputs: {} };
+    parents.forEach((id, index) => { prompt.top.inputs[`p${index}`] = [id, 0]; });
+    prompt.k = { class_type: 'KSampler', inputs: { seed: 1, positive: ['top', 0] } };
+    prompt.s = { class_type: 'SaveImage', inputs: { images: ['k', 0] } };
+    const started = Date.now();
+    const result = summarize({ prompt });
+    const elapsed = Date.now() - started;
+    assert.equal(result.limited, true);
+    assert.ok(elapsed < 3000, `elapsed ${elapsed}ms`);
+});

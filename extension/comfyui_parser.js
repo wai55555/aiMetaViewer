@@ -22,6 +22,8 @@
     const COPIED_CHARS_PER_WORK = 256;
     // 走査結果の併合（訪問済みノード id の複製）1 件あたりの換算文字数。
     const MERGE_ID_COST_CHARS = 64;
+    // 一覧ごとの同一性索引（注記を無視した形）。
+    const IDENTITY_INDEX = new WeakMap();
     // 部品列挙の欠落予測 1 項目あたりに計上する上限文字数（大きな部品を多数
     // 並べても予測だけで予算を食い潰さない）。
     const PREDICT_ITEM_COST_CHARS = 2048;
@@ -660,6 +662,41 @@
         return true;
     }
 
+    /**
+     * ラベル末尾の注記（incomplete / parts / template）を落とした素のラベル。
+     * 素形と注記形を同じ項目として数えるための正規化。
+     * @param {string} label
+     * @returns {string}
+     */
+    function stripLabelNote(label) {
+        return String(label == null ? '' : label)
+            .replace(/ \((?:incomplete|parts|template)(?:, (?:incomplete|parts|template))*\)$/, '');
+    }
+
+    /**
+     * 項目の同一性（注記の有無を無視した形）。素形・注記形の混在重複を
+     * 1 件として数えるために使う。
+     * @param {{label: string, text: string, zeroed?: boolean}} item
+     * @returns {string}
+     */
+    function identityOf(item) {
+        return `${stripLabelNote(item.label)}\0${item.text}\0${item.zeroed === true ? 1 : 0}`;
+    }
+
+    /**
+     * 一覧の同一性索引（注記を無視した形）。追加時に記録する。
+     * @param {Set<string>} seen
+     * @returns {Set<string>}
+     */
+    function identityIndexFor(seen) {
+        let index = IDENTITY_INDEX.get(seen);
+        if (!index) {
+            index = new Set();
+            IDENTITY_INDEX.set(seen, index);
+        }
+        return index;
+    }
+
     function addUniqueBounded(items, seen, item, budget) {
         // 件数上限は「その一覧が満杯」の意味だけ。作業量の枯渇とは分け、
         // 後続のポート・サンプラー・出力の処理は止めない。
@@ -677,6 +714,7 @@
         const token = `${item.label}\0${item.text}\0${item.zeroed === true ? 1 : 0}`;
         if (seen.has(token)) return true;
         seen.add(token);
+        identityIndexFor(seen).add(identityOf(item));
         items.push(item);
         return true;
     }
@@ -1920,35 +1958,33 @@
                         }
                     }
                     // 実際に落ちる項目があるかだけを見る（重複は欠落ではない）。
-                    // 既出（素の形・注記付き形のどちらでも）は上限の枠を消費せず、
-                    // 新規は distinct 件数が上限未満である限り保持する。課金は
-                    // 1 項目 1 回に抑える。
+                    // 素形と注記形は同じ項目として数え、既出は枠を消費しない。
+                    // 費用は重複も含めて計上し、繰り返し列挙でも予算で bound する
+                    // （計上に失敗しても欠落扱いにはしない）。
                     const plan = [];
                     let lost = false;
                     for (const bucket of [
                         { seen: foundSeen, used: found.length, items: emitted.filter(item => item.zeroed !== true) },
                         { seen: zeroedSeen, used: zeroedFound.length, items: emitted.filter(item => item.zeroed === true) },
                     ]) {
+                        const known = identityIndexFor(bucket.seen);
                         const fresh = new Set();
                         for (const item of bucket.items) {
-                            const suffix = String(item.text == null ? '' : item.text);
-                            const plainToken = `${item.label}\0${suffix}\0${item.zeroed === true ? 1 : 0}`;
-                            const annotatedToken = `${composeLabel(item.label, ['incomplete'])}\0${suffix}\0${item.zeroed === true ? 1 : 0}`;
-                            // 既出（どちらの形でも）は枠を消費しない。
-                            if (bucket.seen.has(plainToken) || bucket.seen.has(annotatedToken) || fresh.has(plainToken)) continue;
-                            const cost = Math.min(suffix.length + String(item.label).length + MERGE_ID_COST_CHARS, PREDICT_ITEM_COST_CHARS);
-                            if (!chargeCopyWork(budget, cost)) {
-                                // 予算切れは欠落として扱うが、判定と追加は続ける
-                                // （積める項目を落とさない）。
-                                lost = true;
-                            }
+                            const cost = Math.min(
+                                String(item.text == null ? '' : item.text).length + String(item.label).length + MERGE_ID_COST_CHARS,
+                                PREDICT_ITEM_COST_CHARS,
+                            );
+                            // 既出でも費用は計上する（無課金だと実作業が bound されない）。
+                            chargeCopyWork(budget, cost);
+                            const identity = identityOf(item);
+                            if (known.has(identity) || fresh.has(identity)) continue;
                             if (bucket.used >= MAX_SUMMARY_ITEMS) {
                                 // 上限超過の distinct 項目＝実欠落。
                                 lost = true;
                                 continue;
                             }
                             bucket.used += 1;
-                            fresh.add(plainToken);
+                            fresh.add(identity);
                             plan.push(item);
                         }
                     }
