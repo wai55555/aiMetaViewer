@@ -697,6 +697,27 @@
         return index;
     }
 
+    /**
+     * 部品列挙の予測・重複判定の費用を、走査用の予算とは別の枠に計上する。
+     * 走査用の予算を削らないので、予測で枯渇しても収集済みの項目や後続ポートは
+     * 崩壊しない。枯渇は `capped`（→`limited`）として伝え、走査は止めない。
+     * @param {{predictRemaining?: number}} state
+     * @param {{capped?: boolean}} budget
+     * @param {number} chars
+     * @returns {boolean} 予測枠が残っているか
+     */
+    function chargePredictWork(state, budget, chars) {
+        if (!state) return true;
+        if (state.predictRemaining == null) state.predictRemaining = MAX_GRAPH_WORK;
+        state.predictRemaining -= Math.ceil(chars / COPIED_CHARS_PER_WORK);
+        if (state.predictRemaining <= 0) {
+            state.predictRemaining = 0;
+            if (budget) budget.capped = true;
+            return false;
+        }
+        return true;
+    }
+
     function addUniqueBounded(items, seen, item, budget) {
         // 件数上限は「その一覧が満杯」の意味だけ。作業量の枯渇とは分け、
         // 後続のポート・サンプラー・出力の処理は止めない。
@@ -1975,7 +1996,8 @@
                                 PREDICT_ITEM_COST_CHARS,
                             );
                             // 既出でも費用は計上する（無課金だと実作業が bound されない）。
-                            chargeCopyWork(budget, cost);
+                            // 計上先は予測専用の枠で、走査用の予算は削らない。
+                            chargePredictWork(state, budget, cost);
                             const identity = identityOf(item);
                             if (known.has(identity) || fresh.has(identity)) continue;
                             if (bucket.used >= MAX_SUMMARY_ITEMS) {

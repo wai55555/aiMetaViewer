@@ -2148,3 +2148,74 @@ test('repeated listings of a shared part stay bounded by the work budget', () =>
     assert.equal(result.limited, true);
     assert.ok(elapsed < 3000, `elapsed ${elapsed}ms`);
 });
+
+/* ---------- 予算枯渇時にも収集済みの部品列挙を崩壊させない ---------- */
+
+function sharedListing(parents, extraDistinct = 0) {
+    const prompt = {
+        zb: { class_type: 'CLIPTextEncode', inputs: { text: 'zeroed' } },
+        zbo: { class_type: 'ConditioningZeroOut', inputs: { conditioning: ['zb', 0] } },
+        neg: { class_type: 'CLIPTextEncode', inputs: { text: 'negative text' } },
+        top: { class_type: 'MysteryRelay', inputs: {} },
+        k: { class_type: 'KSampler', inputs: { seed: 1, positive: ['top', 0], negative: ['neg', 0] } },
+        s: { class_type: 'SaveImage', inputs: { images: ['k', 0] } },
+    };
+    for (let index = 0; index < 200; index += 1) {
+        prompt[`e${index}`] = { class_type: 'CLIPTextEncode', inputs: { text: `b${index}-${'x'.repeat(10000)}` } };
+    }
+    prompt.shared = { class_type: 'CLIPTextEncode', inputs: {} };
+    for (let index = 0; index < 200; index += 1) prompt.shared.inputs[`f${index}`] = [`e${index}`, 0];
+    // 実欠落を作るための追加 distinct（共有部品の入力に足す）。
+    for (let extra = 0; extra < extraDistinct; extra += 1) {
+        prompt[`x${extra}`] = { class_type: 'CLIPTextEncode', inputs: { text: `extra${extra}` } };
+        prompt.shared.inputs[`g${extra}`] = [`x${extra}`, 0];
+    }
+    for (let parent = 0; parent < parents; parent += 1) {
+        prompt[`p${parent}`] = { class_type: 'ConditioningCombine', inputs: { conditioning_1: ['shared', 0], conditioning_2: ['zbo', 0] } };
+        prompt.top.inputs[`p${parent}`] = [`p${parent}`, 0];
+    }
+    return { prompt };
+}
+
+test('budget exhaustion does not collapse a collected parts listing', () => {
+    const result = summarize(sharedListing(60));
+    const kept = texts(result.positive);
+    // 収集済みの distinct 200 件が保持され、negative も残る。
+    assert.equal(kept.length, 200);
+    assert.equal(new Set(kept).size, 200);
+    assert.deepEqual(texts(result.negative), ['negative text']);
+    // 実欠落は無いので注記は付かない。
+    assert.ok(labels(result.positive).every(label => !/incomplete/.test(label)), labels(result.positive)[0]);
+});
+
+test('budget exhaustion with a real loss is reported as limited and incomplete', () => {
+    // 201 件目の distinct を足し、上限超過の実欠落を作る。
+    const result = summarize(sharedListing(60, 5));
+    const kept = texts(result.positive);
+    assert.equal(new Set(kept).size, 200);
+    assert.deepEqual(texts(result.negative), ['negative text']);
+    assert.equal(result.limited, true);
+    assert.ok(labels(result.positive).every(label => /\(incomplete/.test(label)), labels(result.positive)[0]);
+});
+
+test('an annotated duplicate already seen in plain form does not take a slot', () => {
+    // 先に素形 199 件を保持し、その後に注記形の既出項目＋新規項目が来る。
+    const plain = Array.from({ length: 199 }, (unused, index) => [`t${index}`, `v${index}`]);
+    const result = summarize(mixedPartsGraph(plain, [['t0 (incomplete)', 'v0'], ['NEWNODE', 'NEW']]));
+    const all = texts(result.positive);
+    assert.equal(new Set(all).size, 200);
+    assert.ok(all.includes('NEW'));
+    assert.equal(result.limited, false);
+    assert.ok(labels(result.positive).every(label => /\(parts\)$/.test(label)));
+});
+
+test('a failed prediction charge does not mark a duplicate as lost', () => {
+    // 繰り返し列挙で予測枠を使い切っても、既出項目の再提示は欠落ではない。
+    const result = summarize(sharedListing(120));
+    const kept = texts(result.positive);
+    assert.equal(new Set(kept).size, 200);
+    assert.deepEqual(texts(result.negative), ['negative text']);
+    // 実欠落が無いので (incomplete) は付かない（予測枠の枯渇は limited のみ）。
+    assert.ok(labels(result.positive).every(label => !/incomplete/.test(label)), labels(result.positive)[0]);
+    assert.equal(result.limited, true);
+});
