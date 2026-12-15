@@ -1961,3 +1961,79 @@ test('a large split listing keeps the negative port usable', () => {
     assert.ok(result.positive.length >= 1);
     assert.deepEqual(texts(result.negative), ['negative text']);
 });
+
+/* ---------- 部品列挙の上限近傍（重複・順序・素形/注記形の混在） ---------- */
+
+function listingGraph(groups) {
+    // 未解決入りの中継で部品列挙を強制し、複数の中継から同じ本文を重複提示する。
+    const prompt = {
+        container: { class_type: 'MysteryRelay', inputs: {} },
+        k: { class_type: 'KSampler', inputs: { seed: 1, positive: ['container', 0] } },
+        s: { class_type: 'SaveImage', inputs: { images: ['k', 0] } },
+    };
+    groups.forEach((texts, group) => {
+        prompt[`relay${group}`] = { class_type: 'MysteryRelay', inputs: {} };
+        texts.forEach((text, index) => {
+            prompt[`g${group}e${index}`] = { class_type: 'CLIPTextEncode', inputs: { text } };
+            prompt[`relay${group}`].inputs[`i${index}`] = [`g${group}e${index}`, 0];
+        });
+        prompt.container.inputs[`g${group}`] = [`relay${group}`, 0];
+    });
+    prompt.container.inputs.unresolved = ['missingNode', 0];
+    return { prompt };
+}
+
+test('a duplicate re-presentation does not push out a new item near the cap', () => {
+    // 先行 199 件＋既出項目 t0 の再提示＋新規 NEW。
+    const distinct = Array.from({ length: 199 }, (unused, index) => `t${index}`);
+    const result = summarize(listingGraph([distinct, ['t0', 'NEW']]));
+    const all = texts(result.positive);
+    assert.equal(new Set(all).size, 200);
+    assert.ok(all.includes('NEW'), 'the new item is kept');
+    assert.equal(result.limited, false);
+});
+
+test('re-listing the same items reports no loss', () => {
+    const distinct = Array.from({ length: 199 }, (unused, index) => `t${index}`);
+    const result = summarize(listingGraph([distinct, ['t199']]));
+    assert.equal(new Set(texts(result.positive)).size, 200);
+    assert.equal(result.limited, false);
+});
+
+test('listing invariants hold for generated combinations near the cap', () => {
+    // 決定的な乱数で重複・順序・件数（上限未満／ちょうど／超過）を混ぜる。
+    let seed = 20240613;
+    const rand = () => {
+        seed = (seed * 1103515245 + 12345) & 0x7fffffff;
+        return seed / 0x7fffffff;
+    };
+    const shuffle = list => {
+        const copy = list.slice();
+        for (let index = copy.length - 1; index > 0; index -= 1) {
+            const swap = Math.floor(rand() * (index + 1));
+            [copy[index], copy[swap]] = [copy[swap], copy[index]];
+        }
+        return copy;
+    };
+    for (let round = 0; round < 12; round += 1) {
+        const total = [150, 199, 200, 201, 250][round % 5];
+        const poolSize = 1 + Math.floor(rand() * total);
+        const pool = Array.from({ length: poolSize }, (unused, index) => `p${index}`);
+        const items = Array.from({ length: total }, () => pool[Math.floor(rand() * poolSize)]);
+        const groups = [];
+        let offset = 0;
+        while (offset < items.length) {
+            const size = Math.min(items.length - offset, 40 + Math.floor(rand() * 80));
+            groups.push(shuffle(items.slice(offset, offset + size)));
+            offset += size;
+        }
+        const result = summarize(listingGraph(groups));
+        const kept = texts(result.positive);
+        const distinctPool = new Set(items);
+        // 参照実装: distinct を上限まで保持し、超過した distinct があれば実欠落。
+        const expectedKept = Math.min(distinctPool.size, 200);
+        const expectedLost = distinctPool.size > 200;
+        assert.equal(new Set(kept).size, expectedKept, `round ${round} (${total} items, pool ${poolSize})`);
+        assert.equal(result.limited, expectedLost, `round ${round} (${total} items, pool ${poolSize})`);
+    }
+});

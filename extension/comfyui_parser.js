@@ -1920,72 +1920,49 @@
                         }
                     }
                     // 実際に落ちる項目があるかだけを見る（重複は欠落ではない）。
-                    // 素の形と注記付き形を 1 回の走査で判定し、課金は 1 項目 1 回に
-                    // 抑える。実際に足すのは判定に使った形（注記付き）と同じ形。
-                    const inspect = () => {
-                        let lostPlain = false;
-                        let lostAnnotated = false;
-                        for (const bucket of [
-                            { seen: foundSeen, length: found.length, items: emitted.filter(item => item.zeroed !== true) },
-                            { seen: zeroedSeen, length: zeroedFound.length, items: emitted.filter(item => item.zeroed === true) },
-                        ]) {
-                            const freshPlain = new Set();
-                            const freshAnnotated = new Set();
-                            let usedPlain = bucket.length;
-                            let usedAnnotated = bucket.length;
-                            for (const item of bucket.items) {
-                                const annotated = composeLabel(item.label, ['incomplete']);
-                                const cost = Math.min(
-                                    String(item.text == null ? '' : item.text).length + String(annotated).length + MERGE_ID_COST_CHARS,
-                                    PREDICT_ITEM_COST_CHARS,
-                                );
-                                if (!chargeCopyWork(budget, cost)) {
-                                    lostPlain = true;
-                                    lostAnnotated = true;
-                                    break;
-                                }
-                                const plainToken = `${item.label}\0${item.text}\0${item.zeroed === true ? 1 : 0}`;
-                                const annotatedToken = `${annotated}\0${item.text}\0${item.zeroed === true ? 1 : 0}`;
-                                if (!lostPlain) {
-                                    if (bucket.seen.has(plainToken) || freshPlain.has(plainToken)) {
-                                        // 既出。
-                                    } else if (usedPlain >= MAX_SUMMARY_ITEMS) {
-                                        lostPlain = true;
-                                    } else {
-                                        freshPlain.add(plainToken);
-                                        usedPlain += 1;
-                                    }
-                                }
-                                if (!lostAnnotated) {
-                                    if (bucket.seen.has(annotatedToken) || freshAnnotated.has(annotatedToken)) {
-                                        // 既出。
-                                    } else if (usedAnnotated >= MAX_SUMMARY_ITEMS) {
-                                        lostAnnotated = true;
-                                    } else {
-                                        freshAnnotated.add(annotatedToken);
-                                        usedAnnotated += 1;
-                                    }
-                                }
+                    // 既出（素の形・注記付き形のどちらでも）は上限の枠を消費せず、
+                    // 新規は distinct 件数が上限未満である限り保持する。課金は
+                    // 1 項目 1 回に抑える。
+                    const plan = [];
+                    let lost = false;
+                    for (const bucket of [
+                        { seen: foundSeen, used: found.length, items: emitted.filter(item => item.zeroed !== true) },
+                        { seen: zeroedSeen, used: zeroedFound.length, items: emitted.filter(item => item.zeroed === true) },
+                    ]) {
+                        const fresh = new Set();
+                        for (const item of bucket.items) {
+                            const suffix = String(item.text == null ? '' : item.text);
+                            const plainToken = `${item.label}\0${suffix}\0${item.zeroed === true ? 1 : 0}`;
+                            const annotatedToken = `${composeLabel(item.label, ['incomplete'])}\0${suffix}\0${item.zeroed === true ? 1 : 0}`;
+                            // 既出（どちらの形でも）は枠を消費しない。
+                            if (bucket.seen.has(plainToken) || bucket.seen.has(annotatedToken) || fresh.has(plainToken)) continue;
+                            const cost = Math.min(suffix.length + String(item.label).length + MERGE_ID_COST_CHARS, PREDICT_ITEM_COST_CHARS);
+                            if (!chargeCopyWork(budget, cost)) {
+                                // 予算切れは欠落として扱うが、判定と追加は続ける
+                                // （積める項目を落とさない）。
+                                lost = true;
                             }
-                            if (lostPlain && lostAnnotated) break;
+                            if (bucket.used >= MAX_SUMMARY_ITEMS) {
+                                // 上限超過の distinct 項目＝実欠落。
+                                lost = true;
+                                continue;
+                            }
+                            bucket.used += 1;
+                            fresh.add(plainToken);
+                            plan.push(item);
                         }
-                        return { lostPlain, lostAnnotated };
-                    };
-                    const { lostPlain, lostAnnotated } = inspect();
-                    // 実際に足す形（注記付き）で欠落するかどうかで注記を決める。
-                    const finalNotes = (cut || lostAnnotated) ? ['incomplete'] : [];
-                    if (lostPlain || lostAnnotated) {
-                        // 件数上限による欠落として limited にも反映する。
-                        budget.capped = true;
-                        markCut();
                     }
-                    for (const item of emitted) {
-                        // 両方の入れ物が満杯なら、以降は積めない（残りは予測済み）。
-                        if (found.length >= MAX_SUMMARY_ITEMS && zeroedFound.length >= MAX_SUMMARY_ITEMS) break;
+                    const finalNotes = (cut || lost) ? ['incomplete'] : [];
+                    for (const item of plan) {
                         const next = finalNotes.length > 0
                             ? { ...item, label: composeLabel(item.label, finalNotes) }
                             : item;
                         addFound(next);
+                    }
+                    if (lost) {
+                        // 件数上限による欠落として limited にも反映する。
+                        budget.capped = true;
+                        markCut();
                     }
                 };
                 if (partsMode) {
