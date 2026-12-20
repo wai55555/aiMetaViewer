@@ -465,18 +465,35 @@ function showResidentNotification(message, durationMs) {
  * @param {*} error
  * @returns {{code: string, message: string}}
  */
+const RETRYABLE_INJECTION_REASONS = Object.freeze([
+    'navigation-mismatch',
+    'style-injection-failed',
+    'not-usable',
+    'invalid-sender',
+    'unknown-module',
+]);
+
 function describeModalOpenFailure(error) {
     const code = error && typeof error.code === 'string' ? error.code : '';
     const message = error && typeof error.message === 'string' ? error.message.toLowerCase() : '';
+    const transientKind = error && typeof error.transientKind === 'string' ? error.transientKind : '';
+    // Service Worker 側の一過性エラー（受信側が起動中など）は再クリックで回復しうる。
+    // 正規化で文面が消えても、保持した種別で切り分けられる。
+    if (transientKind === 'service-worker') {
+        return {
+            code: 'E-RETRY',
+            message: 'Could not open the metadata window. Try again in a moment. (E-RETRY)',
+        };
+    }
     // 孤立（拡張の更新・再読み込み）は再読み込みでしか回復しない。
-    if (message.includes('extension context invalidated') || message.includes('extension context is invalid')) {
+    if (transientKind === 'invalidated' ||
+        message.includes('extension context invalidated') || message.includes('extension context is invalid')) {
         return {
             code: 'E-CONTEXT',
             message: 'Could not open the metadata window. Reload the page to reconnect the extension. (E-CONTEXT)',
             durationMs: 10000,
         };
     }
-    // Service Worker 側の一過性エラー（受信側が起動中など）は再クリックで回復しうる。
     if (message.includes('receiving end does not exist') ||
         message.includes('could not establish connection') ||
         message.includes('message port closed') ||
@@ -492,15 +509,26 @@ function describeModalOpenFailure(error) {
             message: 'Could not open the metadata window. Try again in a moment. (E-TIMEOUT)',
         };
     }
+    // background が返した失敗理由のうち、再クリックで回復しうるもの。
+    const reason = error && typeof error.reason === 'string' ? error.reason : '';
+    if (reason && RETRYABLE_INJECTION_REASONS.includes(reason)) {
+        return {
+            code: 'E-RETRY',
+            message: 'Could not open the metadata window. Try again in a moment. (E-RETRY)',
+            reason,
+        };
+    }
     if (code === 'transient-extension-context') {
-        // 文面からは種別が分からない場合でも、孤立なら再読み込みを案内する。
+        // 文面からは種別が分からない場合は、孤立として再読み込みを案内する。
         return {
             code: 'E-CONTEXT',
             message: 'Could not open the metadata window. Reload the page to reconnect the extension. (E-CONTEXT)',
             durationMs: 10000,
         };
     }
-    return { code: 'E-UI', message: 'Could not open the metadata window. (E-UI)' };
+    const failure = { code: 'E-UI', message: 'Could not open the metadata window. (E-UI)' };
+    if (reason) failure.reason = reason;
+    return failure;
 }
 
 function hideResidentNotification() {
@@ -597,19 +625,23 @@ function attachBadgeClickHandler(badge) {
         }, watchdogMs);
         try {
             // ユーザーの明示操作は、自動呼び出しの失敗回数やクールダウンで
-            // 抑制されない（必ず送信を試みる）。実体（createModal）が既に
-            // ページにあれば送信は要らないので、孤立していてもモーダルを開く
-            // （保持済みのメタデータ表示は拡張との往復なしに成立する）。
-            if (typeof createModal !== 'function') {
-                // 放置中に拡張が更新・再読み込みされ、この常駐スクリプトが孤立して
-                // いれば送信しても回復しない。注入が必要なときだけ孤立を検出して
-                // 案内する（Brave は runtime.id が undefined のまま有効なことが
-                // あるため isExtensionContextOrphaned() で判定する）。
-                if (typeof isExtensionContextOrphaned === 'function' && isExtensionContextOrphaned()) {
-                    const orphaned = new Error('Extension context invalidated');
-                    orphaned.code = 'transient-extension-context';
-                    throw orphaned;
+            // 抑制されない（必ず送信を試みる）。
+            // 放置中に拡張が更新・再読み込みされ、この常駐スクリプトが孤立して
+            // いる場合（Brave は runtime.id が undefined のまま有効なことがある
+            // ため isExtensionContextOrphaned() で判定する）:
+            //  - 実体（createModal）が既にあれば送信は要らないので、そのまま開く。
+            //  - 実体が無ければ送信しても回復しないため、再読み込みを案内する。
+            const orphaned = typeof isExtensionContextOrphaned === 'function' && isExtensionContextOrphaned();
+            if (orphaned) {
+                if (typeof createModal !== 'function') {
+                    const orphanedError = new Error('Extension context invalidated');
+                    orphanedError.code = 'transient-extension-context';
+                    orphanedError.transientKind = 'invalidated';
+                    throw orphanedError;
                 }
+            } else {
+                // 非孤立なら、実体があってもキャッシュ経由で即座に返る（注入だけ
+                // 失敗して実体が残っている状態を修復できる）。
                 await ensureLazyUiModule({ userInitiated: true });
             }
             applyRichBadgePresentation(badge);
@@ -630,7 +662,10 @@ function attachBadgeClickHandler(badge) {
             // （ロード済みなら既存の通知だけを出し、二重に出さない）。
             const failure = describeModalOpenFailure(error);
             if (typeof debugLog === 'function') {
-                debugLog('[AI Meta Viewer] Modal open failed.', { reason: failure.code });
+                const cause = error && typeof error.reason === 'string' ? error.reason : '';
+                debugLog('[AI Meta Viewer] Modal open failed.', cause
+                    ? { reason: failure.code, cause }
+                    : { reason: failure.code });
             }
             if (typeof window.showErrorNotification === 'function') {
                 try { window.showErrorNotification(failure.message, failure.durationMs); } catch (_) { /* ignore */ }

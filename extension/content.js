@@ -116,16 +116,38 @@ function getExtensionMessageErrorText(error) {
     }
 }
 
+// 無効化（再読み込みでしか回復しない）と、Service Worker 側の一過性エラー
+// （再クリックで回復しうる）を区別するためのパターン。
+const INVALIDATED_CONTEXT_ERROR_PATTERNS = Object.freeze([
+    'extension context invalidated',
+    'extension context is invalid',
+]);
+
 function isTransientExtensionContextError(error) {
     if (error && error.code === TRANSIENT_EXTENSION_CONTEXT_ERROR_CODE) return true;
     const message = getExtensionMessageErrorText(error).toLowerCase();
     return message.length > 0 && TRANSIENT_EXTENSION_CONTEXT_ERROR_PATTERNS.some(pattern => message.includes(pattern));
 }
 
-function createTransientExtensionContextError() {
+/**
+ * 一過性エラーの元の種別を返す。文面が失われても案内を切り分けられるよう、
+ * 正規化したエラーにこの種別を載せる。
+ * @returns {'invalidated'|'service-worker'|''}
+ */
+function classifyTransientExtensionContextError(error) {
+    const message = getExtensionMessageErrorText(error).toLowerCase();
+    if (!message) return '';
+    if (INVALIDATED_CONTEXT_ERROR_PATTERNS.some(pattern => message.includes(pattern))) return 'invalidated';
+    if (TRANSIENT_EXTENSION_CONTEXT_ERROR_PATTERNS.some(pattern => message.includes(pattern))) return 'service-worker';
+    return '';
+}
+
+function createTransientExtensionContextError(kind) {
     const error = new Error('Extension context invalidated');
     error.name = 'TransientExtensionContextError';
     error.code = TRANSIENT_EXTENSION_CONTEXT_ERROR_CODE;
+    // 既存呼び出し元は code だけを見る。種別は追加フィールドで保持する。
+    error.transientKind = kind || 'invalidated';
     return error;
 }
 
@@ -1482,9 +1504,8 @@ function isExtensionContextOrphaned() {
         if (typeof chrome === 'undefined' || !chrome || !chrome.runtime) return true;
         if (typeof chrome.runtime.sendMessage !== 'function') return true;
         // Chrome では拡張が更新・再読み込みされると runtime.id が消える。
+        // null・空文字も「id が取れない」だけなので、ここでプローブせず非孤立とする。
         if (chrome.runtime.id !== undefined) return false;
-        // null・空文字は「id が取れない」だけなので、プローブせず非孤立とする。
-        if (chrome.runtime.id === null || chrome.runtime.id === '') return false;
         // Brave は有効な間でも runtime.id が undefined になる。安価な同期 API を
         // 呼んでみて、無効化の例外が出たときだけ孤立と判定する（id の有無だけで
         // 孤立と決めない）。
@@ -1499,7 +1520,8 @@ function isExtensionContextOrphaned() {
         }
         return false;
     } catch (error) {
-        return true;
+        const message = getExtensionMessageErrorText(error).toLowerCase();
+        return ORPHANED_CONTEXT_ERROR_PATTERNS.some(pattern => message.includes(pattern));
     }
 }
 
@@ -1542,7 +1564,7 @@ async function sendMessageToBrave(message) {
                 if (chrome.runtime.lastError) {
                     const lastError = chrome.runtime.lastError;
                     if (isTransientExtensionContextError(lastError)) {
-                        reject(createTransientExtensionContextError());
+                        reject(createTransientExtensionContextError(classifyTransientExtensionContextError(lastError)));
                     } else {
                         reject(new Error(getExtensionMessageErrorText(lastError) || 'Extension message failed'));
                     }
@@ -1554,7 +1576,9 @@ async function sendMessageToBrave(message) {
             if (!isTransientExtensionContextError(e)) {
                 debugLog({ category: 'message', phase: 'content', errorType: 'unknown', retryable: true });
             }
-            reject(isTransientExtensionContextError(e) ? createTransientExtensionContextError() : e);
+            reject(isTransientExtensionContextError(e)
+                ? createTransientExtensionContextError(classifyTransientExtensionContextError(e))
+                : e);
         }
     });
 }

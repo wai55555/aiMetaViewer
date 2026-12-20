@@ -582,7 +582,11 @@ test('orphan detection keeps Brave contexts valid and flags invalidated ones', (
         if (contentSource[index] === '{') depth += 1;
         else if (contentSource[index] === '}') { depth -= 1; if (depth === 0) { end = index + 1; break; } }
     }
-    const source = `${contentSource.slice(start, end)}\nglobalThis.__orphaned = isExtensionContextOrphaned;`;
+    const helperStart = contentSource.indexOf('function getExtensionMessageErrorText(error) {');
+    const helper = contentSource.slice(helperStart, contentSource.indexOf('\n}', helperStart) + 2);
+    const patternStart = contentSource.indexOf('const ORPHANED_CONTEXT_ERROR_PATTERNS');
+    const patterns = contentSource.slice(patternStart, contentSource.indexOf(']);', patternStart) + 3);
+    const source = `${patterns}\n${helper}\n${contentSource.slice(start, end)}\nglobalThis.__orphaned = isExtensionContextOrphaned;`;
     const run = chrome => {
         const ctx = { chrome, Error };
         vm.createContext(ctx);
@@ -730,7 +734,7 @@ test('two user requests joining one hanging request both succeed on retry', asyn
     assert.equal(a.success, true);
     assert.equal(b.success, true);
     // 最初の 1 回 + 再試行 1 回（2 つ目の相乗りは同じ再試行を共有する）。
-    assert.ok(sends >= 2 && sends <= 3, `sends=${sends}`);
+    assert.equal(sends, 2, 'the retry is shared by both joined requests');
 });
 
 test('a user click joining an automatic failure is not counted towards the automatic budget', async () => {
@@ -756,14 +760,18 @@ test('a user click joining an automatic failure is not counted towards the autom
 });
 
 test('an orphaned context still opens the modal when the module body exists', async () => {
-    const { context, created } = loadBadgeController();
+    const { context, created, appended } = loadBadgeController();
     context.isExtensionContextOrphaned = () => true;
-    context.createModal = async () => ({ appendChild() {}, classList: { add() {} } });
+    const modal = { id: 'modal-node', appendChild() {}, classList: { add() {} } };
+    context.createModal = async () => modal;
+    let ensures = 0;
     const { badge, click } = badgeClickHarness(context, {
-        ensure: async () => { throw new Error('should not be called'); },
+        ensure: async () => { ensures += 1; return { success: true }; },
     });
     await click();
     await new Promise(resolve => setImmediate(resolve));
+    assert.equal(ensures, 0, 'no injection request is sent');
+    assert.ok(appended.includes(modal), 'the modal is appended to the page');
     assert.equal(created.filter(node => node.className === 'ai-meta-resident-notice').length, 0, 'no error notice');
     assert.equal(badge._modalCreationInFlight, false);
 });
@@ -907,4 +915,147 @@ test('the UI notification receives the reason-coded message', async () => {
     await new Promise(resolve => setImmediate(resolve));
     assert.equal(notified.length, 1);
     assert.match(notified[0].message, /Could not open the metadata window\. \(E-UI\)$/);
+});
+
+/* ----------- 一過性エラーの種別保持、失敗理由の消費、非孤立時の修復（r2） ----------- */
+
+function loadTransientHarness(lastErrorMessage) {
+    const patternsStart = contentSource.indexOf('const TRANSIENT_EXTENSION_CONTEXT_ERROR_CODE');
+    const patternsEnd = contentSource.indexOf('function setSafeContentField', patternsStart);
+    const sendStart = contentSource.indexOf('async function sendMessageToBrave(message) {');
+    let depth = 0;
+    let sendEnd = sendStart;
+    for (let index = contentSource.indexOf('{', sendStart); index < contentSource.length; index += 1) {
+        if (contentSource[index] === '{') depth += 1;
+        else if (contentSource[index] === '}') { depth -= 1; if (depth === 0) { sendEnd = index + 1; break; } }
+    }
+    const source = `${contentSource.slice(patternsStart, patternsEnd)}\n${contentSource.slice(sendStart, sendEnd)}`;
+    const chrome = {
+        runtime: {
+            sendMessage: (message, callback) => {
+                chrome.runtime.lastError = { message: lastErrorMessage };
+                callback(undefined);
+                chrome.runtime.lastError = null;
+            },
+            lastError: null,
+        },
+    };
+    const ctx = { chrome, Error, Promise, debugLog: () => {} };
+    vm.createContext(ctx);
+    vm.runInContext(source, ctx);
+    return ctx;
+}
+
+test('a receiving-end lastError becomes a retry hint, not a reload prompt', async () => {
+    const transient = loadTransientHarness('Could not establish connection. Receiving end does not exist.');
+    const error = await transient.sendMessageToBrave({ action: 'ensureModule' }).catch(caught => caught);
+    assert.equal(error.code, 'transient-extension-context', 'the existing code is kept');
+    assert.equal(error.transientKind, 'service-worker');
+
+    const { context, created } = loadBadgeController();
+    const { click } = badgeClickHarness(context, { ensure: async () => { throw error; } });
+    await click();
+    await new Promise(resolve => setImmediate(resolve));
+    const notices = created.filter(node => node.className === 'ai-meta-resident-notice');
+    assert.equal(notices.length, 1);
+    assert.match(notices[0].textContent, /\(E-RETRY\)$/);
+});
+
+test('an invalidated lastError still guides a reload end to end', async () => {
+    const transient = loadTransientHarness('Extension context invalidated.');
+    const error = await transient.sendMessageToBrave({ action: 'ensureModule' }).catch(caught => caught);
+    assert.equal(error.code, 'transient-extension-context');
+    assert.equal(error.transientKind, 'invalidated');
+
+    const { context, created } = loadBadgeController();
+    const { click } = badgeClickHarness(context, { ensure: async () => { throw error; } });
+    await click();
+    await new Promise(resolve => setImmediate(resolve));
+    const notices = created.filter(node => node.className === 'ai-meta-resident-notice');
+    assert.equal(notices.length, 1);
+    assert.match(notices[0].textContent, /\(E-CONTEXT\)$/);
+});
+
+test('an injection failure reason from the background is surfaced in the notice and log', async () => {
+    const { context, created } = loadBadgeController();
+    const logged = [];
+    context.debugLog = (...args) => logged.push(args);
+    const failure = new Error('Lazy module injection failed');
+    failure.code = 'lazy-module-injection-failed';
+    failure.reason = 'style-injection-failed';
+    const { click } = badgeClickHarness(context, { ensure: async () => { throw failure; } });
+    await click();
+    await new Promise(resolve => setImmediate(resolve));
+    const notices = created.filter(node => node.className === 'ai-meta-resident-notice');
+    assert.equal(notices.length, 1);
+    assert.match(notices[0].textContent, /\(E-RETRY\)$/);
+    const modalLog = logged.find(args => args[0] === '[AI Meta Viewer] Modal open failed.');
+    assert.ok(modalLog, 'the failure is logged');
+    assert.equal(modalLog[1].reason, 'E-RETRY');
+    assert.equal(modalLog[1].cause, 'style-injection-failed');
+});
+
+test('an unusable module response suggests a retry', async () => {
+    const { context, created } = loadBadgeController();
+    const failure = new Error('Lazy module injection failed');
+    failure.code = 'lazy-module-injection-failed';
+    failure.reason = 'not-usable';
+    const { click } = badgeClickHarness(context, { ensure: async () => { throw failure; } });
+    await click();
+    await new Promise(resolve => setImmediate(resolve));
+    const notices = created.filter(node => node.className === 'ai-meta-resident-notice');
+    assert.match(notices[0].textContent, /\(E-RETRY\)$/);
+});
+
+test('an existing module body still goes through ensure when the context is valid', async () => {
+    const { context } = loadBadgeController();
+    context.isExtensionContextOrphaned = () => false;
+    let ensures = 0;
+    context.ensureLazyUiModule = async () => { ensures += 1; return { success: true }; };
+    context.createModal = async () => ({ appendChild() {}, classList: { add() {} } });
+    const { click } = badgeClickHarness(context);
+    await click();
+    await new Promise(resolve => setImmediate(resolve));
+    // 注入済みでも ensure を通す（style 注入失敗などから修復できる）。
+    assert.equal(ensures, 1);
+});
+
+test('the reload guidance duration is passed to the UI notification as well', async () => {
+    const { context } = loadBadgeController();
+    const notified = [];
+    context.showErrorNotification = (message, durationMs) => notified.push({ message, durationMs });
+    const invalidated = new Error('Extension context invalidated');
+    invalidated.code = 'transient-extension-context';
+    invalidated.transientKind = 'invalidated';
+    const { click } = badgeClickHarness(context, { ensure: async () => { throw invalidated; } });
+    await click();
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(notified.length, 1);
+    assert.match(notified[0].message, /\(E-CONTEXT\)$/);
+    assert.equal(notified[0].durationMs, 10000);
+});
+
+test('orphan detection does not treat an unrelated thrown error as orphaned', () => {
+    const start = contentSource.indexOf('function isExtensionContextOrphaned() {');
+    let depth = 0;
+    let end = start;
+    for (let index = contentSource.indexOf('{', start); index < contentSource.length; index += 1) {
+        if (contentSource[index] === '{') depth += 1;
+        else if (contentSource[index] === '}') { depth -= 1; if (depth === 0) { end = index + 1; break; } }
+    }
+    const helperStart = contentSource.indexOf('function getExtensionMessageErrorText(error) {');
+    const helper = contentSource.slice(helperStart, contentSource.indexOf('\n}', helperStart) + 2);
+    const patternStart = contentSource.indexOf('const ORPHANED_CONTEXT_ERROR_PATTERNS');
+    const patterns = contentSource.slice(patternStart, contentSource.indexOf(']);', patternStart) + 3);
+    const source = `${patterns}\n${helper}\n${contentSource.slice(start, end)}\nglobalThis.__orphaned = isExtensionContextOrphaned;`;
+    // chrome.runtime へのアクセス自体が無関係な例外を投げる場合。
+    const ctx = {
+        chrome: {
+            get runtime() { throw new Error('boom'); },
+        },
+        Error,
+    };
+    vm.createContext(ctx);
+    vm.runInContext(source, ctx);
+    assert.equal(ctx.__orphaned(), false);
 });
