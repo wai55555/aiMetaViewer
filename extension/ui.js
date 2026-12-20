@@ -89,7 +89,7 @@ function updateBadge(badge, metadata, isError = false) {
  * エラー通知を表示（設定で有効な場合のみ）
  * @param {string} message - エラーメッセージ
  */
-function showErrorNotification(message) {
+function showErrorNotification(message, durationMs) {
     if (!document.body) return;
 
     // 設定で無効な場合は何もしない（呼び出し元で制御するが念のため）
@@ -99,7 +99,8 @@ function showErrorNotification(message) {
 
     document.body.appendChild(notification);
 
-    // 3秒後に消える
+    // 既定は 3 秒。長めに読ませたい案内は呼び出し側が durationMs を渡す。
+    const lifetime = Number(durationMs) > 0 ? Number(durationMs) : 3000;
     setTimeout(() => {
         notification.style.opacity = '0';
         notification.style.transform = 'translateY(10px)';
@@ -108,7 +109,7 @@ function showErrorNotification(message) {
                 notification.parentNode.removeChild(notification);
             }
         });
-    }, 3000);
+    }, lifetime);
 }
 
 /**
