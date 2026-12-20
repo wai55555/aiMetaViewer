@@ -458,6 +458,37 @@ function showResidentNotification(message) {
     }
 }
 
+/**
+ * モーダルを開けなかったときの短い理由コードと案内文面。
+ * コンテキスト無効化（拡張の更新・再読み込み）は再読み込みでしか回復しない。
+ * @param {*} error
+ * @returns {{code: string, message: string}}
+ */
+function describeModalOpenFailure(error) {
+    const code = error && typeof error.code === 'string' ? error.code : '';
+    const message = error && typeof error.message === 'string' ? error.message.toLowerCase() : '';
+    const transient = code === 'transient-extension-context' ||
+        typeof isTransientExtensionContextError === 'function' && isTransientExtensionContextError(error) ||
+        message.includes('extension context invalidated') ||
+        message.includes('receiving end does not exist') ||
+        message.includes('could not establish connection') ||
+        message.includes('message port closed') ||
+        message.includes('message channel closed');
+    if (transient) {
+        return {
+            code: 'E-CONTEXT',
+            message: 'Could not open the metadata window. Reload the page to reconnect the extension. (E-CONTEXT)',
+        };
+    }
+    if (code === 'lazy-module-injection-timeout') {
+        return {
+            code: 'E-TIMEOUT',
+            message: 'Could not open the metadata window. Try again in a moment. (E-TIMEOUT)',
+        };
+    }
+    return { code: 'E-UI', message: 'Could not open the metadata window. (E-UI)' };
+}
+
 function hideResidentNotification() {
     residentNoticeTimer = null;
     const notice = residentNotice;
@@ -541,6 +572,15 @@ function attachBadgeClickHandler(badge) {
         try {
             // ユーザーの明示操作は、自動呼び出しの失敗回数やクールダウンで
             // 抑制されない（必ず送信を試みる）。
+            // 放置中に拡張が更新・再読み込みされ、この常駐スクリプトが孤立して
+            // いれば送信しても回復しない。クリックの時点で孤立を検出して案内する
+            // （Brave は runtime.id が undefined のまま有効なことがあるため
+            // isExtensionContextOrphaned() で判定する）。
+            if (typeof isExtensionContextOrphaned === 'function' && isExtensionContextOrphaned()) {
+                const orphaned = new Error('Extension context invalidated');
+                orphaned.code = 'transient-extension-context';
+                throw orphaned;
+            }
             await ensureLazyUiModule({ userInitiated: true });
             applyRichBadgePresentation(badge);
             const modal = await createModal(currentMetadata, originalUrl, {
@@ -558,10 +598,14 @@ function attachBadgeClickHandler(badge) {
             }
             // ui.js が読めていない場合は通知関数も無い。常駐側の通知で必ず知らせる
             // （ロード済みなら既存の通知だけを出し、二重に出さない）。
+            const failure = describeModalOpenFailure(error);
+            if (typeof debugLog === 'function') {
+                debugLog('[AI Meta Viewer] Modal open failed.', { reason: failure.code });
+            }
             if (typeof window.showErrorNotification === 'function') {
-                try { window.showErrorNotification('Could not open the metadata window.'); } catch (_) { /* ignore */ }
+                try { window.showErrorNotification(failure.message); } catch (_) { /* ignore */ }
             } else {
-                showResidentNotification('Could not open the metadata window.');
+                showResidentNotification(failure.message);
             }
         } finally {
             clearTimeout(creationWatchdog);

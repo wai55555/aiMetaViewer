@@ -160,7 +160,9 @@ test('the resident side shows its own notice only when the UI module is missing'
     assert.match(badgeSource, /function showResidentNotification\(message\)/);
     assert.match(stylesSource, /\.ai-meta-resident-notice \{/);
     assert.match(badgeSource, /if \(typeof window\.showErrorNotification === 'function'\) \{/);
-    assert.match(badgeSource, /showResidentNotification\('Could not open the metadata window\.'\);/);
+    // 失敗通知は短い理由コード付きの文面を出す。
+    assert.match(badgeSource, /showResidentNotification\(failure\.message\);/);
+    assert.match(badgeSource, /Could not open the metadata window\. Reload the page to reconnect the extension\. \(E-CONTEXT\)/);
 
     // クリック直後の処理中表示は、成功・失敗のどちらでも戻す。
     assert.match(badgeSource, /function markBadgeBusy\(badge\)/);
@@ -424,4 +426,163 @@ test('a throwing queue health check does not skip the lazy client check', () => 
     );
     context.__run('pageshow');
     assert.deepEqual(calls, ['queue', 'client:pageshow'], 'both checks run in the same lifecycle event');
+});
+
+/* --------- 放置後のコンテキスト無効化・タイムアウト再試行・孤立検出 --------- */
+
+function clickBadgeWithError(context, thrown) {
+    const listeners = {};
+    const badge = {
+        _metadata: { parameters: 'steps: 20' },
+        _originalUrl: 'https://example.test/a.png',
+        _mediaType: 'image',
+        _postId: '',
+        textContent: 'View Metadata',
+        dataset: {},
+        setAttribute(name, value) { this.dataset[name] = value; },
+        removeAttribute(name) { delete this.dataset[name]; },
+        addEventListener: (type, handler) => { listeners[type] = handler; },
+    };
+    let ensured = 0;
+    context.ensureLazyUiModule = async () => { ensured += 1; throw thrown; };
+    context.attachBadgeClickHandler(badge);
+    return { badge, ensured: () => ensured, click: () => listeners.click({ preventDefault() {}, stopPropagation() {} }) };
+}
+
+test('an invalidated extension context asks for a page reload with a reason code', async () => {
+    const { context, created } = loadBadgeController();
+    const invalidated = new Error('Extension context invalidated');
+    invalidated.code = 'transient-extension-context';
+    const { click } = clickBadgeWithError(context, invalidated);
+    await click();
+    await new Promise(resolve => setImmediate(resolve));
+    const notices = created.filter(node => node.className === 'ai-meta-resident-notice');
+    assert.equal(notices.length, 1);
+    assert.match(notices[0].textContent, /Reload the page to reconnect the extension/);
+    assert.match(notices[0].textContent, /\(E-CONTEXT\)$/);
+});
+
+test('a timeout failure carries its own reason code', async () => {
+    const { context, created } = loadBadgeController();
+    const timeout = new Error('Lazy module injection failed');
+    timeout.code = 'lazy-module-injection-timeout';
+    const { click } = clickBadgeWithError(context, timeout);
+    await click();
+    await new Promise(resolve => setImmediate(resolve));
+    const notices = created.filter(node => node.className === 'ai-meta-resident-notice');
+    assert.equal(notices.length, 1);
+    assert.match(notices[0].textContent, /\(E-TIMEOUT\)$/);
+});
+
+test('an orphaned resident script is detected before asking for the UI module', async () => {
+    const { context, created } = loadBadgeController();
+    context.isExtensionContextOrphaned = () => true;
+    const { ensured, click } = clickBadgeWithError(context, new Error('should not be used'));
+    await click();
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(ensured(), 0, 'the injection request is skipped');
+    const notices = created.filter(node => node.className === 'ai-meta-resident-notice');
+    assert.equal(notices.length, 1);
+    assert.match(notices[0].textContent, /\(E-CONTEXT\)$/);
+});
+
+test('a user-initiated timeout is retried once and can still succeed', async () => {
+    const context = loadRuntime();
+    let sends = 0;
+    const client = context.createLazyModuleClient({
+        moduleName: 'ui',
+        sendMessage: () => {
+            sends += 1;
+            if (sends === 1) return new Promise(() => {});
+            return Promise.resolve({ success: true });
+        },
+        isReady: () => false,
+        getUrl: () => 'https://example.test/page',
+        now: () => 0,
+        requestTimeoutMs: 5,
+    });
+    const result = await client.ensure({ userInitiated: true });
+    assert.equal(result.success, true);
+    assert.equal(sends, 2, 'the timed-out request is retried once');
+});
+
+test('a user-initiated timeout stops after one retry', async () => {
+    const context = loadRuntime();
+    let sends = 0;
+    const client = context.createLazyModuleClient({
+        moduleName: 'ui',
+        sendMessage: () => { sends += 1; return new Promise(() => {}); },
+        isReady: () => false,
+        getUrl: () => 'https://example.test/page',
+        now: () => 0,
+        requestTimeoutMs: 5,
+    });
+    await assert.rejects(client.ensure({ userInitiated: true }), error => error.code === 'lazy-module-injection-timeout');
+    assert.equal(sends, 2, 'retried exactly once');
+});
+
+test('an automatic timeout is not retried', async () => {
+    const context = loadRuntime();
+    let sends = 0;
+    const client = context.createLazyModuleClient({
+        moduleName: 'ui',
+        sendMessage: () => { sends += 1; return new Promise(() => {}); },
+        isReady: () => false,
+        getUrl: () => 'https://example.test/page',
+        now: () => 0,
+        requestTimeoutMs: 5,
+    });
+    await assert.rejects(client.ensure(), /Lazy module injection failed/);
+    assert.equal(sends, 1);
+});
+
+test('a ready flag without the module body is not treated as loaded', async () => {
+    const context = loadRuntime();
+    let sends = 0;
+    let notReady = 0;
+    const client = context.createLazyModuleClient({
+        moduleName: 'ui',
+        sendMessage: async () => { sends += 1; return { success: true }; },
+        isReady: () => true,
+        isModuleUsable: () => false,
+        markNotReady: () => { notReady += 1; },
+        getUrl: () => 'https://example.test/page',
+        now: () => 0,
+    });
+    const result = await client.ensure();
+    assert.equal(result.success, true);
+    assert.equal(sends, 1, 'the module is injected again when only the flag is set');
+    assert.equal(notReady, 1);
+});
+
+test('orphan detection keeps Brave contexts valid and flags invalidated ones', () => {
+    const start = contentSource.indexOf('function isExtensionContextOrphaned() {');
+    assert.ok(start > 0);
+    let depth = 0;
+    let end = start;
+    for (let index = contentSource.indexOf('{', start); index < contentSource.length; index += 1) {
+        if (contentSource[index] === '{') depth += 1;
+        else if (contentSource[index] === '}') { depth -= 1; if (depth === 0) { end = index + 1; break; } }
+    }
+    const source = `${contentSource.slice(start, end)}\nglobalThis.__orphaned = isExtensionContextOrphaned;`;
+    const run = chrome => {
+        const ctx = { chrome, Error };
+        vm.createContext(ctx);
+        vm.runInContext(source, ctx);
+        return ctx.__orphaned();
+    };
+    // Brave: runtime.id は undefined でも有効（getManifest が同期で返る）。
+    assert.equal(run({ runtime: { id: undefined, sendMessage: () => {}, getManifest: () => ({ version: '2.0.2' }) } }), false);
+    // Chrome の有効なコンテキスト（id あり）。
+    assert.equal(run({ runtime: { id: 'abcdef', sendMessage: () => {} } }), false);
+    // 無効化: id が消え、同期 API が投げる。
+    assert.equal(run({
+        runtime: {
+            id: undefined,
+            sendMessage: () => {},
+            getManifest: () => { throw new Error('Extension context invalidated'); },
+        },
+    }), true);
+    // runtime 自体が消えた場合。
+    assert.equal(run(undefined), true);
 });

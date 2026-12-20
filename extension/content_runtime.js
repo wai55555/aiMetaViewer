@@ -184,6 +184,13 @@
             return error;
         }
 
+        function injectionTimeoutError() {
+            // 文面は従来と同じ（呼び出し側の表示はコードで切り分ける）。
+            const error = new Error('Lazy module injection failed');
+            error.code = 'lazy-module-injection-timeout';
+            return error;
+        }
+
         // URL が変われば失敗回数を数え直す。同じ URL で上限に達したら
         // クールダウンが明けるまで注入要求を送らない。
         function retryAllowed() {
@@ -208,9 +215,20 @@
          */
         function ensure(ensureOptions = {}) {
             const userInitiated = Boolean(ensureOptions && ensureOptions.userInitiated === true);
-            if (loaded || readyNow()) {
+            const attempt = Number(ensureOptions && ensureOptions.attempt) > 0
+                ? Number(ensureOptions.attempt)
+                : 0;
+            // 成功判定には実体（createModal 等）の有無も含める。ready フラグだけ
+            // 立って初期化が途中で止まった状態を「ロード済み」と見なさない。
+            if ((loaded || readyNow()) && usableNow()) {
                 loaded = true;
                 return Promise.resolve({ success: true, cached: true });
+            }
+            if (readyNow() && !usableNow()) {
+                loaded = false;
+                if (markNotReady) {
+                    try { markNotReady('unusable'); } catch (error) { /* ignore */ }
+                }
             }
             // 進行中の要求は、同じ URL のためのものだけを共有する。SPA 遷移後は
             // 旧 URL の要求が navigation-mismatch で失敗するため、新しい URL の
@@ -240,7 +258,7 @@
                     sendMessage({ action: 'ensureModule', module: moduleName }),
                     new Promise((resolve, reject) => {
                         timeoutId = setTimeout(
-                            () => reject(injectionFailedError()),
+                            () => reject(injectionTimeoutError()),
                             requestTimeoutMs
                         );
                     }),
@@ -281,7 +299,14 @@
             inFlightUrl = requestUrl;
             inFlightStartedAt = requestState.startedAt;
             currentRequest = requestState;
-            return request;
+            // ユーザー起点の注入要求がタイムアウトした場合は 1 回だけ自動再試行する
+            // （Service Worker の冷間起動が 8 秒を超えることがあるため）。
+            return request.catch((error) => {
+                if (userInitiated && attempt === 0 && error && error.code === 'lazy-module-injection-timeout') {
+                    return ensure({ userInitiated: true, attempt: 1 });
+                }
+                throw error;
+            });
         }
 
         /**
