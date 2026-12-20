@@ -178,9 +178,11 @@
             lastFailureAt = 0;
         }
 
-        function injectionFailedError() {
+        function injectionFailedError(reason) {
             const error = new Error('Lazy module injection failed');
             error.code = 'lazy-module-injection-failed';
+            // background が返した失敗理由（navigation-mismatch 等）を保持する。
+            if (typeof reason === 'string' && reason) error.reason = reason;
             return error;
         }
 
@@ -215,9 +217,28 @@
          */
         function ensure(ensureOptions = {}) {
             const userInitiated = Boolean(ensureOptions && ensureOptions.userInitiated === true);
-            const attempt = Number(ensureOptions && ensureOptions.attempt) > 0
-                ? Number(ensureOptions.attempt)
-                : 0;
+            return runEnsure(userInitiated, userInitiated);
+        }
+
+        /**
+         * ユーザー起点の要求がタイムアウトした場合だけ 1 回再試行する。
+         * 自動呼び出しと、再試行の内部呼び出しでは再試行しない。
+         * @param {Promise} promise
+         * @param {boolean} userInitiated
+         * @param {boolean} allowRetry
+         * @returns {Promise}
+         */
+        function withUserRetry(promise, userInitiated, allowRetry) {
+            if (!userInitiated || !allowRetry) return promise;
+            return promise.catch((error) => {
+                if (error && error.code === 'lazy-module-injection-timeout') {
+                    return runEnsure(true, false);
+                }
+                throw error;
+            });
+        }
+
+        function runEnsure(userInitiated, allowRetry) {
             // 成功判定には実体（createModal 等）の有無も含める。ready フラグだけ
             // 立って初期化が途中で止まった状態を「ロード済み」と見なさない。
             if ((loaded || readyNow()) && usableNow()) {
@@ -237,7 +258,11 @@
             if (inFlight && inFlightUrl === currentUrl) {
                 // タイマーの発火を待たず、期限切れの要求はここで切り離す。
                 if (inFlightStartedAt >= 0 && (now() - inFlightStartedAt) < requestTimeoutMs) {
-                    return inFlight;
+                    // 自動要求に相乗りしたユーザー操作も、タイムアウト時は 1 回
+                    // 再試行できるようにする。相乗りは「ユーザー関与」なので、
+                    // この要求の失敗を自動側の失敗回数には数えない。
+                    if (userInitiated && currentRequest) currentRequest.userJoined = true;
+                    return withUserRetry(inFlight, userInitiated, allowRetry);
                 }
                 abandonInFlight();
             }
@@ -265,7 +290,15 @@
                 ]))
                 .then((response) => {
                     if (!response || response.success !== true) {
-                        throw injectionFailedError();
+                        throw injectionFailedError(response && typeof response.error === 'string' ? response.error : '');
+                    }
+                    // 応答が成功でも実体が無ければロード済みとは見なさない。
+                    if (!usableNow()) {
+                        loaded = false;
+                        if (markNotReady) {
+                            try { markNotReady('unusable'); } catch (error) { /* ignore */ }
+                        }
+                        throw injectionFailedError('not-usable');
                     }
                     loaded = true;
                     failures = 0;
@@ -277,7 +310,8 @@
                     // 数えないとクールダウンに到達せず、応答しない Service Worker
                     // に対して毎回タイムアウト分待ち続けることになる。
                     // 見切られた要求（abandoned）と、ユーザー起点の失敗は数えない。
-                    if (!requestState.abandoned && !userInitiated && requestState.sequence === requestSequence) {
+                    if (!requestState.abandoned && !userInitiated && !requestState.userJoined &&
+                        requestState.sequence === requestSequence) {
                         failures += 1;
                         lastFailureAt = now();
                         failureUrl = requestUrl;
@@ -301,12 +335,7 @@
             currentRequest = requestState;
             // ユーザー起点の注入要求がタイムアウトした場合は 1 回だけ自動再試行する
             // （Service Worker の冷間起動が 8 秒を超えることがあるため）。
-            return request.catch((error) => {
-                if (userInitiated && attempt === 0 && error && error.code === 'lazy-module-injection-timeout') {
-                    return ensure({ userInitiated: true, attempt: 1 });
-                }
-                throw error;
-            });
+            return withUserRetry(request, userInitiated, allowRetry);
         }
 
         /**
@@ -353,7 +382,7 @@
             ensure,
             healthCheck,
             resetFailures,
-            isLoaded: () => loaded || readyNow(),
+            isLoaded: () => (loaded || readyNow()) && usableNow(),
             failureCount: () => failures,
         };
     }

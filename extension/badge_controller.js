@@ -433,15 +433,16 @@ function updateBadgeInPlace(badge, metadata, originalUrl, mediaType, postId, ful
 let residentNotice = null;
 let residentNoticeTimer = null;
 
-function showResidentNotification(message) {
+function showResidentNotification(message, durationMs) {
     if (!document.body || typeof document.createElement !== 'function') return null;
     const text = typeof message === 'string' && message ? message : 'Something went wrong.';
+    const lifetime = Number(durationMs) > 0 ? Number(durationMs) : 4000;
     try {
         // 既に出ている通知は使い回し、消えるタイマーだけ延ばす。
         if (residentNotice && residentNotice.isConnected !== false) {
             residentNotice.textContent = text;
             if (residentNoticeTimer !== null) clearTimeout(residentNoticeTimer);
-            residentNoticeTimer = setTimeout(hideResidentNotification, 4000);
+            residentNoticeTimer = setTimeout(hideResidentNotification, lifetime);
             return residentNotice;
         }
         const notice = document.createElement('div');
@@ -451,7 +452,7 @@ function showResidentNotification(message) {
         document.body.appendChild(notice);
         residentNotice = notice;
         if (residentNoticeTimer !== null) clearTimeout(residentNoticeTimer);
-        residentNoticeTimer = setTimeout(hideResidentNotification, 4000);
+        residentNoticeTimer = setTimeout(hideResidentNotification, lifetime);
         return notice;
     } catch (error) {
         return null;
@@ -467,23 +468,36 @@ function showResidentNotification(message) {
 function describeModalOpenFailure(error) {
     const code = error && typeof error.code === 'string' ? error.code : '';
     const message = error && typeof error.message === 'string' ? error.message.toLowerCase() : '';
-    const transient = code === 'transient-extension-context' ||
-        typeof isTransientExtensionContextError === 'function' && isTransientExtensionContextError(error) ||
-        message.includes('extension context invalidated') ||
-        message.includes('receiving end does not exist') ||
-        message.includes('could not establish connection') ||
-        message.includes('message port closed') ||
-        message.includes('message channel closed');
-    if (transient) {
+    // 孤立（拡張の更新・再読み込み）は再読み込みでしか回復しない。
+    if (message.includes('extension context invalidated') || message.includes('extension context is invalid')) {
         return {
             code: 'E-CONTEXT',
             message: 'Could not open the metadata window. Reload the page to reconnect the extension. (E-CONTEXT)',
+            durationMs: 10000,
+        };
+    }
+    // Service Worker 側の一過性エラー（受信側が起動中など）は再クリックで回復しうる。
+    if (message.includes('receiving end does not exist') ||
+        message.includes('could not establish connection') ||
+        message.includes('message port closed') ||
+        message.includes('message channel closed')) {
+        return {
+            code: 'E-RETRY',
+            message: 'Could not open the metadata window. Try again in a moment. (E-RETRY)',
         };
     }
     if (code === 'lazy-module-injection-timeout') {
         return {
             code: 'E-TIMEOUT',
             message: 'Could not open the metadata window. Try again in a moment. (E-TIMEOUT)',
+        };
+    }
+    if (code === 'transient-extension-context') {
+        // 文面からは種別が分からない場合でも、孤立なら再読み込みを案内する。
+        return {
+            code: 'E-CONTEXT',
+            message: 'Could not open the metadata window. Reload the page to reconnect the extension. (E-CONTEXT)',
+            durationMs: 10000,
         };
     }
     return { code: 'E-UI', message: 'Could not open the metadata window. (E-UI)' };
@@ -541,6 +555,8 @@ function markBadgeBusy(badge) {
  * バッジにクリックイベント（モーダル表示）を登録する
  * @param {HTMLElement} badge
  */
+let badgeClickTokenSeq = 0;
+
 function attachBadgeClickHandler(badge) {
     badge.addEventListener('click', async (e) => {
         e.preventDefault();
@@ -557,31 +573,45 @@ function attachBadgeClickHandler(badge) {
         if (!currentMetadata || !document.body) return;
 
         badge._modalCreationInFlight = true;
+        const clickToken = String(++badgeClickTokenSeq);
+        badge._modalCreationToken = clickToken;
         const restoreBadge = markBadgeBusy(badge);
         // 生成が返ってこない（拡張のコンテキスト無効化など）場合でも、
-        // 次のクリックを永久に塞がないよう必ず解除する。
+        // 次のクリックを永久に塞がないよう必ず解除する。ユーザー起点の注入は
+        // タイムアウト時に 1 回再試行するため、その 2 回分＋余裕を待つ。
+        const requestTimeoutMs = Number(window.LAZY_MODULE_RETRY_DEFAULTS && window.LAZY_MODULE_RETRY_DEFAULTS.requestTimeoutMs) > 0
+            ? Number(window.LAZY_MODULE_RETRY_DEFAULTS.requestTimeoutMs)
+            : 8000;
+        const defaultWatchdogMs = requestTimeoutMs * 2 + 4000;
         const watchdogMs = Number(window.__aiMetaViewerModalWatchdogMs) > 0
             ? Number(window.__aiMetaViewerModalWatchdogMs)
-            : 8000;
+            : defaultWatchdogMs;
         const creationWatchdog = setTimeout(() => {
             // 生成が返らないまま次のクリックを受け付けるので、表示もここで戻す
-            // （「Opening…」が残らないようにする）。
+            // （「Opening…」が残らないようにする）。後から始まったクリックの
+            // ガードは消さない。
+            if (badge._modalCreationToken !== clickToken) return;
+            delete badge._modalCreationToken;
             badge._modalCreationInFlight = false;
             restoreBadge();
         }, watchdogMs);
         try {
             // ユーザーの明示操作は、自動呼び出しの失敗回数やクールダウンで
-            // 抑制されない（必ず送信を試みる）。
-            // 放置中に拡張が更新・再読み込みされ、この常駐スクリプトが孤立して
-            // いれば送信しても回復しない。クリックの時点で孤立を検出して案内する
-            // （Brave は runtime.id が undefined のまま有効なことがあるため
-            // isExtensionContextOrphaned() で判定する）。
-            if (typeof isExtensionContextOrphaned === 'function' && isExtensionContextOrphaned()) {
-                const orphaned = new Error('Extension context invalidated');
-                orphaned.code = 'transient-extension-context';
-                throw orphaned;
+            // 抑制されない（必ず送信を試みる）。実体（createModal）が既に
+            // ページにあれば送信は要らないので、孤立していてもモーダルを開く
+            // （保持済みのメタデータ表示は拡張との往復なしに成立する）。
+            if (typeof createModal !== 'function') {
+                // 放置中に拡張が更新・再読み込みされ、この常駐スクリプトが孤立して
+                // いれば送信しても回復しない。注入が必要なときだけ孤立を検出して
+                // 案内する（Brave は runtime.id が undefined のまま有効なことが
+                // あるため isExtensionContextOrphaned() で判定する）。
+                if (typeof isExtensionContextOrphaned === 'function' && isExtensionContextOrphaned()) {
+                    const orphaned = new Error('Extension context invalidated');
+                    orphaned.code = 'transient-extension-context';
+                    throw orphaned;
+                }
+                await ensureLazyUiModule({ userInitiated: true });
             }
-            await ensureLazyUiModule({ userInitiated: true });
             applyRichBadgePresentation(badge);
             const modal = await createModal(currentMetadata, originalUrl, {
                 mediaType,
@@ -603,14 +633,17 @@ function attachBadgeClickHandler(badge) {
                 debugLog('[AI Meta Viewer] Modal open failed.', { reason: failure.code });
             }
             if (typeof window.showErrorNotification === 'function') {
-                try { window.showErrorNotification(failure.message); } catch (_) { /* ignore */ }
+                try { window.showErrorNotification(failure.message, failure.durationMs); } catch (_) { /* ignore */ }
             } else {
-                showResidentNotification(failure.message);
+                showResidentNotification(failure.message, failure.durationMs);
             }
         } finally {
             clearTimeout(creationWatchdog);
-            restoreBadge();
-            badge._modalCreationInFlight = false;
+            if (badge._modalCreationToken === clickToken) {
+                delete badge._modalCreationToken;
+                restoreBadge();
+                badge._modalCreationInFlight = false;
+            }
         }
     });
 }

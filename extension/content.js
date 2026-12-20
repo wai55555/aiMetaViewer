@@ -1472,21 +1472,29 @@ function startSafetensorsLinkDetection() {
  * 拡張機能のコンテキストが有効かどうかをチェック
  * Brave ブラウザ対応版 - より寛容な判定
  */
+const ORPHANED_CONTEXT_ERROR_PATTERNS = Object.freeze([
+    'extension context invalidated',
+    'extension context is invalid',
+]);
+
 function isExtensionContextOrphaned() {
     try {
         if (typeof chrome === 'undefined' || !chrome || !chrome.runtime) return true;
         if (typeof chrome.runtime.sendMessage !== 'function') return true;
         // Chrome では拡張が更新・再読み込みされると runtime.id が消える。
         if (chrome.runtime.id !== undefined) return false;
+        // null・空文字は「id が取れない」だけなので、プローブせず非孤立とする。
+        if (chrome.runtime.id === null || chrome.runtime.id === '') return false;
         // Brave は有効な間でも runtime.id が undefined になる。安価な同期 API を
-        // 呼んでみて、例外（Extension context invalidated）が出たときだけ孤立と
-        // 判定する（id の有無だけで孤立と決めない）。
+        // 呼んでみて、無効化の例外が出たときだけ孤立と判定する（id の有無だけで
+        // 孤立と決めない）。
         if (typeof chrome.runtime.getManifest === 'function') {
             try {
                 chrome.runtime.getManifest();
                 return false;
             } catch (error) {
-                return true;
+                const message = getExtensionMessageErrorText(error).toLowerCase();
+                return ORPHANED_CONTEXT_ERROR_PATTERNS.some(pattern => message.includes(pattern));
             }
         }
         return false;
