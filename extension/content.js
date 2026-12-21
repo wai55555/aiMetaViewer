@@ -446,6 +446,116 @@ const IMAGE_ANALYSIS_RETRY_LIMIT = 3;
 const IMAGE_ANALYSIS_RETRY_BASE_DELAY_MS = 30 * 1000;
 const IMAGE_ANALYSIS_RETRY_MAX_DELAY_MS = 5 * 60 * 1000;
 const IMAGE_ANALYSIS_RETRY_RETENTION_MS = 10 * 60 * 1000;
+// 同じタブのリロード・戻るで content script が入れ替わっても、解析済み・
+// 失敗抑制の状態を引き継ぐための軽量な永続化（sessionStorage はタブ単位）。
+const IMAGE_ANALYSIS_STATE_STORAGE_KEY = 'aiMetaViewerImageAnalysisStateV1';
+const IMAGE_ANALYSIS_STATE_MAX_ENTRIES = 500;
+const IMAGE_ANALYSIS_STATE_TTL_MS = 6 * 60 * 60 * 1000;
+let imageAnalysisPersistentStates = loadImageAnalysisPersistentStates();
+let imageAnalysisPersistentSaveTimer = null;
+
+function loadImageAnalysisPersistentStates() {
+    const states = new Map();
+    try {
+        if (typeof sessionStorage === 'undefined') return states;
+        const raw = sessionStorage.getItem(IMAGE_ANALYSIS_STATE_STORAGE_KEY);
+        if (!raw) return states;
+        const parsed = JSON.parse(raw);
+        if (!Array.isArray(parsed)) return states;
+        const now = Date.now();
+        for (const entry of parsed) {
+            if (!Array.isArray(entry) || entry.length !== 2) continue;
+            const [identity, value] = entry;
+            if (typeof identity !== 'string' || !identity || !value || typeof value !== 'object') continue;
+            if (!['resolved', 'confirmed-empty', 'failed'].includes(value.state)) continue;
+            const updatedAt = Number(value.updatedAt);
+            if (!Number.isFinite(updatedAt) || now - updatedAt >= IMAGE_ANALYSIS_STATE_TTL_MS) continue;
+            states.set(identity, {
+                state: value.state,
+                updatedAt,
+                ...(value.state === 'failed' ? {
+                    failures: Number.isFinite(value.failures) ? value.failures : 1,
+                    lastFailureAt: Number.isFinite(value.lastFailureAt) ? value.lastFailureAt : updatedAt,
+                    nextRetryAt: Number.isFinite(value.nextRetryAt) ? value.nextRetryAt : updatedAt,
+                } : {}),
+            });
+        }
+    } catch (_) {
+        // 読み出せない環境では永続化なしで動く。
+    }
+    return states;
+}
+
+function pruneImageAnalysisPersistentStates(now = Date.now()) {
+    for (const [identity, value] of imageAnalysisPersistentStates) {
+        if (!value || now - value.updatedAt >= IMAGE_ANALYSIS_STATE_TTL_MS) {
+            imageAnalysisPersistentStates.delete(identity);
+        }
+    }
+    while (imageAnalysisPersistentStates.size > IMAGE_ANALYSIS_STATE_MAX_ENTRIES) {
+        const oldest = imageAnalysisPersistentStates.keys().next().value;
+        if (oldest === undefined) break;
+        imageAnalysisPersistentStates.delete(oldest);
+    }
+}
+
+function flushImageAnalysisPersistentStates() {
+    if (imageAnalysisPersistentSaveTimer !== null) {
+        if (typeof clearTimeout === 'function') clearTimeout(imageAnalysisPersistentSaveTimer);
+        imageAnalysisPersistentSaveTimer = null;
+    }
+    try {
+        if (typeof sessionStorage === 'undefined') return;
+        pruneImageAnalysisPersistentStates();
+        sessionStorage.setItem(
+            IMAGE_ANALYSIS_STATE_STORAGE_KEY,
+            JSON.stringify(Array.from(imageAnalysisPersistentStates.entries())),
+        );
+    } catch (_) {
+        // 保存できない・容量超過は解析を止めない。
+    }
+}
+
+function schedulePersistImageAnalysisStates() {
+    if (typeof sessionStorage === 'undefined') return;
+    if (imageAnalysisPersistentSaveTimer !== null) return;
+    imageAnalysisPersistentSaveTimer = setTimeout(() => {
+        imageAnalysisPersistentSaveTimer = null;
+        flushImageAnalysisPersistentStates();
+    }, 250);
+}
+
+function getPersistedImageAnalysisState(identity, now = Date.now()) {
+    if (!identity) return null;
+    const value = imageAnalysisPersistentStates.get(identity);
+    if (!value) return null;
+    if (now - value.updatedAt >= IMAGE_ANALYSIS_STATE_TTL_MS) {
+        imageAnalysisPersistentStates.delete(identity);
+        return null;
+    }
+    return value;
+}
+
+function setPersistedImageAnalysisState(identity, state, extra) {
+    if (!identity) return;
+    const options = extra || {};
+    const updatedAt = Number.isFinite(options.updatedAt) ? options.updatedAt : Date.now();
+    const value = { state, updatedAt };
+    if (state === 'failed') {
+        value.failures = options.failures;
+        value.lastFailureAt = options.lastFailureAt;
+        value.nextRetryAt = options.nextRetryAt;
+    }
+    // 新しいエントリを末尾へ移し、古い順から上限・TTL で捨てる。
+    imageAnalysisPersistentStates.delete(identity);
+    imageAnalysisPersistentStates.set(identity, value);
+    schedulePersistImageAnalysisStates();
+}
+
+function deletePersistedImageAnalysisState(identity) {
+    if (!identity) return;
+    if (imageAnalysisPersistentStates.delete(identity)) schedulePersistImageAnalysisStates();
+}
 const videoAnalyzedSources = new Map();
 const videoSelectedSources = new Map();
 const activeVideoAnalysisStates = new WeakMap();
@@ -676,12 +786,19 @@ function getImageSourceIdentity(img) {
  * @returns {{suppressed: boolean, failures: number, retryAfterMs: number}}
  */
 function getImageAnalysisRetryDecision(img, sourceIdentity, now = Date.now()) {
-    const state = imageAnalysisRetryStates.get(img);
+    let state = imageAnalysisRetryStates.get(img);
+    if (!state || state.sourceIdentity !== sourceIdentity) {
+        const persisted = getPersistedImageAnalysisState(sourceIdentity, now);
+        state = persisted && persisted.state === 'failed'
+            ? { sourceIdentity, ...persisted }
+            : null;
+    }
     if (!state) return { suppressed: false, failures: 0, retryAfterMs: 0 };
     if (state.sourceIdentity !== sourceIdentity) return { suppressed: false, failures: 0, retryAfterMs: 0 };
     const elapsed = now - state.lastFailureAt;
     if (elapsed >= IMAGE_ANALYSIS_RETRY_RETENTION_MS) {
         imageAnalysisRetryStates.delete(img);
+        deletePersistedImageAnalysisState(state.sourceIdentity);
         return { suppressed: false, failures: 0, retryAfterMs: 0 };
     }
     const limited = state.failures >= IMAGE_ANALYSIS_RETRY_LIMIT;
@@ -701,8 +818,14 @@ function getImageAnalysisRetryDecision(img, sourceIdentity, now = Date.now()) {
  */
 function recordImageAnalysisFailure(img, sourceIdentity, now = Date.now()) {
     if (!img || !sourceIdentity) return null;
-    const previous = imageAnalysisRetryStates.get(img);
-    const sameImage = previous && previous.sourceIdentity === sourceIdentity &&
+    let previous = imageAnalysisRetryStates.get(img);
+    if (!previous || previous.sourceIdentity !== sourceIdentity) {
+        const persisted = getPersistedImageAnalysisState(sourceIdentity, now);
+        previous = persisted && persisted.state === 'failed'
+            ? { sourceIdentity, ...persisted }
+            : null;
+    }
+    const sameImage = previous &&
         now - previous.lastFailureAt < IMAGE_ANALYSIS_RETRY_RETENTION_MS;
     const failures = Math.min((sameImage ? previous.failures : 0) + 1, IMAGE_ANALYSIS_RETRY_LIMIT);
     const delay = Math.min(
@@ -714,15 +837,26 @@ function recordImageAnalysisFailure(img, sourceIdentity, now = Date.now()) {
         : now + delay;
     const state = { sourceIdentity, failures, lastFailureAt: now, nextRetryAt };
     imageAnalysisRetryStates.set(img, state);
+    setPersistedImageAnalysisState(sourceIdentity, 'failed', { updatedAt: now, failures, lastFailureAt: now, nextRetryAt });
     return state;
 }
 
-function clearImageAnalysisFailure(img) {
+function clearImageAnalysisFailure(img, sourceIdentity = getImageSourceIdentity(img)) {
     if (img) imageAnalysisRetryStates.delete(img);
+    if (!sourceIdentity) return;
+    const persisted = imageAnalysisPersistentStates.get(sourceIdentity);
+    if (persisted && persisted.state === 'failed') {
+        deletePersistedImageAnalysisState(sourceIdentity);
+    }
 }
 
 function isImageAnalysisRetrySuppressed(img, sourceIdentity = getImageSourceIdentity(img), now = Date.now()) {
     return getImageAnalysisRetryDecision(img, sourceIdentity, now).suppressed;
+}
+
+function recordImageAnalysisSuccess(identity, state) {
+    if (!identity) return;
+    setPersistedImageAnalysisState(identity, state === 'resolved' ? 'resolved' : 'confirmed-empty');
 }
 
 function getImageDiagnosticId(img) {
@@ -923,6 +1057,18 @@ async function checkImageMetadata(img, requestOptions = {}) {
         debugLog('[AI Meta Viewer] Retry suppressed for failed image:', { reason: 'retry-suppressed' });
         return;
     }
+    // 同じタブで content script が入れ替わっても、確定済みの結果は再解析しない。
+    const persistedAnalysisState = !debugAllDetections
+        ? getPersistedImageAnalysisState(sourceIdentity)
+        : null;
+    if (persistedAnalysisState && persistedAnalysisState.state === 'confirmed-empty') {
+        processedImages.set(img, null);
+        imageAnalyzedSources.set(img, sourceIdentity);
+        logImageDiagnostic('analysis-skip', img, { reason: 'persisted-empty' });
+        debugLog('[AI Meta Viewer] Skipping re-analysis for persisted empty image:', { reason: 'persisted-empty' });
+        return;
+    }
+    const wasResolvedBefore = Boolean(persistedAnalysisState && persistedAnalysisState.state === 'resolved');
     const hasSourceChanged = () => getImageSourceIdentity(img) !== sourceIdentity;
 
     // ターゲットURLの解決
@@ -1061,7 +1207,8 @@ async function checkImageMetadata(img, requestOptions = {}) {
         (target, state) => imageAnalyzingBadgeStates.set(target, state),
     );
     const scheduleAnalyzingBadge = () => {
-        if (analyzingBadgeState.badge || analyzingBadgeState.timer !== null || !shouldShowBadge || !settings.showAnalyzingBadge) return;
+        // 以前に解析済みの画像は、背景キャッシュからの復元中に Analyzing を出さない。
+        if (analyzingBadgeState.badge || analyzingBadgeState.timer !== null || !shouldShowBadge || !settings.showAnalyzingBadge || wasResolvedBefore) return;
         imageAnalyzingBadgeStates.set(img, analyzingBadgeState);
         analyzingBadgeState.timer = setTimeout(() => {
             analyzingBadgeState.timer = null;
@@ -1366,9 +1513,11 @@ async function checkImageMetadata(img, requestOptions = {}) {
                     recordImageAnalysisFailure(img, sourceIdentity);
                 }
             } else {
-                clearImageAnalysisFailure(img);
+                const finalIdentity = getImageSourceIdentity(img);
+                clearImageAnalysisFailure(img, finalIdentity);
+                recordImageAnalysisSuccess(finalIdentity, analysisOutcome);
                 if (processedImages.has(img)) {
-                    imageAnalyzedSources.set(img, getImageSourceIdentity(img));
+                    imageAnalyzedSources.set(img, finalIdentity);
                 }
             }
             clearActiveAnalysis(img);
@@ -1632,6 +1781,9 @@ function startQueueLifecycleWatch() {
     document.addEventListener('visibilitychange', () => {
         if (document.visibilityState !== 'visible') return;
         runLifecycleHealthCheck('visible');
+    });
+    window.addEventListener('pagehide', () => {
+        flushImageAnalysisPersistentStates();
     });
 }
 

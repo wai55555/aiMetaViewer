@@ -31,13 +31,24 @@ function sliceFunction(name) {
     throw new Error(`${name} is not closed`);
 }
 
-function loadHarness() {
+function createSessionStorage() {
+    const data = new Map();
+    return {
+        getItem: key => (data.has(key) ? data.get(key) : null),
+        setItem: (key, value) => { data.set(key, String(value)); },
+        removeItem: key => { data.delete(key); },
+    };
+}
+
+function loadHarness({ sessionStorage } = {}) {
     const state = {
         badgesRemoved: [],
         analyzingCleared: [],
         observed: [],
         unobserved: [],
         diagnostics: [],
+        timers: [],
+        clearedTimers: [],
     };
     const processedImages = new Map();
     const imageAnalyzedSources = new WeakMap();
@@ -62,6 +73,13 @@ function loadHarness() {
         IMAGE_ANALYSIS_RETRY_BASE_DELAY_MS: 30 * 1000,
         IMAGE_ANALYSIS_RETRY_MAX_DELAY_MS: 5 * 60 * 1000,
         IMAGE_ANALYSIS_RETRY_RETENTION_MS: 10 * 60 * 1000,
+        IMAGE_ANALYSIS_STATE_STORAGE_KEY: 'aiMetaViewerImageAnalysisStateV1',
+        IMAGE_ANALYSIS_STATE_MAX_ENTRIES: 500,
+        IMAGE_ANALYSIS_STATE_TTL_MS: 6 * 60 * 60 * 1000,
+        imageAnalysisPersistentStates: new Map(),
+        imageAnalysisPersistentSaveTimer: null,
+        setTimeout: (fn, ms) => { state.timers.push({ fn, ms }); return state.timers.length; },
+        clearTimeout: id => { state.clearedTimers.push(id); },
         processedImages,
         imageAnalyzedSources,
         imageAnalysisRetryStates,
@@ -79,6 +97,7 @@ function loadHarness() {
         logImageDiagnostic: (event, img, details) => { state.diagnostics.push({ event, img, details }); },
         debugLog: () => {},
     };
+    if (sessionStorage) context.sessionStorage = sessionStorage;
     context.globalThis = context;
     vm.createContext(context);
     vm.runInContext(
@@ -90,14 +109,27 @@ function loadHarness() {
             'recordImageAnalysisFailure',
             'clearImageAnalysisFailure',
             'isImageAnalysisRetrySuppressed',
+            'recordImageAnalysisSuccess',
             'invalidateChangedImageSource',
+            'loadImageAnalysisPersistentStates',
+            'pruneImageAnalysisPersistentStates',
+            'flushImageAnalysisPersistentStates',
+            'schedulePersistImageAnalysisStates',
+            'getPersistedImageAnalysisState',
+            'setPersistedImageAnalysisState',
+            'deletePersistedImageAnalysisState',
         ].map(sliceFunction).join('\n')
         + '\nglobalThis.__img = { getCurrentImageSource, getSrcsetCandidateKey, getImageSourceIdentity,'
         + ' getImageAnalysisRetryDecision, recordImageAnalysisFailure, clearImageAnalysisFailure,'
-        + ' isImageAnalysisRetrySuppressed, invalidateChangedImageSource };',
+        + ' isImageAnalysisRetrySuppressed, recordImageAnalysisSuccess, invalidateChangedImageSource,'
+        + ' loadImageAnalysisPersistentStates, pruneImageAnalysisPersistentStates,'
+        + ' flushImageAnalysisPersistentStates, schedulePersistImageAnalysisStates,'
+        + ' getPersistedImageAnalysisState, setPersistedImageAnalysisState,'
+        + ' deletePersistedImageAnalysisState };',
         context,
         { filename: 'image-retry.js' },
     );
+    context.imageAnalysisPersistentStates = context.__img.loadImageAnalysisPersistentStates();
     return { context, state, processedImages, imageAnalyzedSources, imageAnalysisRetryStates };
 }
 
@@ -250,10 +282,52 @@ test('source-selection invalidation keeps a srcset switch and re-observes a diff
     );
 });
 
-test('the analysis path consults the retry gate and records failures and successes', () => {
+test('failure suppression survives a content script replacement in the same tab', () => {
+    const storage = createSessionStorage();
+    const first = loadHarness({ sessionStorage: storage });
+    const img = makeImg();
+    const identity = first.context.__img.getImageSourceIdentity(img);
+    const t0 = Date.now();
+    first.context.__img.recordImageAnalysisFailure(img, identity, t0);
+    first.context.__img.flushImageAnalysisPersistentStates();
+
+    const second = loadHarness({ sessionStorage: storage });
+    const newImg = makeImg();
+    const decision = second.context.__img.getImageAnalysisRetryDecision(newImg, identity, t0 + 1000);
+    assert.equal(decision.suppressed, true, 'a new content script still suppresses the failure');
+    assert.equal(decision.failures, 1, 'the failure count is restored from storage');
+});
+
+test('confirmed-empty and resolved outcomes persist for a new content script', () => {
+    const storage = createSessionStorage();
+    const first = loadHarness({ sessionStorage: storage });
+    const emptyImg = makeImg({ src: 'https://cdn.example.test/empty.jpg' });
+    const resolvedImg = makeImg({ src: 'https://cdn.example.test/resolved.jpg' });
+    const emptyIdentity = first.context.__img.getImageSourceIdentity(emptyImg);
+    const resolvedIdentity = first.context.__img.getImageSourceIdentity(resolvedImg);
+    first.context.__img.recordImageAnalysisSuccess(emptyIdentity, 'confirmed-empty');
+    first.context.__img.recordImageAnalysisSuccess(resolvedIdentity, 'resolved');
+    first.context.__img.flushImageAnalysisPersistentStates();
+
+    const second = loadHarness({ sessionStorage: storage });
+    assert.equal(
+        second.context.__img.getPersistedImageAnalysisState(emptyIdentity).state,
+        'confirmed-empty',
+        'the negative result is restored without re-analysis',
+    );
+    assert.equal(
+        second.context.__img.getPersistedImageAnalysisState(resolvedIdentity).state,
+        'resolved',
+        'the resolved result is restored',
+    );
+});
+
+test('the analysis path consults the retry gate, persisted results, and records outcomes', () => {
     assert.match(contentSource, /const retryDecision = getImageAnalysisRetryDecision\(img, sourceIdentity\);/);
     assert.match(contentSource, /if \(retryDecision\.suppressed\) \{[\s\S]*?reason: 'retry-suppressed'/);
     assert.match(contentSource, /if \(analysisOutcome === 'failure'\) \{\s*recordImageAnalysisFailure\(img, sourceIdentity\);/);
-    assert.match(contentSource, /clearImageAnalysisFailure\(img\);/);
+    assert.match(contentSource, /reason: 'persisted-empty'/);
+    assert.match(contentSource, /!shouldShowBadge \|\| !settings\.showAnalyzingBadge \|\| wasResolvedBefore/);
+    assert.match(contentSource, /recordImageAnalysisSuccess\(finalIdentity, analysisOutcome\);/);
     assert.match(contentSource, /getImageSourceIdentity\(img\) !== sourceIdentity/);
 });
