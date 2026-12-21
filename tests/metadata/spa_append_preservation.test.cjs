@@ -41,16 +41,21 @@ function sliceFunction(name) {
     return sliceFunctionFrom(contentSource, name);
 }
 
-function makeImg({ src = 'https://cdn.donmai.us/180x180/aa/bb/' + 'a'.repeat(32) + '.jpg', connected = true, currentSrc = '' } = {}) {
-    return {
+function makeImg({ src = 'https://cdn.donmai.us/180x180/aa/bb/' + 'a'.repeat(32) + '.jpg', connected = true, currentSrc = '', srcset = null } = {}) {
+    const img = {
         tagName: 'IMG',
         src,
         currentSrc,
         isConnected: connected,
-        getAttribute: () => null,
+        getAttribute: name => {
+            if (name === 'src') return img.src;
+            if (name === 'srcset') return srcset;
+            return null;
+        },
         closest: () => null,
         querySelectorAll: () => [],
     };
+    return img;
 }
 
 function makeVideo({ src = 'https://example.test/a.mp4', connected = true } = {}) {
@@ -178,6 +183,8 @@ function loadSpaHarness() {
     vm.runInContext(
         [
             'getCurrentImageSource',
+            'getSrcsetCandidateKey',
+            'getImageSourceIdentity',
             'isVideoMetadataUrl',
             'getVideoLinkedAnchor',
             'getAdapterVideoCandidates',
@@ -188,16 +195,19 @@ function loadSpaHarness() {
             'handleSpaUrlChange',
             'cleanupRemovedImage',
         ].map(sliceFunction).join('\n')
-        + '\nglobalThis.__spa = { handleSpaUrlChange, cleanupRemovedImage, pruneProcessedImagesAfterUrlChange };',
+        + '\nglobalThis.__spa = { handleSpaUrlChange, cleanupRemovedImage, pruneProcessedImagesAfterUrlChange, getImageSourceIdentity };',
         context,
         { filename: 'spa-handler.js' },
     );
     return { context, state, domImages, processedImages, imageAnalyzedSources, videoSelectedSources, videoAnalyzedSources };
 }
 
-function markProcessed(harness, img, recordedSource = img.currentSrc || img.src) {
+function markProcessed(harness, img, recordedSource) {
     harness.processedImages.set(img, { badge: { id: 'badge' } });
-    if (recordedSource !== null) harness.imageAnalyzedSources.set(img, recordedSource);
+    const source = recordedSource === undefined
+        ? harness.context.__spa.getImageSourceIdentity(img)
+        : recordedSource;
+    if (source !== null) harness.imageAnalyzedSources.set(img, source);
     if (!harness.domImages.includes(img)) harness.domImages.push(img);
 }
 
@@ -242,13 +252,59 @@ test('an element removed from the DOM is cleared on the URL change', () => {
 test('a processed element whose image was swapped is treated as inconsistent', () => {
     const harness = loadSpaHarness();
     const swapped = makeImg();
-    markProcessed(harness, swapped, 'https://cdn.donmai.us/original/aa/bb/' + 'a'.repeat(32) + '.png');
+    markProcessed(harness, swapped);
+    swapped.src = 'https://cdn.donmai.us/original/aa/bb/' + 'a'.repeat(32) + '.png';
 
     harness.context.__spa.handleSpaUrlChange('https://danbooru.donmai.us/posts/2', 'https://danbooru.donmai.us/posts/1');
 
     assert.equal(harness.processedImages.has(swapped), false, 'the stale marker is dropped');
     assert.ok(harness.state.badgesRemoved.includes(swapped), 'the stale badge is removed');
     assert.deepEqual(harness.state.resetCalls, ['spa-url-change']);
+});
+
+test('a srcset candidate switch keeps processed and confirmed-empty images', () => {
+    const harness = loadSpaHarness();
+    const resolved = makeImg({
+        src: 'https://cdn.example.test/fallback.jpg',
+        srcset: 'https://cdn.example.test/a-1x.jpg 1x, https://cdn.example.test/a-2x.jpg 2x',
+        currentSrc: 'https://cdn.example.test/a-1x.jpg',
+    });
+    markProcessed(harness, resolved);
+    const negative = makeImg({
+        src: 'https://cdn.example.test/fallback-b.jpg',
+        srcset: 'https://cdn.example.test/b-1x.jpg 1x, https://cdn.example.test/b-2x.jpg 2x',
+        currentSrc: 'https://cdn.example.test/b-1x.jpg',
+    });
+    harness.processedImages.set(negative, null);
+    harness.imageAnalyzedSources.set(negative, harness.context.__spa.getImageSourceIdentity(negative));
+    harness.domImages.push(negative);
+
+    resolved.currentSrc = 'https://cdn.example.test/a-2x.jpg';
+    negative.currentSrc = 'https://cdn.example.test/b-2x.jpg';
+    harness.context.__spa.handleSpaUrlChange('https://example.test/page/2', 'https://example.test/page/1');
+
+    assert.equal(harness.processedImages.has(resolved), true, 'the resolved image stays processed');
+    assert.equal(harness.processedImages.has(negative), true, 'the confirmed-empty marker stays processed');
+    assert.deepEqual(harness.state.resetCalls, [], 'the queue is not reset');
+    assert.deepEqual(harness.state.badgesRemoved, [], 'no badge is removed');
+    assert.equal(harness.state.observed.includes(resolved), false, 'the resolved image is not re-observed');
+    assert.equal(harness.state.observed.includes(negative), false, 'the negative image is not re-observed');
+});
+
+test('replacing the src attribute with a different image still drops the marker', () => {
+    const harness = loadSpaHarness();
+    const swapped = makeImg({
+        src: 'https://cdn.example.test/old.jpg',
+        srcset: 'https://cdn.example.test/old-1x.jpg 1x, https://cdn.example.test/old-2x.jpg 2x',
+        currentSrc: 'https://cdn.example.test/old-1x.jpg',
+    });
+    markProcessed(harness, swapped);
+    swapped.src = 'https://cdn.example.test/other.jpg';
+
+    harness.context.__spa.handleSpaUrlChange('https://example.test/page/2', 'https://example.test/page/1');
+
+    assert.equal(harness.processedImages.has(swapped), false, 'the swapped image loses its marker');
+    assert.deepEqual(harness.state.resetCalls, ['spa-url-change'], 'the stale element is not counted as kept');
 });
 
 test('a real SPA transition still clears everything and re-observes images', () => {

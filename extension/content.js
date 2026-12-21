@@ -438,8 +438,14 @@ function init() {
 const contentMetadataCache = new Map();
 const imageSourceRechecks = new WeakSet();
 const imageAnalyzingBadgeStates = new WeakMap();
-// 処理済みマーカーがどのcurrentSrcに対するものか記録する。
+// 処理済みマーカーがどの画像（srcset 候補集合を含む同一性）に対するものか記録する。
 const imageAnalyzedSources = new WeakMap();
+// 失敗・未解決で終わった解析の再試行抑制状態（要素ごと）。
+const imageAnalysisRetryStates = new WeakMap();
+const IMAGE_ANALYSIS_RETRY_LIMIT = 3;
+const IMAGE_ANALYSIS_RETRY_BASE_DELAY_MS = 30 * 1000;
+const IMAGE_ANALYSIS_RETRY_MAX_DELAY_MS = 5 * 60 * 1000;
+const IMAGE_ANALYSIS_RETRY_RETENTION_MS = 10 * 60 * 1000;
 const videoAnalyzedSources = new Map();
 const videoSelectedSources = new Map();
 const activeVideoAnalysisStates = new WeakMap();
@@ -623,6 +629,100 @@ function ensurePendingAnalyzingBadge(img) {
 
 function getCurrentImageSource(img) {
     return img.currentSrc || img.src;
+}
+
+/**
+ * srcset 属性から候補 URL だけを取り出す（解像度記述子の違いは無視する）。
+ * @param {string|null} srcset
+ * @returns {string}
+ */
+function getSrcsetCandidateKey(srcset) {
+    if (!srcset || typeof srcset !== 'string') return '';
+    return srcset.split(',')
+        .map(part => part.trim().split(/\s+/)[0])
+        .filter(Boolean)
+        .join(',');
+}
+
+/**
+ * 画像要素が指す「同じ画像」を表す識別子。
+ * srcset は同じ画像の解像度違い候補なので候補集合と src で判定し、
+ * ブラウザが選ぶ currentSrc が切り替わっても同じ画像として扱う。
+ * src も srcset も無い場合は currentSrc にフォールバックする。
+ * @param {HTMLImageElement} img
+ * @returns {string}
+ */
+function getImageSourceIdentity(img) {
+    if (!img) return '';
+    const getAttr = typeof img.getAttribute === 'function' ? name => img.getAttribute(name) : null;
+    const srcAttr = getAttr ? getAttr('src') : null;
+    const srcsetAttr = getAttr ? getAttr('srcset') : null;
+    const candidates = getSrcsetCandidateKey(srcsetAttr);
+    if (candidates) {
+        return `srcset:${srcAttr || ''}|${candidates}`;
+    }
+    if (srcAttr) return `src:${srcAttr}`;
+    return `current:${getCurrentImageSource(img) || ''}`;
+}
+
+/**
+ * 失敗・未解決だった画像を今再試行してよいか判定する。
+ * 同じ画像で保持期間内に上限回数失敗しているか、次回許可時刻に
+ * 達していない間は抑制する。保持期間を過ぎたら状態を捨てて再試行を
+ * 許可し、一時的な失敗からの回復経路を残す。
+ * @param {HTMLImageElement} img
+ * @param {string} sourceIdentity
+ * @param {number} [now]
+ * @returns {{suppressed: boolean, failures: number, retryAfterMs: number}}
+ */
+function getImageAnalysisRetryDecision(img, sourceIdentity, now = Date.now()) {
+    const state = imageAnalysisRetryStates.get(img);
+    if (!state) return { suppressed: false, failures: 0, retryAfterMs: 0 };
+    if (state.sourceIdentity !== sourceIdentity) return { suppressed: false, failures: 0, retryAfterMs: 0 };
+    const elapsed = now - state.lastFailureAt;
+    if (elapsed >= IMAGE_ANALYSIS_RETRY_RETENTION_MS) {
+        imageAnalysisRetryStates.delete(img);
+        return { suppressed: false, failures: 0, retryAfterMs: 0 };
+    }
+    const limited = state.failures >= IMAGE_ANALYSIS_RETRY_LIMIT;
+    if (limited || now < state.nextRetryAt) {
+        const retryAt = limited ? state.lastFailureAt + IMAGE_ANALYSIS_RETRY_RETENTION_MS : state.nextRetryAt;
+        return { suppressed: true, failures: state.failures, retryAfterMs: Math.max(0, retryAt - now) };
+    }
+    return { suppressed: false, failures: state.failures, retryAfterMs: 0 };
+}
+
+/**
+ * 失敗・未解決の解析結果を記録し、次回の再試行許可時刻を決める。
+ * @param {HTMLImageElement} img
+ * @param {string} sourceIdentity
+ * @param {number} [now]
+ * @returns {{sourceIdentity: string, failures: number, lastFailureAt: number, nextRetryAt: number}|null}
+ */
+function recordImageAnalysisFailure(img, sourceIdentity, now = Date.now()) {
+    if (!img || !sourceIdentity) return null;
+    const previous = imageAnalysisRetryStates.get(img);
+    const sameImage = previous && previous.sourceIdentity === sourceIdentity &&
+        now - previous.lastFailureAt < IMAGE_ANALYSIS_RETRY_RETENTION_MS;
+    const failures = Math.min((sameImage ? previous.failures : 0) + 1, IMAGE_ANALYSIS_RETRY_LIMIT);
+    const delay = Math.min(
+        IMAGE_ANALYSIS_RETRY_BASE_DELAY_MS * Math.pow(2, Math.max(0, failures - 1)),
+        IMAGE_ANALYSIS_RETRY_MAX_DELAY_MS,
+    );
+    const nextRetryAt = failures >= IMAGE_ANALYSIS_RETRY_LIMIT
+        ? now + IMAGE_ANALYSIS_RETRY_RETENTION_MS
+        : now + delay;
+    const state = { sourceIdentity, failures, lastFailureAt: now, nextRetryAt };
+    imageAnalysisRetryStates.set(img, state);
+    return state;
+}
+
+function clearImageAnalysisFailure(img) {
+    if (img) imageAnalysisRetryStates.delete(img);
+}
+
+function isImageAnalysisRetrySuppressed(img, sourceIdentity = getImageSourceIdentity(img), now = Date.now()) {
+    return getImageAnalysisRetryDecision(img, sourceIdentity, now).suppressed;
 }
 
 function getImageDiagnosticId(img) {
@@ -816,11 +916,14 @@ async function checkImageMetadata(img, requestOptions = {}) {
         debugLog('[AI Meta Viewer] No src, skipping');
         return;
     }
-    const srcAttributeAtStart = img.getAttribute('src');
-    const srcsetAttributeAtStart = img.getAttribute('srcset');
-    const hasSourceChanged = () => getImageSource() !== src ||
-        img.getAttribute('src') !== srcAttributeAtStart ||
-        img.getAttribute('srcset') !== srcsetAttributeAtStart;
+    const sourceIdentity = getImageSourceIdentity(img);
+    const retryDecision = getImageAnalysisRetryDecision(img, sourceIdentity);
+    if (retryDecision.suppressed) {
+        logImageDiagnostic('analysis-skip', img, { reason: 'retry-suppressed' });
+        debugLog('[AI Meta Viewer] Retry suppressed for failed image:', { reason: 'retry-suppressed' });
+        return;
+    }
+    const hasSourceChanged = () => getImageSourceIdentity(img) !== sourceIdentity;
 
     // ターゲットURLの解決
     let targetUrl = src;
@@ -1255,10 +1358,18 @@ async function checkImageMetadata(img, requestOptions = {}) {
         if (imageAnalysisRunIds.get(img) === runId) {
             if (analysisOutcome !== 'resolved' && analysisOutcome !== 'confirmed-empty') {
                 // failure/unresolved/cancel は成功 marker を残さず再試行可能にする。
+                // failure は再試行抑制の状態を記録し、画面の出入りだけで
+                // 無制限に再試行されないようにする。
                 processedImages.delete(img);
                 imageAnalyzedSources.delete(img);
-            } else if (processedImages.has(img)) {
-                imageAnalyzedSources.set(img, src);
+                if (analysisOutcome === 'failure') {
+                    recordImageAnalysisFailure(img, sourceIdentity);
+                }
+            } else {
+                clearImageAnalysisFailure(img);
+                if (processedImages.has(img)) {
+                    imageAnalyzedSources.set(img, getImageSourceIdentity(img));
+                }
             }
             clearActiveAnalysis(img);
         }
@@ -1350,7 +1461,7 @@ let spaUrlTracker = null;
 function isProcessedElementConsistentAfterUrlChange(element, data, recordedSource) {
     if (!element || element.isConnected !== true) return false;
     if (element.tagName === 'IMG') {
-        const currentSource = getCurrentImageSource(element);
+        const currentSource = getImageSourceIdentity(element);
         if (recordedSource) return recordedSource === currentSource;
         const selectedVideoSource = typeof videoSelectedSources !== 'undefined'
             ? videoSelectedSources.get(element)
@@ -1390,7 +1501,7 @@ function pruneProcessedImagesAfterUrlChange() {
     for (const element of Array.from(processedImages.keys())) {
         const data = processedImages.get(element);
         const recordedSource = imageAnalyzedSources.get(element);
-        const currentSource = element && element.tagName === 'IMG' ? getCurrentImageSource(element) : undefined;
+        const currentSource = element && element.tagName === 'IMG' ? getImageSourceIdentity(element) : undefined;
         const consistent = isProcessedElementConsistentAfterUrlChange(element, data, recordedSource);
         if (consistent) {
             kept += 1;
@@ -1460,6 +1571,7 @@ function handleSpaUrlChange(currentUrl, previousUrl) {
         document.querySelectorAll('img').forEach((img) => {
             // 解析済みのまま残した要素は監視へ戻さない（再解析の機会を作らない）。
             if (processedImages.has(img)) return;
+            if (typeof isImageAnalysisRetrySuppressed === 'function' && isImageAnalysisRetrySuppressed(img)) return;
             viewportAnalysisQueue.observer?.observe(img);
         });
     }
@@ -2037,6 +2149,7 @@ const viewportAnalysisQueue = {
         if (this.observer && document.querySelectorAll) {
             document.querySelectorAll('img').forEach(img => {
                 if (processedImages.has(img) || this.running.has(img) || this.pending.has(img)) return;
+                if (typeof isImageAnalysisRetrySuppressed === 'function' && isImageAnalysisRetrySuppressed(img)) return;
                 try {
                     this.observer.unobserve(img);
                     this.observer.observe(img);
@@ -2437,6 +2550,39 @@ function startLazyVideoObservation() {
 }
 
 /**
+ * currentSrc が別画像へ変わった解析済み画像を後始末する。
+ * srcset 候補の切り替わりは同じ画像として扱い、状態を落とさない。
+ * @param {HTMLImageElement} img
+ * @returns {boolean}
+ */
+function invalidateChangedImageSource(img) {
+    const analyzedSource = imageAnalyzedSources.get(img);
+    if (analyzedSource === undefined) return false;
+    const currentIdentity = getImageSourceIdentity(img);
+    if (analyzedSource === currentIdentity) return false;
+
+    imageAnalyzedSources.delete(img);
+    clearImageAnalyzingBadge(img);
+    removeBadge(img);
+    processedImages.delete(img);
+
+    const running = viewportAnalysisQueue.running.has(img);
+    if (running) imageSourceRechecks.add(img);
+    const activeObserver = viewportAnalysisQueue.observer;
+    activeObserver?.unobserve(img);
+    if (!running && img.isConnected) activeObserver?.observe(img);
+
+    logImageDiagnostic('source-selection-change', img, {
+        reason: 'source-selection',
+        sameSrc: false,
+        processed: processedImages.has(img),
+        activeRequest: activeImageRequests.has(img),
+        running,
+    });
+    return true;
+}
+
+/**
  * 画像監視を開始
  */
 function observeImages() {
@@ -2460,32 +2606,6 @@ function observeImages() {
     });
     viewportAnalysisQueue.observer = intersectionObserver;
 
-    const invalidateChangedImageSource = (img) => {
-        const analyzedSource = imageAnalyzedSources.get(img);
-        const currentSource = getCurrentImageSource(img);
-        if (analyzedSource === undefined || analyzedSource === currentSource) return false;
-
-        imageAnalyzedSources.delete(img);
-        clearImageAnalyzingBadge(img);
-        removeBadge(img);
-        processedImages.delete(img);
-
-        const running = viewportAnalysisQueue.running.has(img);
-        if (running) imageSourceRechecks.add(img);
-        const activeObserver = viewportAnalysisQueue.observer;
-        activeObserver?.unobserve(img);
-        if (!running && img.isConnected) activeObserver?.observe(img);
-
-        logImageDiagnostic('source-selection-change', img, {
-            reason: 'source-selection',
-            sameSrc: false,
-            processed: processedImages.has(img),
-            activeRequest: activeImageRequests.has(img),
-            running,
-        });
-        return true;
-    };
-
     // currentSrc は src/srcset 属性が変わらなくても、viewportやDPRに応じて
     // 別候補へ切り替わる。load/errorとviewport変更で解析済み画像を照合する。
     const handleImageResourceChange = (event) => {
@@ -2497,6 +2617,7 @@ function observeImages() {
             viewportAnalysisQueue.pending.has(img) || img.naturalWidth <= 0 || img.naturalHeight <= 0) {
             return;
         }
+        if (typeof isImageAnalysisRetrySuppressed === 'function' && isImageAnalysisRetrySuppressed(img)) return;
         // A prior viewport check may have skipped an image before its intrinsic
         // dimensions were available. Re-observe it once on load so the now-known
         // dimensions receive a fresh size judgment.
@@ -2584,14 +2705,17 @@ function observeImages() {
                 if (target.tagName === 'IMG') {
                     if (['src', 'srcset'].includes(mutation.attributeName)) {
                         const sameSrc = mutation.oldValue === target.getAttribute(mutation.attributeName);
+                        const recordedIdentity = imageAnalyzedSources.get(target);
+                        const sameImage = sameSrc || (recordedIdentity !== undefined &&
+                            recordedIdentity === getImageSourceIdentity(target));
                         logImageDiagnostic('src-mutation', target, {
                             reason: 'src-change',
-                            sameSrc,
+                            sameSrc: sameImage,
                             processed: processedImages.has(target),
                             activeRequest: activeImageRequests.has(target),
                             running: viewportAnalysisQueue.running.has(target),
                         });
-                        if (!sameSrc) {
+                        if (!sameImage) {
                             imageAnalyzedSources.delete(target);
                             clearImageAnalyzingBadge(target);
                             const currentBadge = processedImages.get(target)?.badge;
