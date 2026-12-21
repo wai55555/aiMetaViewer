@@ -2,10 +2,10 @@
  * 解析失敗・未解決の再試行抑制と、画像同一性・解析対象変更の扱い。
  *
  * - failure / unresolved は同じ画像・同じ解析対象で上限回数・間隔つきに再試行を抑える
- * - 保持期間を過ぎたら再試行を許可し、一過性の失敗は短い待機だけを使う
- * - 画像が別物に差し替わった場合・picture/source が切り替わった場合は状態を落とす
- * - srcset 候補の表示選択切り替えや等価な候補編集では解析済み状態を保つ
- * - 満了時に再監視／再入列を予約し、手動スキャンでは抑制を解除する
+ * - 一過性失敗は通常失敗と別カウントで短い上限を持ち、混在時も両方の制約を守る
+ * - srcset の候補追加・削除・並び替え・記述子変更では保持し、部分重複の差し替えは別画像
+ * - picture/source は同じ source 内の候補切替だけ保持し、source 差し替えは契機に依らず検知
+ * - 永続化は拡張機能専用の storage.local にハッシュ化した値で保存し、上限を設ける
  */
 'use strict';
 
@@ -21,12 +21,13 @@ const contentSource = fs.readFileSync(path.join(REPO, 'extension/content.js'), '
 function sliceFunction(name) {
     const start = contentSource.indexOf(`function ${name}(`);
     assert.ok(start > 0, `${name} is present`);
+    const asyncPrefix = contentSource.slice(Math.max(0, start - 6), start) === 'async ' ? start - 6 : start;
     let depth = 0;
     for (let index = contentSource.indexOf('{', start); index < contentSource.length; index += 1) {
         if (contentSource[index] === '{') depth += 1;
         else if (contentSource[index] === '}') {
             depth -= 1;
-            if (depth === 0) return contentSource.slice(start, index + 1);
+            if (depth === 0) return contentSource.slice(asyncPrefix, index + 1);
         }
     }
     throw new Error(`${name} is not closed`);
@@ -58,21 +59,44 @@ function readProductionLiteral(name) {
 const RETRY_LIMIT = readProductionLiteral('IMAGE_ANALYSIS_RETRY_LIMIT');
 const RETRY_BASE = readProductionLiteral('IMAGE_ANALYSIS_RETRY_BASE_DELAY_MS');
 const RETRY_TRANSIENT_BASE = readProductionLiteral('IMAGE_ANALYSIS_RETRY_TRANSIENT_BASE_DELAY_MS');
+const RETRY_TRANSIENT_LIMIT = readProductionLiteral('IMAGE_ANALYSIS_RETRY_TRANSIENT_LIMIT');
+const RETRY_TRANSIENT_RETENTION = readProductionLiteral('IMAGE_ANALYSIS_RETRY_TRANSIENT_RETENTION_MS');
 const RETRY_RETENTION = readProductionLiteral('IMAGE_ANALYSIS_RETRY_RETENTION_MS');
 const STATE_STORAGE_KEY = readProductionLiteral('IMAGE_ANALYSIS_STATE_STORAGE_KEY');
 const STATE_MAX_ENTRIES = readProductionLiteral('IMAGE_ANALYSIS_STATE_MAX_ENTRIES');
+const STATE_ENTRY_MAX_BYTES = readProductionLiteral('IMAGE_ANALYSIS_STATE_ENTRY_MAX_BYTES');
+const STATE_TOTAL_MAX_BYTES = readProductionLiteral('IMAGE_ANALYSIS_STATE_TOTAL_MAX_BYTES');
 const STATE_TTL = readProductionLiteral('IMAGE_ANALYSIS_STATE_TTL_MS');
 
-function createSessionStorage() {
+function createExtensionStorage() {
     const data = new Map();
     return {
-        getItem: key => (data.has(key) ? data.get(key) : null),
-        setItem: (key, value) => { data.set(key, String(value)); },
-        removeItem: key => { data.delete(key); },
+        data,
+        get(key, callback) {
+            const result = {};
+            if (typeof key === 'string') {
+                if (data.has(key)) result[key] = data.get(key);
+            } else if (Array.isArray(key)) {
+                for (const item of key) if (data.has(item)) result[item] = data.get(item);
+            }
+            if (typeof callback === 'function') {
+                callback(result);
+                return undefined;
+            }
+            return Promise.resolve(result);
+        },
+        set(items, callback) {
+            for (const [key, value] of Object.entries(items)) data.set(key, value);
+            if (typeof callback === 'function') {
+                callback();
+                return undefined;
+            }
+            return Promise.resolve();
+        },
     };
 }
 
-function loadHarness({ sessionStorage } = {}) {
+function loadHarness({ storage, baseURI = 'https://example.test/page/' } = {}) {
     const state = {
         badgesRemoved: [],
         analyzingCleared: [],
@@ -88,6 +112,7 @@ function loadHarness({ sessionStorage } = {}) {
     const processedImages = new Map();
     const imageAnalyzedSources = new WeakMap();
     const imageAnalysisRetryStates = new WeakMap();
+    const storageArea = storage || createExtensionStorage();
     const context = {
         console,
         Map,
@@ -104,18 +129,26 @@ function loadHarness({ sessionStorage } = {}) {
         JSON,
         Promise,
         URL,
+        document: { baseURI },
+        chrome: { storage: { local: storageArea } },
         IMAGE_ANALYSIS_RETRY_LIMIT: RETRY_LIMIT,
         IMAGE_ANALYSIS_RETRY_BASE_DELAY_MS: RETRY_BASE,
         IMAGE_ANALYSIS_RETRY_TRANSIENT_BASE_DELAY_MS: RETRY_TRANSIENT_BASE,
+        IMAGE_ANALYSIS_RETRY_TRANSIENT_LIMIT: RETRY_TRANSIENT_LIMIT,
+        IMAGE_ANALYSIS_RETRY_TRANSIENT_RETENTION_MS: RETRY_TRANSIENT_RETENTION,
         IMAGE_ANALYSIS_RETRY_RETENTION_MS: RETRY_RETENTION,
         IMAGE_ANALYSIS_STATE_STORAGE_KEY: STATE_STORAGE_KEY,
         IMAGE_ANALYSIS_STATE_MAX_ENTRIES: STATE_MAX_ENTRIES,
+        IMAGE_ANALYSIS_STATE_ENTRY_MAX_BYTES: STATE_ENTRY_MAX_BYTES,
+        IMAGE_ANALYSIS_STATE_TOTAL_MAX_BYTES: STATE_TOTAL_MAX_BYTES,
         IMAGE_ANALYSIS_STATE_TTL_MS: STATE_TTL,
+        IMAGE_ANALYSIS_STATE_FUTURE_SKEW_MS: 60 * 1000,
         imageAnalysisRetryStates,
         imageAnalysisRetryTimers: new Map(),
         imageAnalysisPersistentStates: new Map(),
         imageAnalysisPersistentSaveTimer: null,
         imageAnalysisPersistentFailureCount: 0,
+        imageAnalysisPersistentLoadPromise: null,
         setTimeout: (fn, ms) => {
             const id = state.timers.length + 1;
             state.timers.push({ id, fn, ms, cleared: false });
@@ -148,62 +181,67 @@ function loadHarness({ sessionStorage } = {}) {
         debugLog: () => {},
         checkImageMetadata: img => state.manual.push(img),
     };
-    if (sessionStorage) context.sessionStorage = sessionStorage;
     context.globalThis = context;
     vm.createContext(context);
     const functions = [
+        'getSafeUrlId',
         'getCurrentImageSource',
         'parseSrcsetCandidates',
         'getSrcsetCandidateKey',
         'getPictureElement',
-        'getPictureSourceKey',
+        'normalizeIdentityUrl',
+        'hashIdentityUrl',
+        'getCandidateHashesFromSrcset',
+        'normalizePictureAttribute',
+        'getPictureSourceDescriptor',
+        'isCandidateSetSubset',
+        'isCandidateSetEquivalent',
         'getImageSourceIdentity',
         'parseImageIdentity',
         'isSameImageIdentity',
         'getImageAnalysisTargetKey',
+        'getImageAnalysisStorageArea',
+        'storageGetAsync',
+        'storageSetAsync',
+        'estimatePersistedImageAnalysisEntryBytes',
+        'isPersistedImageAnalysisEntryFresh',
+        'parseLoadedImageAnalysisState',
+        'hydrateImageAnalysisPersistentStates',
+        'waitForImageAnalysisPersistentStates',
+        'pruneImageAnalysisPersistentStates',
+        'flushImageAnalysisPersistentStates',
+        'schedulePersistImageAnalysisStates',
+        'removePersistedEntry',
+        'findPersistedImageAnalysisEntry',
+        'getPersistedImageAnalysisState',
+        'deleteEquivalentPersistedEntry',
+        'deletePersistedImageAnalysisState',
+        'setPersistedImageAnalysisState',
+        'buildFailureStateForPersistence',
+        'persistRetryState',
+        'evaluateRetryState',
         'getImageAnalysisRetryDecision',
         'clearImageAnalysisRetryTimer',
         'scheduleImageAnalysisRetry',
         'recordImageAnalysisFailure',
         'clearImageAnalysisFailure',
+        'clearImageAnalysisStateForElement',
         'isImageAnalysisRetrySuppressed',
         'getImageAnalysisPrecheck',
         'isSameImageAfterSourceAttributeMutation',
+        'processSourceElementAttributeMutation',
         'recordImageAnalysisSuccess',
         'clearAllImageAnalysisFailures',
         'invalidateChangedImageSource',
         'reanalyzeElement',
-        'loadImageAnalysisPersistentStates',
-        'pruneImageAnalysisPersistentStates',
-        'flushImageAnalysisPersistentStates',
-        'schedulePersistImageAnalysisStates',
-        'getPersistedImageAnalysisState',
-        'setPersistedImageAnalysisState',
-        'deletePersistedImageAnalysisState',
-    ];
-    const exported = [
-        'getCurrentImageSource', 'parseSrcsetCandidates', 'getSrcsetCandidateKey',
-        'getPictureElement', 'getPictureSourceKey', 'getImageSourceIdentity', 'parseImageIdentity',
-        'isSameImageIdentity', 'getImageAnalysisTargetKey', 'getImageAnalysisRetryDecision',
-        'clearImageAnalysisRetryTimer', 'scheduleImageAnalysisRetry', 'recordImageAnalysisFailure',
-        'clearImageAnalysisFailure', 'isImageAnalysisRetrySuppressed', 'getImageAnalysisPrecheck',
-        'isSameImageAfterSourceAttributeMutation', 'recordImageAnalysisSuccess',
-        'clearAllImageAnalysisFailures', 'invalidateChangedImageSource', 'reanalyzeElement',
-        'loadImageAnalysisPersistentStates', 'pruneImageAnalysisPersistentStates',
-        'flushImageAnalysisPersistentStates', 'schedulePersistImageAnalysisStates',
-        'getPersistedImageAnalysisState', 'setPersistedImageAnalysisState',
-        'deletePersistedImageAnalysisState',
     ];
     vm.runInContext(
         `${functions.map(sliceFunction).join('\n')}\n${sliceQueueMethod('abandon')}\n`
-        + `globalThis.__img = { ${exported.join(', ')}, abandon };`,
+        + `globalThis.__img = { ${functions.join(', ')}, abandon };`,
         context,
         { filename: 'image-retry.js' },
     );
-    context.imageAnalysisPersistentStates = context.__img.loadImageAnalysisPersistentStates();
-    context.imageAnalysisPersistentFailureCount = Array.from(context.imageAnalysisPersistentStates.values())
-        .filter(value => value && value.state === 'failed').length;
-    return { context, state, processedImages, imageAnalyzedSources };
+    return { context, state, processedImages, imageAnalyzedSources, storage: storageArea };
 }
 
 function makeImg({
@@ -220,6 +258,7 @@ function makeImg({
         srcset,
         currentSrc,
         isConnected: connected,
+        parentElement: picture && picture.tagName === 'PICTURE' ? picture : null,
         getAttribute: name => {
             if (name === 'src') return img.src;
             if (name === 'srcset') return img.srcset;
@@ -230,6 +269,7 @@ function makeImg({
             if (selector === 'a[href]') return anchor;
             return null;
         },
+        querySelector: selector => (selector === 'img' && picture && picture.img === img ? img : null),
         querySelectorAll: () => [],
     };
     return img;
@@ -238,6 +278,7 @@ function makeImg({
 function makePicture(sources) {
     const nodes = sources.map(source => {
         const node = {
+            tagName: 'SOURCE',
             media: '',
             type: '',
             sizes: '',
@@ -247,12 +288,29 @@ function makePicture(sources) {
         };
         return node;
     });
-    return {
+    const picture = {
         tagName: 'PICTURE',
         nodes,
+        img: null,
         querySelectorAll: selector => (selector === 'source' ? nodes : []),
+        querySelector: selector => (selector === 'img' ? picture.img : null),
     };
+    return picture;
 }
+
+test('production specification values are fixed', () => {
+    assert.equal(RETRY_LIMIT, 3);
+    assert.equal(RETRY_BASE, 30 * 1000);
+    assert.equal(RETRY_TRANSIENT_BASE, 5 * 1000);
+    assert.equal(RETRY_TRANSIENT_LIMIT, 3);
+    assert.equal(RETRY_TRANSIENT_RETENTION, 2 * 60 * 1000);
+    assert.equal(RETRY_RETENTION, 10 * 60 * 1000);
+    assert.equal(STATE_MAX_ENTRIES, 500);
+    assert.equal(STATE_ENTRY_MAX_BYTES, 512);
+    assert.equal(STATE_TOTAL_MAX_BYTES, 48 * 1024);
+    assert.equal(STATE_TTL, 6 * 60 * 60 * 1000);
+    assert.equal(STATE_STORAGE_KEY, 'aiMetaViewerContentAnalysisStateV2');
+});
 
 test('a failed analysis is suppressed until the retry interval passes, then recovers', () => {
     const { context } = loadHarness();
@@ -331,6 +389,51 @@ test('a retry timer re-observes the image when the backoff expires', () => {
     assert.ok(direct.state.manual.includes(directImg), 'without an observer the direct image is re-checked');
 });
 
+test('a retry timer is armed even when suppression is encountered again', () => {
+    const { context, state } = loadHarness();
+    const { getImageSourceIdentity, recordImageAnalysisFailure, getImageAnalysisPrecheck, isImageAnalysisRetrySuppressed, clearImageAnalysisRetryTimer } = context.__img;
+    const img = makeImg();
+    const identity = getImageSourceIdentity(img);
+    const now = Date.now();
+    recordImageAnalysisFailure(img, identity, now);
+    clearImageAnalysisRetryTimer(img);
+    const beforePrecheck = state.timers.length;
+    const pre = getImageAnalysisPrecheck(img, identity, false, '');
+    assert.equal(pre.skip, true, 'the precheck skips');
+    assert.ok(
+        state.timers.slice(beforePrecheck).some(timer => timer.ms > 0 && timer.ms <= RETRY_BASE && !timer.cleared),
+        'the suppressed precheck schedules a retry timer',
+    );
+
+    clearImageAnalysisRetryTimer(img);
+    const beforeSuppressed = state.timers.length;
+    assert.equal(isImageAnalysisRetrySuppressed(img, identity, Date.now()), true);
+    assert.ok(
+        state.timers.slice(beforeSuppressed).some(timer => timer.ms > 0 && timer.ms <= RETRY_BASE && !timer.cleared),
+        'the observation path also schedules a retry timer',
+    );
+});
+
+test('a restored persisted suppression also arms a retry timer for a recreated element', async () => {
+    const storage = createExtensionStorage();
+    const first = loadHarness({ storage });
+    const firstImg = makeImg({ src: 'https://cdn.example.test/restored.jpg' });
+    const identity = first.context.__img.getImageSourceIdentity(firstImg);
+    first.context.__img.recordImageAnalysisFailure(firstImg, identity, Date.now());
+    await first.context.__img.flushImageAnalysisPersistentStates();
+
+    const second = loadHarness({ storage });
+    await second.context.__img.hydrateImageAnalysisPersistentStates();
+    const before = second.state.timers.length;
+    const recreated = makeImg({ src: 'https://cdn.example.test/restored.jpg' });
+    const precheck = second.context.__img.getImageAnalysisPrecheck(recreated, identity, false, '');
+    assert.equal(precheck.skip, true, 'the restored suppression skips');
+    assert.ok(
+        second.state.timers.slice(before).some(timer => timer.ms > 0 && timer.ms <= RETRY_BASE && !timer.cleared),
+        'a timer is armed even for a recreated element after reload',
+    );
+});
+
 test('a different image is not suppressed and resets the failure count; success clears it', () => {
     const { context } = loadHarness();
     const {
@@ -356,6 +459,10 @@ test('a different image is not suppressed and resets the failure count; success 
     assert.equal(isImageAnalysisRetrySuppressed(img, secondIdentity, 1001), false, 'success clears the retry state');
 });
 
+function isSameImageIdentity(first, second) {
+    return loadHarness().context.__img.isSameImageIdentity(first, second);
+}
+
 test('failure counts persist across recreated elements and identity revisits', () => {
     const { context } = loadHarness();
     const { getImageSourceIdentity, recordImageAnalysisFailure, getImageAnalysisRetryDecision } = context.__img;
@@ -379,21 +486,44 @@ test('failure counts persist across recreated elements and identity revisits', (
     assert.equal(getImageAnalysisRetryDecision(roundTrip, identityA, t0 + 3).suppressed, true);
 });
 
-test('srcset candidate selection keeps identity while real replacements change it', () => {
-    const { context } = loadHarness();
-    const { getImageSourceIdentity, isSameImageIdentity } = context.__img;
+test('srcset candidate selection keeps identity while partial-overlap replacement changes it', () => {
+    const { context, state, processedImages, imageAnalyzedSources } = loadHarness();
+    const { getImageSourceIdentity, isSameImageIdentity, invalidateChangedImageSource } = context.__img;
     const img = makeImg({
         src: 'https://cdn.example.test/fallback.jpg',
-        srcset: 'https://cdn.example.test/a-1x.jpg 1x, https://cdn.example.test/a-2x.jpg 2x',
-        currentSrc: 'https://cdn.example.test/a-1x.jpg',
+        srcset: 'https://cdn.example.test/a.jpg 1x, https://cdn.example.test/b.jpg 2x',
+        currentSrc: 'https://cdn.example.test/a.jpg',
     });
     const identity = getImageSourceIdentity(img);
-    img.currentSrc = 'https://cdn.example.test/a-2x.jpg';
+    img.currentSrc = 'https://cdn.example.test/b.jpg';
     assert.equal(getImageSourceIdentity(img), identity, 'the chosen candidate does not change the image identity');
     assert.equal(isSameImageIdentity(identity, getImageSourceIdentity(img)), true);
 
-    img.srcset = 'https://cdn.example.test/b-1x.jpg 1x, https://cdn.example.test/b-2x.jpg 2x';
-    assert.equal(isSameImageIdentity(identity, getImageSourceIdentity(img)), false);
+    const partial = makeImg({
+        src: 'https://cdn.example.test/fallback.jpg',
+        srcset: 'https://cdn.example.test/b.jpg 2x, https://cdn.example.test/c.jpg 1x',
+        currentSrc: 'https://cdn.example.test/c.jpg',
+    });
+    const partialIdentity = getImageSourceIdentity(partial);
+    assert.equal(isSameImageIdentity(identity, partialIdentity), false, 'partial overlap replacement is different');
+    const drift = makeImg({
+        src: 'https://cdn.example.test/fallback.jpg',
+        srcset: 'https://cdn.example.test/c.jpg 1x, https://cdn.example.test/d.jpg 2x',
+        currentSrc: 'https://cdn.example.test/d.jpg',
+    });
+    assert.equal(
+        isSameImageIdentity(partialIdentity, getImageSourceIdentity(drift)),
+        false,
+        'partial overlap drift stays different',
+    );
+
+    processedImages.set(img, { badge: { id: 'badge' } });
+    imageAnalyzedSources.set(img, identity);
+    img.srcset = 'https://cdn.example.test/b.jpg 2x, https://cdn.example.test/c.jpg 1x';
+    img.currentSrc = 'https://cdn.example.test/c.jpg';
+    assert.equal(invalidateChangedImageSource(img), true, 'a partial replacement invalidates the badge');
+    assert.equal(processedImages.has(img), false);
+    assert.ok(state.observed.includes(img));
 });
 
 test('equivalent srcset rewrites keep identity and comma URLs do not collide', () => {
@@ -445,42 +575,141 @@ test('equivalent srcset rewrites keep identity and comma URLs do not collide', (
     );
 });
 
-function isSameImageIdentity(first, second) {
-    return loadHarness().context.__img.isSameImageIdentity(first, second);
-}
+test('relative src and srcset URLs resolve against the page base before identity', () => {
+    const harnessA = loadHarness({ baseURI: 'https://example.test/a/index.html' });
+    const harnessB = loadHarness({ baseURI: 'https://example.test/b/index.html' });
+    const relativeA = makeImg({
+        src: 'image.jpg',
+        srcset: 'thumb.jpg 1x, large.jpg 2x',
+        currentSrc: 'https://example.test/a/thumb.jpg',
+    });
+    const relativeB = makeImg({
+        src: 'image.jpg',
+        srcset: 'thumb.jpg 1x, large.jpg 2x',
+        currentSrc: 'https://example.test/b/thumb.jpg',
+    });
+    const identityA = harnessA.context.__img.getImageSourceIdentity(relativeA);
+    const identityB = harnessB.context.__img.getImageSourceIdentity(relativeB);
+    assert.notEqual(identityA, identityB, 'same relative path on different page dirs is a different image');
+    assert.equal(
+        harnessA.context.__img.isSameImageIdentity(identityA, identityB),
+        false,
+        'relative URLs on different paths do not collide',
+    );
 
-test('picture source switching and replacement invalidate the state; img srcset does not', () => {
+    const absoluteA = makeImg({
+        src: 'https://example.test/a/image.jpg',
+        srcset: 'https://example.test/a/thumb.jpg 1x, https://example.test/a/large.jpg 2x',
+        currentSrc: 'https://example.test/a/thumb.jpg',
+    });
+    const absoluteIdentityA = harnessA.context.__img.getImageSourceIdentity(absoluteA);
+    assert.equal(identityA, absoluteIdentityA, 'relative and absolute forms of the same URL share a key');
+
+    const dataUri = 'data:image/png;base64,AAAA';
+    assert.equal(
+        harnessA.context.__img.normalizeIdentityUrl(dataUri),
+        dataUri,
+        'data URIs are preserved without corruption',
+    );
+});
+
+test('relative and absolute URLs share an identity and data URIs stay bounded', () => {
+    const { context } = loadHarness();
+    const { getImageSourceIdentity, isSameImageIdentity } = context.__img;
+    const relative = makeImg({ src: '/img/art-1.jpg', currentSrc: '/img/art-1.jpg' });
+    const absolute = makeImg({ src: 'https://example.test/img/art-1.jpg', currentSrc: 'https://example.test/img/art-1.jpg' });
+    assert.equal(
+        isSameImageIdentity(getImageSourceIdentity(relative), getImageSourceIdentity(absolute)),
+        true,
+        'relative and absolute URLs normalize to the same image',
+    );
+    const payload = 'data:image/png;base64,' + 'A'.repeat(5000);
+    const dataImg = makeImg({ src: payload, currentSrc: payload });
+    const identity = getImageSourceIdentity(dataImg);
+    assert.ok(identity.length < 200, 'the identity hashes the data URI payload');
+});
+
+test('picture source switching and replacement invalidate the state; internal candidate switches do not', () => {
     const { context, state, processedImages, imageAnalyzedSources } = loadHarness();
-    const { getImageSourceIdentity, invalidateChangedImageSource } = context.__img;
-    const picture = makePicture([{ srcset: 'https://cdn.example.test/art-1.jpg 1x' }]);
+    const { getImageSourceIdentity, isSameImageIdentity, invalidateChangedImageSource } = context.__img;
+    const picture = makePicture([{ srcset: 'art-1.jpg 1x, art-2.jpg 2x', media: ' (min-width: 1px) ' }]);
     const img = makeImg({
-        src: 'https://cdn.example.test/fallback.jpg',
-        currentSrc: 'https://cdn.example.test/art-1.jpg',
+        src: 'fallback.jpg',
+        currentSrc: 'https://example.test/page/art-1.jpg',
         picture,
     });
+    picture.img = img;
     processedImages.set(img, { badge: { id: 'badge' } });
     imageAnalyzedSources.set(img, getImageSourceIdentity(img));
-    picture.nodes[0].srcset = 'https://cdn.example.test/art-2.jpg 1x';
-    img.currentSrc = 'https://cdn.example.test/art-2.jpg';
-    assert.equal(invalidateChangedImageSource(img), true, 'switching source display invalidates');
+
+    picture.nodes[0].srcset = 'art-2.jpg 2x, art-1.jpg 1x';
+    picture.nodes[0].media = '(min-width: 1px)';
+    img.currentSrc = 'https://example.test/page/art-2.jpg';
+    assert.equal(
+        invalidateChangedImageSource(img),
+        false,
+        'reordering, descriptors, and relative/absolute URLs keep the badge',
+    );
+    assert.equal(processedImages.has(img), true);
+
+    const source1 = picture.nodes[0];
+    source1.srcset = 'art-3.jpg 1x';
+    img.currentSrc = 'https://example.test/page/art-3.jpg';
+    assert.equal(invalidateChangedImageSource(img), true, 'replacing source srcset invalidates even without resize');
     assert.equal(processedImages.has(img), false);
     assert.ok(state.observed.includes(img));
 
-    const replaceHarness = loadHarness();
-    const replacePicture = makePicture([{ srcset: 'https://cdn.example.test/art-1.jpg 1x' }]);
-    const replaced = makeImg({
-        src: 'https://cdn.example.test/fallback.jpg',
-        currentSrc: 'https://cdn.example.test/art-1.jpg',
-        picture: replacePicture,
-    });
-    replaceHarness.processedImages.set(replaced, { badge: { id: 'badge' } });
-    replaceHarness.imageAnalyzedSources.set(replaced, replaceHarness.context.__img.getImageSourceIdentity(replaced));
-    replacePicture.nodes[0].srcset = 'https://cdn.example.test/art-2.jpg 1x';
+    const multi = makePicture([
+        { srcset: 'art-a.jpg 1x', media: '(min-width: 800px)' },
+        { srcset: 'art-b.jpg 1x', media: '(max-width: 799px)' },
+    ]);
+    const multiImg = makeImg({ src: 'fallback.jpg', currentSrc: 'https://example.test/page/art-a.jpg', picture: multi });
+    multi.img = multiImg;
+    const multiIdentity = getImageSourceIdentity(multiImg);
+    multiImg.currentSrc = 'https://example.test/page/art-b.jpg';
+    assert.equal(isSameImageIdentity(multiIdentity, getImageSourceIdentity(multiImg)), false, 'source switch is different');
+    multiImg.currentSrc = '';
     assert.equal(
-        replaceHarness.context.__img.invalidateChangedImageSource(replaced),
+        isSameImageIdentity(getImageSourceIdentity(multiImg), multiIdentity),
         true,
-        'replacing source srcset invalidates even before currentSrc updates',
+        'an undetermined currentSrc is compatible with a determined one',
     );
+});
+
+test('source attribute mutation handler invalidates only real changes', () => {
+    const { context, processedImages, imageAnalyzedSources, state } = loadHarness();
+    const { getImageSourceIdentity, processSourceElementAttributeMutation } = context.__img;
+    const picture = makePicture([{ srcset: 'art-1.jpg 1x' }]);
+    const img = makeImg({ src: 'fallback.jpg', currentSrc: 'https://example.test/page/art-1.jpg', picture });
+    picture.img = img;
+    const source = picture.nodes[0];
+    source.parentElement = picture;
+    source.closest = selector => (selector === 'picture' ? picture : null);
+    processedImages.set(img, { badge: { id: 'badge' } });
+    imageAnalyzedSources.set(img, getImageSourceIdentity(img));
+
+    source.srcset = 'art-2.jpg 1x';
+    img.currentSrc = 'https://example.test/page/art-2.jpg';
+    assert.equal(processSourceElementAttributeMutation(source, 'srcset'), true, 'source replacement invalidates');
+    assert.equal(processedImages.has(img), false);
+    assert.ok(state.observed.includes(img));
+
+    const keepHarness = loadHarness();
+    const keepPicture = makePicture([{ srcset: 'art-1.jpg 1x' }]);
+    const keepImg = makeImg({ src: 'fallback.jpg', currentSrc: 'https://example.test/page/art-1.jpg', picture: keepPicture });
+    keepPicture.img = keepImg;
+    const keepSource = keepPicture.nodes[0];
+    keepSource.parentElement = keepPicture;
+    keepSource.closest = selector => (selector === 'picture' ? keepPicture : null);
+    keepHarness.processedImages.set(keepImg, { badge: { id: 'badge' } });
+    keepHarness.imageAnalyzedSources.set(keepImg, keepHarness.context.__img.getImageSourceIdentity(keepImg));
+    keepSource.srcset = 'art-1.jpg 2x';
+    assert.equal(
+        keepHarness.context.__img.processSourceElementAttributeMutation(keepSource, 'srcset'),
+        false,
+        'descriptor-only source rewrite keeps the badge',
+    );
+    assert.equal(keepHarness.processedImages.has(keepImg), true);
 });
 
 test('source-selection invalidation keeps a srcset switch and re-observes a different image', () => {
@@ -556,6 +785,52 @@ test('a changed analysis target bypasses suppression and reanalysis clears it', 
     assert.equal(isImageAnalysisRetrySuppressed(img, identity, Date.now(), newTarget), false, 'reanalysis clears suppression');
 });
 
+test('confirmed-empty persistence respects target changes, reanalysis, and manual reset', () => {
+    const { context, processedImages, imageAnalyzedSources } = loadHarness();
+    const {
+        getImageSourceIdentity,
+        getImageAnalysisTargetKey,
+        getImageAnalysisPrecheck,
+        recordImageAnalysisSuccess,
+        reanalyzeElement,
+        clearAllImageAnalysisFailures,
+    } = context.__img;
+    const anchor = { href: 'https://site.example/posts/1' };
+    const img = makeImg({ anchor });
+    const identity = getImageSourceIdentity(img);
+    const targetKey = getImageAnalysisTargetKey(img);
+    recordImageAnalysisSuccess(identity, 'confirmed-empty', targetKey);
+    assert.equal(getImageAnalysisPrecheck(img, identity, false, targetKey).skip, true, 'same target skips');
+    anchor.href = 'https://site.example/posts/2';
+    const newTarget = getImageAnalysisTargetKey(img);
+    assert.equal(
+        getImageAnalysisPrecheck(img, identity, false, newTarget).skip,
+        false,
+        'a changed target is not skipped by confirmed-empty',
+    );
+
+    recordImageAnalysisSuccess(identity, 'confirmed-empty', newTarget);
+    processedImages.set(img, { badge: { id: 'badge' } });
+    imageAnalyzedSources.set(img, identity);
+    reanalyzeElement(img);
+    assert.equal(
+        getImageAnalysisPrecheck(img, identity, false, newTarget).skip,
+        false,
+        'reanalysis clears the persisted confirmed-empty state',
+    );
+
+    recordImageAnalysisSuccess(identity, 'confirmed-empty', newTarget);
+    processedImages.set(img, null);
+    imageAnalyzedSources.set(img, identity);
+    clearAllImageAnalysisFailures();
+    assert.equal(
+        getImageAnalysisPrecheck(img, identity, false, newTarget).skip,
+        false,
+        'manual reset clears the persisted confirmed-empty state',
+    );
+    assert.equal(processedImages.has(img), false, 'manual reset drops the negative processed marker');
+});
+
 test('an analyzing element keeps its marker across an equivalent srcset rewrite', () => {
     const { context } = loadHarness();
     const { getImageSourceIdentity, isSameImageAfterSourceAttributeMutation } = context.__img;
@@ -597,8 +872,16 @@ test('a stalled analysis is counted as a failure with backoff', () => {
     assert.ok(state.timers.some(timer => timer.ms === RETRY_BASE && !timer.cleared), 'a retry timer is armed');
 });
 
-test('manual cache clear and scan remove failure suppression', () => {
-    const { context } = loadHarness();
+function requestHandlerSlice(action) {
+    const needle = `if (request.action === '${action}') {`;
+    const start = contentSource.indexOf(needle);
+    assert.ok(start >= 0, `${action} handler exists`);
+    const next = contentSource.indexOf('\n    if (request.action === ', start + needle.length);
+    return contentSource.slice(start, next > 0 ? next : contentSource.length);
+}
+
+test('manual cache clear and scan remove retry suppression and persisted skips', () => {
+    const { context, state } = loadHarness();
     const {
         getImageSourceIdentity,
         recordImageAnalysisFailure,
@@ -613,11 +896,18 @@ test('manual cache clear and scan remove failure suppression', () => {
     clearAllImageAnalysisFailures();
     assert.equal(isImageAnalysisRetrySuppressed(img, identity, Date.now()), false);
     assert.equal(getPersistedImageAnalysisState(identity), null, 'persisted failure is removed');
-    assert.match(contentSource, /request\.action === 'triggerScan'[\s\S]*?clearAllImageAnalysisFailures\(\);/);
-    assert.match(contentSource, /request\.action === 'clearMemoryCaches'[\s\S]*?clearAllImageAnalysisFailures\(\);/);
+    assert.ok(state.clearedTimers.length >= 1, 'pending retry timers are cleared');
+    assert.ok(
+        requestHandlerSlice('triggerScan').includes('clearAllImageAnalysisFailures()'),
+        'triggerScan clears suppression inside its own handler',
+    );
+    assert.ok(
+        requestHandlerSlice('clearMemoryCaches').includes('clearAllImageAnalysisFailures()'),
+        'clearMemoryCaches clears suppression inside its own handler',
+    );
 });
 
-test('transient failures use a short backoff instead of the long retention limit', () => {
+test('transient failures use their own short cap and stay separate from normal failures', () => {
     const { context } = loadHarness();
     const {
         getImageSourceIdentity,
@@ -628,46 +918,89 @@ test('transient failures use a short backoff instead of the long retention limit
     const identity = getImageSourceIdentity(img);
     let now = 1000;
     let state = null;
-    for (let attempt = 1; attempt <= RETRY_LIMIT; attempt += 1) {
+    for (let attempt = 1; attempt <= RETRY_TRANSIENT_LIMIT; attempt += 1) {
         state = recordImageAnalysisFailure(img, identity, now, { transient: true });
-        assert.equal(state.failures, attempt);
+        assert.equal(state.transientFailures, attempt);
+        assert.equal(state.failures, 0, 'transient failures do not increment the normal count');
         const delay = RETRY_TRANSIENT_BASE * Math.pow(2, attempt - 1);
-        assert.equal(state.nextRetryAt - now, delay);
-        assert.equal(getImageAnalysisRetryDecision(img, identity, now + delay - 1).suppressed, true);
-        assert.equal(getImageAnalysisRetryDecision(img, identity, now + delay).suppressed, false);
-        now += delay;
+        if (attempt < RETRY_TRANSIENT_LIMIT) {
+            assert.equal(state.nextRetryAt - now, delay);
+            assert.equal(getImageAnalysisRetryDecision(img, identity, now + delay - 1).suppressed, true);
+            assert.equal(getImageAnalysisRetryDecision(img, identity, now + delay).suppressed, false);
+            now += delay;
+        }
     }
-    assert.ok(state.nextRetryAt - now < RETRY_RETENTION, 'transient backoff stays below the long retention');
+    assert.equal(state.nextRetryAt - now, RETRY_TRANSIENT_RETENTION);
+    assert.equal(getImageAnalysisRetryDecision(img, identity, now + 1000).suppressed, true);
+    assert.equal(
+        getImageAnalysisRetryDecision(img, identity, now + RETRY_TRANSIENT_RETENTION - 1).suppressed,
+        true,
+        'the transient cap still bounds retries',
+    );
+    assert.equal(
+        getImageAnalysisRetryDecision(img, identity, now + RETRY_TRANSIENT_RETENTION).suppressed,
+        false,
+        'the transient cap recovers after its retention window',
+    );
+
+    const mixed = makeImg({ src: 'https://cdn.example.test/mixed.jpg' });
+    const mixedId = getImageSourceIdentity(mixed);
+    const t0 = 5000;
+    recordImageAnalysisFailure(mixed, mixedId, t0);
+    recordImageAnalysisFailure(mixed, mixedId, t0 + 1, { transient: true });
+    assert.equal(getImageAnalysisRetryDecision(mixed, mixedId, t0 + RETRY_TRANSIENT_BASE + 1).suppressed, true,
+        'the normal backoff still applies while transient backoff is over');
+    assert.equal(getImageAnalysisRetryDecision(mixed, mixedId, t0 + RETRY_BASE).suppressed, false,
+        'both deadlines must expire before retry');
 });
 
-test('failure suppression survives a content script replacement in the same tab', () => {
-    const storage = createSessionStorage();
-    const first = loadHarness({ sessionStorage: storage });
+test('persistence uses extension-private storage and rejects forged future state', async () => {
+    assert.equal(contentSource.includes('sessionStorage'), false, 'sessionStorage is no longer used');
+    assert.match(contentSource, /chrome\.storage\.local|chrome\.storage && chrome\.storage\.local/);
+    const storage = createExtensionStorage();
+    const first = loadHarness({ storage });
     const img = makeImg();
     const identity = first.context.__img.getImageSourceIdentity(img);
     const t0 = Date.now();
     first.context.__img.recordImageAnalysisFailure(img, identity, t0);
-    first.context.__img.flushImageAnalysisPersistentStates();
+    await first.context.__img.flushImageAnalysisPersistentStates();
 
-    const second = loadHarness({ sessionStorage: storage });
+    const second = loadHarness({ storage });
+    await second.context.__img.hydrateImageAnalysisPersistentStates();
     const newImg = makeImg();
     const decision = second.context.__img.getImageAnalysisRetryDecision(newImg, identity, t0 + 1000);
     assert.equal(decision.suppressed, true, 'a new content script still suppresses the failure');
     assert.equal(decision.failures, 1, 'the failure count is restored from storage');
+
+    const parsedStore = first.storage.data.get(STATE_STORAGE_KEY);
+    assert.equal(typeof parsedStore, 'string');
+    assert.equal(parsedStore.includes('https://cdn.example.test/a.jpg'), false, 'raw URLs are not stored');
+
+    const future = Date.now() + 10 * 60 * 1000;
+    const forged = JSON.stringify([[identity, {
+        state: 'confirmed-empty',
+        updatedAt: future,
+        targetKey: '',
+    }]]);
+    const parsed = second.context.__img.parseLoadedImageAnalysisState(forged);
+    assert.equal(parsed.size, 0, 'future timestamps are rejected');
+    const invalid = second.context.__img.parseLoadedImageAnalysisState('[[\"x\",{\"state\":\"resolved\",\"updatedAt\":999999999999999}]]');
+    assert.equal(invalid.size, 0, 'malformed/future entries are ignored');
 });
 
-test('confirmed-empty and resolved outcomes persist for a new content script', () => {
-    const storage = createSessionStorage();
-    const first = loadHarness({ sessionStorage: storage });
+test('confirmed-empty and resolved outcomes persist for a new content script', async () => {
+    const storage = createExtensionStorage();
+    const first = loadHarness({ storage });
     const emptyImg = makeImg({ src: 'https://cdn.example.test/empty.jpg' });
     const resolvedImg = makeImg({ src: 'https://cdn.example.test/resolved.jpg' });
     const emptyIdentity = first.context.__img.getImageSourceIdentity(emptyImg);
     const resolvedIdentity = first.context.__img.getImageSourceIdentity(resolvedImg);
-    first.context.__img.recordImageAnalysisSuccess(emptyIdentity, 'confirmed-empty');
-    first.context.__img.recordImageAnalysisSuccess(resolvedIdentity, 'resolved');
-    first.context.__img.flushImageAnalysisPersistentStates();
+    first.context.__img.recordImageAnalysisSuccess(emptyIdentity, 'confirmed-empty', '');
+    first.context.__img.recordImageAnalysisSuccess(resolvedIdentity, 'resolved', '');
+    await first.context.__img.flushImageAnalysisPersistentStates();
 
-    const second = loadHarness({ sessionStorage: storage });
+    const second = loadHarness({ storage });
+    await second.context.__img.hydrateImageAnalysisPersistentStates();
     assert.equal(
         second.context.__img.getPersistedImageAnalysisState(emptyIdentity).state,
         'confirmed-empty',
@@ -678,6 +1011,111 @@ test('confirmed-empty and resolved outcomes persist for a new content script', (
         'resolved',
         'the resolved result is restored',
     );
+});
+
+test('equivalent candidate rewrites inherit failure counts and final states', async () => {
+    const storage = createExtensionStorage();
+    const first = loadHarness({ storage });
+    const img = makeImg({
+        src: 'https://cdn.example.test/fallback.jpg',
+        srcset: 'https://cdn.example.test/a.jpg 1x, https://cdn.example.test/b.jpg 2x',
+        currentSrc: 'https://cdn.example.test/a.jpg',
+    });
+    const identity = first.context.__img.getImageSourceIdentity(img);
+    const t0 = Date.now();
+    first.context.__img.recordImageAnalysisFailure(img, identity, t0);
+
+    img.srcset = 'https://cdn.example.test/a.jpg 1x, https://cdn.example.test/b.jpg 2x, https://cdn.example.test/c.jpg 3x';
+    const extendedIdentity = first.context.__img.getImageSourceIdentity(img);
+    assert.notEqual(extendedIdentity, identity);
+    const secondFailure = first.context.__img.recordImageAnalysisFailure(img, extendedIdentity, t0 + 1000);
+    assert.equal(secondFailure.failures, 2, 'the equivalent rewrite keeps the failure count');
+    assert.equal(first.context.imageAnalysisPersistentStates.size, 1, 'the old identity entry is not left behind');
+
+    const reloaded = loadHarness({ storage });
+    await first.context.__img.flushImageAnalysisPersistentStates();
+    await reloaded.context.__img.hydrateImageAnalysisPersistentStates();
+    const reloadedImg = makeImg({
+        src: 'https://cdn.example.test/fallback.jpg',
+        srcset: 'https://cdn.example.test/a.jpg 1x, https://cdn.example.test/b.jpg 2x, https://cdn.example.test/c.jpg 3x',
+        currentSrc: 'https://cdn.example.test/a.jpg',
+    });
+    const decision = reloaded.context.__img.getImageAnalysisRetryDecision(reloadedImg, extendedIdentity, t0 + 2000);
+    assert.equal(decision.failures, 2, 'the count survives reload after equivalent rewrites');
+
+    reloaded.context.__img.recordImageAnalysisSuccess(extendedIdentity, 'resolved', '');
+    assert.equal(
+        reloaded.context.__img.getPersistedImageAnalysisState(extendedIdentity).state,
+        'resolved',
+        'success replaces the equivalent failure state',
+    );
+
+    const successHarness = loadHarness();
+    const baseImg = makeImg({
+        src: 'https://cdn.example.test/fallback-s.jpg',
+        srcset: 'https://cdn.example.test/s1.jpg 1x, https://cdn.example.test/s2.jpg 2x',
+        currentSrc: 'https://cdn.example.test/s1.jpg',
+    });
+    const baseIdentity = successHarness.context.__img.getImageSourceIdentity(baseImg);
+    successHarness.context.__img.recordImageAnalysisFailure(baseImg, baseIdentity, Date.now());
+    baseImg.srcset = 'https://cdn.example.test/s1.jpg 1x, https://cdn.example.test/s2.jpg 2x, https://cdn.example.test/s3.jpg 3x';
+    const widerIdentity = successHarness.context.__img.getImageSourceIdentity(baseImg);
+    successHarness.context.__img.recordImageAnalysisSuccess(widerIdentity, 'resolved', '');
+    assert.equal(successHarness.context.imageAnalysisPersistentStates.size, 1, 'the old failed key is removed');
+    const remaining = Array.from(successHarness.context.imageAnalysisPersistentStates.values());
+    assert.equal(remaining[0].state, 'resolved', 'the final state is stored under the new identity');
+    assert.equal(successHarness.context.imageAnalysisPersistentFailureCount, 0, 'no stale failure count remains');
+});
+
+test('entry and total byte limits keep the rest of the persisted state', async () => {
+    const storage = createExtensionStorage();
+    const harness = loadHarness({ storage });
+    const { getImageSourceIdentity, recordImageAnalysisFailure } = harness.context.__img;
+
+    const smallA = makeImg({ src: 'https://cdn.example.test/small-a.jpg' });
+    const smallB = makeImg({ src: 'https://cdn.example.test/small-b.jpg' });
+    recordImageAnalysisFailure(smallA, getImageSourceIdentity(smallA), Date.now());
+    recordImageAnalysisFailure(smallB, getImageSourceIdentity(smallB), Date.now());
+
+    const candidates = Array.from({ length: 80 }, (_, index) => `https://cdn.example.test/candidate-${index}.jpg 1x`).join(', ');
+    const huge = makeImg({ src: 'https://cdn.example.test/huge.jpg', srcset: candidates, currentSrc: 'https://cdn.example.test/candidate-0.jpg' });
+    const hugeIdentity = getImageSourceIdentity(huge);
+    assert.ok(hugeIdentity.length > STATE_ENTRY_MAX_BYTES);
+    recordImageAnalysisFailure(huge, hugeIdentity, Date.now());
+    assert.equal(harness.context.__img.getPersistedImageAnalysisState(hugeIdentity), null, 'oversized entry is skipped');
+
+    let now = Date.now();
+    for (let index = 0; index < 260; index += 1) {
+        const list = Array.from({ length: 6 }, (_, candidate) => `https://cdn.example.test/img-${index}-${candidate}.jpg 1x`).join(', ');
+        const img = makeImg({ src: `https://cdn.example.test/fallback-${index}.jpg`, srcset: list, currentSrc: `https://cdn.example.test/img-${index}-0.jpg` });
+        recordImageAnalysisFailure(img, getImageSourceIdentity(img), now + index);
+    }
+    const newest = makeImg({ src: 'https://cdn.example.test/newest-small.jpg' });
+    const newestIdentity = getImageSourceIdentity(newest);
+    recordImageAnalysisFailure(newest, newestIdentity, now + 1000);
+    await harness.context.__img.flushImageAnalysisPersistentStates();
+    const payload = storage.data.get(STATE_STORAGE_KEY);
+    assert.equal(typeof payload, 'string');
+    assert.ok(payload.length <= STATE_TOTAL_MAX_BYTES + 1024, 'total payload stays bounded');
+    const entries = JSON.parse(payload);
+    assert.ok(entries.length > 0 && entries.length < 260, 'old entries are dropped while newer ones remain');
+    assert.ok(entries.some(([identity]) => identity === newestIdentity), 'newer small entries remain persisted');
+    assert.ok(entries.every(([, value]) => value.state === 'failed'));
+});
+
+test('storage access exceptions do not propagate into analysis paths', async () => {
+    const harness = loadHarness();
+    harness.context.chrome = {
+        get storage() { throw new Error('storage blocked'); },
+    };
+    const img = makeImg();
+    const identity = harness.context.__img.getImageSourceIdentity(img);
+    assert.doesNotThrow(() => {
+        harness.context.__img.recordImageAnalysisFailure(img, identity, Date.now());
+        harness.context.__img.recordImageAnalysisSuccess(identity, 'resolved', '');
+    });
+    await assert.doesNotReject(harness.context.__img.flushImageAnalysisPersistentStates());
+    assert.equal(harness.context.__img.getPersistedImageAnalysisState(identity).state, 'resolved');
 });
 
 test('no failure state returns false before generating an image identity', () => {
@@ -706,7 +1144,10 @@ test('the analysis path uses the precheck gate before sending and records outcom
     assert.ok(sendIndex > precheckIndex, 'the precheck returns before any request is sent');
     assert.match(contentSource, /if \(precheck\.skip\) \{[\s\S]*?reason: 'retry-suppressed'/);
     assert.match(contentSource, /if \(analysisOutcome === 'failure'\) \{\s*recordImageAnalysisFailure\(img, sourceIdentity, Date\.now\(\), \{/);
-    assert.match(contentSource, /recordImageAnalysisSuccess\(finalIdentity, analysisOutcome\);/);
+    assert.match(contentSource, /recordImageAnalysisSuccess\(finalIdentity, analysisOutcome, analysisTargetKey\);/);
     assert.match(contentSource, /isSameImageAfterSourceAttributeMutation\(target, sameSrc, recordedIdentity\)/);
+    assert.match(contentSource, /processSourceElementAttributeMutation\(target, mutation\.attributeName\)/);
+    assert.match(contentSource, /attributeFilter: \[[^\]]*'srcset'[^\]]*'media'[^\]]*'sizes'[^\]]*'type'[^\]]*\]/);
     assert.match(contentSource, /!isSameImageIdentity\(sourceIdentity, getImageSourceIdentity\(img\)\)/);
+    assert.match(contentSource, /await waitForImageAnalysisPersistentStates\(\)/);
 });

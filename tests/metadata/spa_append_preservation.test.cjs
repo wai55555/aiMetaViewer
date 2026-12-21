@@ -188,10 +188,17 @@ function loadSpaHarness() {
     vm.runInContext(
         [
             'getCurrentImageSource',
+            'getSafeUrlId',
             'parseSrcsetCandidates',
             'getSrcsetCandidateKey',
             'getPictureElement',
-            'getPictureSourceKey',
+            'normalizeIdentityUrl',
+            'hashIdentityUrl',
+            'getCandidateHashesFromSrcset',
+            'normalizePictureAttribute',
+            'getPictureSourceDescriptor',
+            'isCandidateSetSubset',
+            'isCandidateSetEquivalent',
             'getImageSourceIdentity',
             'parseImageIdentity',
             'isSameImageIdentity',
