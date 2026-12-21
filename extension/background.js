@@ -38,6 +38,7 @@ const SAFE_DEBUG_REASONS = Object.freeze([
     'processed-marker', 'viewport-exit', 'dom-removed', 'src-change', 'source-selection',
     'request-active', 'request-inactive', 'already-running', 'already-pending', 'queue-overflow',
     'context-invalid', 'no-src', 'site-excluded', 'too-small',
+    'retry-suppressed', 'persisted-empty', 'host-cooldown', 'permanent-failure',
 ]);
 
 let initializationState = INITIALIZATION_STATES.PENDING;
@@ -358,6 +359,266 @@ const browserAPI = (() => {
 // 環境検出
 const isFirefox = typeof browser !== 'undefined';
 const isChrome = typeof chrome !== 'undefined' && !isFirefox;
+// --- 配信ホスト単位のクールダウン（429/403 等のブロック・レート制限対策） ---
+// 画像単位ではなくホスト単位で冷却し、複数タブ・複数画像からの同時再試行を抑える。
+// MV3 の Service Worker は停止し得るため、タイマーではなく永続化した時刻で判定する。
+const HOST_COOLDOWN_BASE_MS = 30 * 1000;
+const HOST_COOLDOWN_MAX_MS = 10 * 60 * 1000;
+const HOST_COOLDOWN_TTL_MS = 30 * 60 * 1000;
+const HOST_COOLDOWN_MAX_ENTRIES = 100;
+const HOST_COOLDOWN_STORAGE_KEY = 'aiMetaViewerHostCooldownV1';
+const HOST_COOLDOWN_PROBE_STALE_MS = 30 * 1000;
+const HOST_COOLDOWN_PROBE_WAIT_MS = 2000;
+const HOST_COOLDOWN_RETRY_AFTER_MAX_MS = 30 * 60 * 1000;
+const HOST_COOLDOWN_FUTURE_SKEW_MS = 60 * 1000;
+let hostCooldownStates = new Map();
+let hostCooldownSaveTimer = null;
+let hostCooldownNeedsSave = false;
+
+function parseRetryAfterMs(value) {
+    if (value == null) return 0;
+    const trimmed = String(value).trim();
+    if (!trimmed) return 0;
+    if (/^\d+$/.test(trimmed)) {
+        return Math.min(Number(trimmed) * 1000, HOST_COOLDOWN_RETRY_AFTER_MAX_MS);
+    }
+    const parsed = Date.parse(trimmed);
+    if (!Number.isFinite(parsed)) return 0;
+    const delta = parsed - Date.now();
+    if (delta <= 0) return 0;
+    return Math.min(delta, HOST_COOLDOWN_RETRY_AFTER_MAX_MS);
+}
+
+function createResponseStatusError(response, message) {
+    const error = new Error(message);
+    error.name = 'ResponseStatusError';
+    if (response && Number.isInteger(response.status)) {
+        error.status = response.status;
+    }
+    const retryAfterMs = parseRetryAfterMs(response?.headers?.get?.('Retry-After'));
+    if (retryAfterMs > 0) error.retryAfterMs = retryAfterMs;
+    return error;
+}
+
+function getHostnameForCooldown(imageUrl) {
+    if (typeof imageUrl !== 'string' || !imageUrl) return '';
+    try {
+        const url = new URL(imageUrl);
+        if (!['http:', 'https:'].includes(url.protocol)) return '';
+        return url.hostname.toLowerCase();
+    } catch (_) {
+        return '';
+    }
+}
+
+function pruneHostCooldownStates(now = Date.now()) {
+    for (const [host, state] of Array.from(hostCooldownStates.entries())) {
+        if (!state || !Number.isFinite(state.updatedAt) || now - state.updatedAt >= HOST_COOLDOWN_TTL_MS) {
+            hostCooldownStates.delete(host);
+        }
+    }
+    while (hostCooldownStates.size > HOST_COOLDOWN_MAX_ENTRIES) {
+        const oldest = hostCooldownStates.keys().next().value;
+        if (oldest === undefined) break;
+        hostCooldownStates.delete(oldest);
+    }
+}
+
+async function flushHostCooldownStates() {
+    if (hostCooldownSaveTimer !== null) {
+        clearTimeout(hostCooldownSaveTimer);
+        hostCooldownSaveTimer = null;
+    }
+    if (!hostCooldownNeedsSave) return;
+    hostCooldownNeedsSave = false;
+    try {
+        if (!browserAPI?.storage?.local) return;
+        pruneHostCooldownStates();
+        await browserAPI.storage.local.set({
+            [HOST_COOLDOWN_STORAGE_KEY]: JSON.stringify(Array.from(hostCooldownStates.entries())),
+        });
+    } catch (_) { /* 保存失敗は解析を止めない */ }
+}
+
+function scheduleHostCooldownSave() {
+    hostCooldownNeedsSave = true;
+    if (hostCooldownSaveTimer !== null) return;
+    hostCooldownSaveTimer = setTimeout(() => {
+        hostCooldownSaveTimer = null;
+        Promise.resolve(flushHostCooldownStates()).catch(() => {});
+    }, 250);
+}
+
+async function loadHostCooldownStates() {
+    try {
+        if (!browserAPI?.storage?.local) return;
+        const stored = await browserAPI.storage.local.get(HOST_COOLDOWN_STORAGE_KEY);
+        const raw = stored ? stored[HOST_COOLDOWN_STORAGE_KEY] : undefined;
+        if (typeof raw !== 'string' || !raw) return;
+        const parsed = JSON.parse(raw);
+        if (!Array.isArray(parsed)) return;
+        const now = Date.now();
+        const states = new Map();
+        for (const entry of parsed) {
+            if (!Array.isArray(entry) || entry.length !== 2) continue;
+            const [host, value] = entry;
+            if (typeof host !== 'string' || !host || !value || typeof value !== 'object') continue;
+            const updatedAt = Number(value.updatedAt);
+            const cooldownUntil = Number(value.cooldownUntil);
+            if (!Number.isFinite(updatedAt) || !Number.isFinite(cooldownUntil)) continue;
+            if (updatedAt > now + HOST_COOLDOWN_FUTURE_SKEW_MS) continue;
+            if (now - updatedAt >= HOST_COOLDOWN_TTL_MS) continue;
+            if (cooldownUntil > now + HOST_COOLDOWN_RETRY_AFTER_MAX_MS + HOST_COOLDOWN_FUTURE_SKEW_MS) continue;
+            states.set(host, {
+                failures: Number.isFinite(value.failures) ? Math.min(Math.max(0, Math.floor(value.failures)), 8) : 0,
+                cooldownUntil,
+                updatedAt,
+                lastStatus: Number.isInteger(value.lastStatus) ? value.lastStatus : undefined,
+                probeInFlight: 0,
+            });
+        }
+        if (states.size > 0) hostCooldownStates = states;
+    } catch (_) { /* 読み出し失敗は冷却なしで動く */ }
+}
+
+const hostCooldownInitPromise = loadHostCooldownStates();
+
+async function waitForHostCooldownInit() {
+    try { await hostCooldownInitPromise; } catch (_) { /* ignore */ }
+}
+
+function acquireHostCooldownGate(imageUrl) {
+    const host = getHostnameForCooldown(imageUrl);
+    if (!host) return { host: '', blocked: false, isProbe: false, retryAfterMs: 0 };
+    const now = Date.now();
+    const state = hostCooldownStates.get(host);
+    if (!state) return { host, blocked: false, isProbe: false, retryAfterMs: 0 };
+    if (!Number.isFinite(state.updatedAt) || now - state.updatedAt >= HOST_COOLDOWN_TTL_MS) {
+        hostCooldownStates.delete(host);
+        scheduleHostCooldownSave();
+        return { host, blocked: false, isProbe: false, retryAfterMs: 0 };
+    }
+    if (state.cooldownUntil > now) {
+        return {
+            host,
+            blocked: true,
+            isProbe: false,
+            retryAfterMs: state.cooldownUntil - now,
+            status: state.lastStatus,
+        };
+    }
+    if (state.probeInFlight && now - state.probeInFlight < HOST_COOLDOWN_PROBE_STALE_MS) {
+        return {
+            host,
+            blocked: true,
+            isProbe: false,
+            retryAfterMs: Math.max(500, HOST_COOLDOWN_PROBE_WAIT_MS),
+            status: state.lastStatus,
+        };
+    }
+    state.probeInFlight = now;
+    return { host, blocked: false, isProbe: true, retryAfterMs: 0, status: state.lastStatus };
+}
+
+function releaseHostCooldownProbe(hostGate) {
+    if (!hostGate || !hostGate.host || !hostGate.isProbe) return;
+    const state = hostCooldownStates.get(hostGate.host);
+    if (state) state.probeInFlight = 0;
+}
+
+function recordHostCooldownResult(hostGate, result) {
+    if (!hostGate || !hostGate.host || !result || typeof result !== 'object') return result;
+    const host = hostGate.host;
+    const now = Date.now();
+    const diagnostics = Array.isArray(result.diagnostics) ? result.diagnostics[0] : result.diagnostics;
+    const diag = diagnostics && typeof diagnostics === 'object' ? diagnostics : {};
+    const status = Number.isInteger(result.status)
+        ? result.status
+        : (Number.isInteger(diag.status) ? diag.status : undefined);
+    const success = result.success === true ||
+        result.analysisState === 'resolved' ||
+        result.analysisState === 'confirmed-empty';
+    let state = hostCooldownStates.get(host) || null;
+    if (success) {
+        if (hostGate.isProbe || !state || !state.cooldownUntil || state.cooldownUntil <= now) {
+            if (hostCooldownStates.delete(host)) scheduleHostCooldownSave();
+        } else if (state.probeInFlight) {
+            state.probeInFlight = 0;
+        }
+        return result;
+    }
+    const aborted = result.aborted === true ||
+        result.analysisState === 'cancelled' ||
+        diag.category === 'cancelled' ||
+        diag.errorType === 'abort';
+    if (aborted) {
+        if (state && state.probeInFlight) {
+            state.probeInFlight = 0;
+            if (hostGate.isProbe) scheduleHostCooldownSave();
+        }
+        return result;
+    }
+    const statusBlocking = status === 403 || status === 429;
+    const networkOrTimeout = diag.errorType === 'timeout' ||
+        diag.errorType === 'network' ||
+        result.timedOut === true ||
+        (!Number.isInteger(status) && result.error);
+    const hostUnhealthy = statusBlocking || (Number.isInteger(status) && status >= 500) || networkOrTimeout;
+    if (hostGate.isProbe && !hostUnhealthy) {
+        // プローブが 4xx（404等）や恒久失敗を返したならホスト自体は応答している。
+        if (hostCooldownStates.delete(host)) scheduleHostCooldownSave();
+        return result;
+    }
+    if (hostGate.isProbe || statusBlocking) {
+        if (!state) {
+            state = { failures: 0, cooldownUntil: 0, updatedAt: now, lastStatus: undefined, probeInFlight: 0 };
+        }
+        state.failures = Math.min(Math.max(1, (state.failures || 0) + 1), 8);
+        const supplied = Number.isFinite(result.retryAfterMs)
+            ? result.retryAfterMs
+            : (Number.isFinite(diag.retryAfterMs) ? diag.retryAfterMs : 0);
+        const computed = Math.min(
+            HOST_COOLDOWN_BASE_MS * Math.pow(2, state.failures - 1),
+            HOST_COOLDOWN_MAX_MS,
+        );
+        const delay = supplied > 0
+            ? Math.min(Math.max(supplied, 1000), HOST_COOLDOWN_RETRY_AFTER_MAX_MS)
+            : computed;
+        state.cooldownUntil = now + delay;
+        state.updatedAt = now;
+        state.lastStatus = status;
+        state.probeInFlight = 0;
+        hostCooldownStates.set(host, state);
+        pruneHostCooldownStates(now);
+        scheduleHostCooldownSave();
+        result.hostCooldown = true;
+        result.retryAfterMs = delay;
+        if (!Array.isArray(result.diagnostics)) {
+            result.diagnostics = {
+                ...(result.diagnostics && typeof result.diagnostics === 'object' ? result.diagnostics : {}),
+                category: 'acquisition',
+                phase: 'background',
+                retryable: true,
+                ...(Number.isInteger(status) ? { status } : {}),
+            };
+        }
+        return result;
+    }
+    if (state && state.cooldownUntil > now) {
+        result.hostCooldown = true;
+        result.retryAfterMs = state.cooldownUntil - now;
+    } else if (state && state.probeInFlight) {
+        state.probeInFlight = 0;
+    }
+    return result;
+}
+
+async function clearHostCooldownStates() {
+    hostCooldownStates = new Map();
+    hostCooldownNeedsSave = true;
+    await flushHostCooldownStates();
+}
+
 const PNG_SCANNER_CACHE_VERSION = 'png-scanner-v6';
 // 画素 LSB の署名だけを確認できた状態（通常メタデータは無い）。
 // 負キャッシュ（empty-confirmed）とは区別し、返却時も候補として扱う。
@@ -1849,7 +2110,28 @@ function requestImageMetadata(imageUrl, { tabId = null, priority = ANALYSIS_PRIO
         let release = null;
         let releaseFullFetchBody = null;
         let analysisTimeout = null;
+        let hostGate = null;
+        let hostResultRecorded = false;
         try {
+            if (typeof acquireHostCooldownGate === 'function') {
+                await waitForHostCooldownInit();
+                hostGate = acquireHostCooldownGate(imageUrl);
+                if (hostGate && hostGate.blocked) {
+                    return {
+                        success: false,
+                        analysisState: 'unresolved',
+                        hostCooldown: true,
+                        retryAfterMs: hostGate.retryAfterMs,
+                        diagnostics: {
+                            category: 'acquisition',
+                            phase: 'background',
+                            errorType: 'network',
+                            retryable: true,
+                            ...(Number.isInteger(hostGate.status) ? { status: hostGate.status } : {}),
+                        },
+                    };
+                }
+            }
             release = await metadataHeadGate.acquire({
                 priority: () => entry.priority,
                 tabId: entry.tabId,
@@ -1878,6 +2160,10 @@ function requestImageMetadata(imageUrl, { tabId = null, priority = ANALYSIS_PRIO
             if (entry.debugForceFullFetch === true && gatedResult && typeof gatedResult === 'object') {
                 gatedResult.fullFetch = true;
             }
+            if (hostGate && typeof recordHostCooldownResult === 'function') {
+                recordHostCooldownResult(hostGate, gatedResult || rawResult);
+                hostResultRecorded = true;
+            }
             return gatedResult;
         } catch (error) {
             debugLog('[AI Meta Viewer] Analysis rejected before completion:', {
@@ -1885,8 +2171,16 @@ function requestImageMetadata(imageUrl, { tabId = null, priority = ANALYSIS_PRIO
                 name: error.name,
                 message: error.message,
             });
-            return { success: false, error: error.message, aborted: error.name === 'AbortError' };
+            const errorResult = { success: false, error: error.message, aborted: error.name === 'AbortError' };
+            if (hostGate && !hostResultRecorded && typeof recordHostCooldownResult === 'function') {
+                recordHostCooldownResult(hostGate, errorResult);
+                hostResultRecorded = true;
+            }
+            return errorResult;
         } finally {
+            if (hostGate && !hostResultRecorded && typeof releaseHostCooldownProbe === 'function') {
+                releaseHostCooldownProbe(hostGate);
+            }
             if (analysisTimeout) analysisTimeout.clear();
             if (releaseFullFetchBody) releaseFullFetchBody();
             if (release) release();
@@ -1938,7 +2232,28 @@ function requestVideoMetadata(videoUrl, { tabId = null, fullFetch = false } = {}
     entry.promise = (async () => {
         let release = null;
         let analysisTimeout = null;
+        let hostGate = null;
+        let hostResultRecorded = false;
         try {
+            if (typeof acquireHostCooldownGate === 'function') {
+                await waitForHostCooldownInit();
+                hostGate = acquireHostCooldownGate(videoUrl);
+                if (hostGate && hostGate.blocked) {
+                    return {
+                        success: false,
+                        analysisState: 'unresolved',
+                        hostCooldown: true,
+                        retryAfterMs: hostGate.retryAfterMs,
+                        diagnostics: {
+                            category: 'acquisition',
+                            phase: 'background',
+                            errorType: 'network',
+                            retryable: true,
+                            ...(Number.isInteger(hostGate.status) ? { status: hostGate.status } : {}),
+                        },
+                    };
+                }
+            }
             release = await metadataHeadGate.acquire({
                 priority: ANALYSIS_PRIORITY_VIEWPORT,
                 tabId: entry.tabId,
@@ -1955,9 +2270,13 @@ function requestVideoMetadata(videoUrl, { tabId = null, fullFetch = false } = {}
             if (entry.fullFetch === true && result && typeof result === 'object') {
                 result.fullFetch = true;
             }
+            if (hostGate && typeof recordHostCooldownResult === 'function') {
+                recordHostCooldownResult(hostGate, result);
+                hostResultRecorded = true;
+            }
             return result;
         } catch (error) {
-            return {
+            const errorResult = {
                 success: false,
                 analysisState: error?.name === 'AbortError' ? 'failure' : 'unresolved',
                 diagnostics: {
@@ -1967,7 +2286,15 @@ function requestVideoMetadata(videoUrl, { tabId = null, fullFetch = false } = {}
                     retryable: true,
                 },
             };
+            if (hostGate && !hostResultRecorded && typeof recordHostCooldownResult === 'function') {
+                recordHostCooldownResult(hostGate, errorResult);
+                hostResultRecorded = true;
+            }
+            return errorResult;
         } finally {
+            if (hostGate && !hostResultRecorded && typeof releaseHostCooldownProbe === 'function') {
+                releaseHostCooldownProbe(hostGate);
+            }
             if (analysisTimeout) analysisTimeout.clear();
             if (release) release();
             entry.settled = true;
@@ -2988,7 +3315,7 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
 
     if (request.action === 'clearCache') {
         // キャッシュをクリア
-        metadataCache.clear().then((result) => {
+        Promise.all([metadataCache.clear(), clearHostCooldownStates()]).then(([result]) => {
             debugLog('[AI Meta Viewer] Cache cleared');
             sendResponse({
                 success: true,
@@ -3002,10 +3329,19 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
         return true;
     }
 
+    if (request.action === 'clearHostCooldown') {
+        clearHostCooldownStates().then(() => {
+            sendResponse({ success: true });
+        }).catch(error => {
+            sendResponse({ success: false, error: error?.message || 'unknown' });
+        });
+        return true;
+    }
+
     if (request.action === 'clearAllData') {
         // 全データクリア
-        DataManager.clearAllData()
-            .then(result => {
+        Promise.all([DataManager.clearAllData(), clearHostCooldownStates()])
+            .then(([result]) => {
                 debugLog('[AI Meta Viewer] All data cleared:', result);
                 sendResponse(result);
             })
@@ -5075,7 +5411,7 @@ async function handleFetchImageMetadata(imageUrl) {
             url,
             signal,
             (response, requestSignal) => {
-                if (response.status !== HTTP_OK_STATUS) throw new Error(`HTTP ${response.status}`);
+                if (response.status !== HTTP_OK_STATUS) throw createResponseStatusError(response, `HTTP ${response.status}`);
                 return readResponseForMetadata(response, {
                     allowPngStream: true,
                     signal: requestSignal,
@@ -5092,7 +5428,7 @@ async function handleFetchImageMetadata(imageUrl) {
                 }
                 const response = await fetch(url, { redirect: 'follow', signal });
                 if (!response || response.status !== HTTP_OK_STATUS) {
-                    throw new Error(`WebP full scan failed with HTTP ${response?.status ?? 'unknown'}.`);
+                    throw createResponseStatusError(response, `WebP full scan failed with HTTP ${response?.status ?? 'unknown'}.`);
                 }
                 return readFileResponseForMetadata(response, {
                     imageUrl: url,
@@ -5121,7 +5457,7 @@ async function handleFetchImageMetadata(imageUrl) {
             url,
             signal,
             async (response, requestSignal) => {
-                if (response.status !== HTTP_OK_STATUS) throw new Error(`HTTP ${response.status}`);
+                if (response.status !== HTTP_OK_STATUS) throw createResponseStatusError(response, `HTTP ${response.status}`);
                 const input = await readResponseForMetadata(response, {
                     allowPngStream: false,
                     signal: requestSignal,
@@ -5154,11 +5490,10 @@ async function handleFetchImageMetadata(imageUrl) {
                 fileResponseStatus = response?.status;
                 fileBodyPresent = Boolean(response?.body);
                 if (!response || response.status !== HTTP_OK_STATUS) {
-                    const statusError = new Error(
+                    throw createResponseStatusError(
+                        response,
                         `File fetch failed with HTTP ${response?.status ?? 'unknown'}.`
                     );
-                    statusError.name = 'ResponseStatusError';
-                    throw statusError;
                 }
                 const input = await readFileResponseForMetadata(response, {
                     imageUrl,
@@ -5303,7 +5638,7 @@ async function handleFetchImageMetadata(imageUrl) {
                                 rangeRepresentationComplete = true;
                             }
                         } else {
-                            throw new Error(`Range request failed with status ${response.status}`);
+                            throw createResponseStatusError(response, `Range request failed with status ${response.status}`);
                         }
                     } finally {
                         clearTimeout(timeoutId);
@@ -5317,6 +5652,8 @@ async function handleFetchImageMetadata(imageUrl) {
                     // full fetch へ fallback せず、二重ダウンロードを避ける。
                     if (e.name === METADATA_SIZE_LIMIT_ERROR_NAME ||
                         e.name === METADATA_HEAD_BUDGET_ERROR_NAME) throw e;
+                    // ホスト全体のブロック／レート制限では full fetch で再要求しない。
+                    if (e.status === 403 || e.status === 429) throw e;
                     if (analysisSignal?.aborted) throw createAnalysisAbortError();
 
                     const rangeFailure = {
@@ -5445,7 +5782,7 @@ async function handleFetchImageMetadata(imageUrl) {
                     context: analysisContext,
                     openStream: async (signal) => {
                         const response = await fetch(url, { redirect: 'follow', signal });
-                        if (!response.ok) throw new Error(`PNG fetch failed with HTTP ${response.status}`);
+                        if (!response.ok) throw createResponseStatusError(response, `PNG fetch failed with HTTP ${response.status}`);
 
                         if (response.body && typeof response.body.getReader === 'function') {
                             const reader = response.body.getReader();
@@ -5928,7 +6265,7 @@ async function handleFetchImageMetadata(imageUrl) {
                                     debugAllDetections,
                                 });
                             } else {
-                                const retryFailure = new Error(`HTTP ${retryResponse.status}`);
+                                const retryFailure = createResponseStatusError(retryResponse, `HTTP ${retryResponse.status}`);
                                 logRangeRequestFailure({
                                     phase: 'retry',
                                     domain,
@@ -5957,6 +6294,7 @@ async function handleFetchImageMetadata(imageUrl) {
                             status: retryResponse?.status,
                             error: retryError
                         });
+                        if (retryError.status === 403 || retryError.status === 429) throw retryError;
                         debugLog('[AI Meta Viewer] ⚠ Range retry failed, final attempt with safe full fetch:', retryError.message);
                         if (fullFetchFallbackAttempted) throw retryError;
                         await fetchFullAndParse();
@@ -5964,6 +6302,7 @@ async function handleFetchImageMetadata(imageUrl) {
                 } // if (metadata.isIncomplete) の終わり
             }
         } catch (e) {
+            if (e.status === 403 || e.status === 429) throw e;
             debugLog('[AI Meta Viewer] Parse failed, trying safe full fetch fallback:', e.message);
             if (isRangeRequest && !fullFetchFallbackAttempted) {
                 await fetchFullAndParse();
@@ -6140,18 +6479,41 @@ async function handleFetchImageMetadata(imageUrl) {
 
     } catch (error) {
         const status = Number.isInteger(error?.status) ? error.status : undefined;
+        const errorType = status ? 'invalid-response' : inferSafeErrorType(error?.name || error?.message);
         debugLog({
             category: 'acquisition',
             phase: 'background',
             event: 'request-failure',
-            errorType: status ? 'invalid-response' : inferSafeErrorType(error?.name || error?.message),
+            errorType,
             status,
             urlId,
         });
         if (isFileScheme) return createFileFailureResult(error);
         debugLog('[AI Meta Viewer] handleFetchImageMetadata error:', error.message);
-        const result = { success: false, error: error.message };
-        if (Array.isArray(error.diagnostics)) result.diagnostics = error.diagnostics;
+        const retryAfterMs = Number.isFinite(error?.retryAfterMs) ? error.retryAfterMs : undefined;
+        const existingDiagnostics = Array.isArray(error?.diagnostics)
+            ? error.diagnostics[0]
+            : (error?.diagnostics && typeof error.diagnostics === 'object' ? error.diagnostics : null);
+        const category = existingDiagnostics?.category || 'acquisition';
+        const permanentCategory = ['parser', 'resource-limit', 'scanner-failure', 'representation-mismatch'].includes(category) ||
+            ['MetadataResourceLimitError', 'MetadataHeadBudgetError', 'MetadataInvalidError'].includes(error?.name);
+        const retryable = !permanentCategory && (
+            status === 408 || status === 403 || status === 429 ||
+            (Number.isInteger(status) && status >= 500 && status <= 599) ||
+            errorType === 'timeout' || errorType === 'network' ||
+            error?.name === 'TimeoutError' || error?.name === 'NetworkError' || error?.name === 'TypeError' ||
+            (!Number.isInteger(status) && error?.name !== 'AbortError' && error?.name !== 'ResponseStatusError')
+        );
+        const diagnostics = {
+            ...(existingDiagnostics || {}),
+            category,
+            phase: 'background',
+            errorType,
+            retryable: error?.name === 'AbortError' ? false : retryable,
+            ...(Number.isInteger(status) ? { status } : {}),
+            ...(retryAfterMs ? { retryAfterMs } : {}),
+        };
+        const result = { success: false, error: error.message, diagnostics };
         if (debugForceFullFetch) {
             const limited = level2LimitReason(error);
             if (limited) result.debug = { enabled: true, carriers: [], limited };
@@ -6209,6 +6571,12 @@ chrome.runtime.onSuspend.addListener(async () => {
         });
     } catch (e) {
         debugLog('[AI Meta Viewer] Failed to save cache index on suspend', e);
+    }
+    try {
+        hostCooldownNeedsSave = true;
+        await flushHostCooldownStates();
+    } catch (e) {
+        debugLog('[AI Meta Viewer] Failed to save host cooldown on suspend', e);
     }
 });
 

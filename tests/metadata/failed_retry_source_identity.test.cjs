@@ -108,6 +108,7 @@ function loadHarness({ storage, baseURI = 'https://example.test/page/' } = {}) {
         diagnostics: [],
         timers: [],
         clearedTimers: [],
+        messages: [],
     };
     const processedImages = new Map();
     const imageAnalyzedSources = new WeakMap();
@@ -130,7 +131,16 @@ function loadHarness({ storage, baseURI = 'https://example.test/page/' } = {}) {
         Promise,
         URL,
         document: { baseURI },
-        chrome: { storage: { local: storageArea } },
+        chrome: {
+            storage: { local: storageArea },
+            runtime: {
+                lastError: null,
+                sendMessage: (message, callback) => {
+                    state.messages.push(message);
+                    if (typeof callback === 'function') callback({ success: true });
+                },
+            },
+        },
         IMAGE_ANALYSIS_RETRY_LIMIT: RETRY_LIMIT,
         IMAGE_ANALYSIS_RETRY_BASE_DELAY_MS: RETRY_BASE,
         IMAGE_ANALYSIS_RETRY_TRANSIENT_BASE_DELAY_MS: RETRY_TRANSIENT_BASE,
@@ -144,7 +154,6 @@ function loadHarness({ storage, baseURI = 'https://example.test/page/' } = {}) {
         IMAGE_ANALYSIS_STATE_TTL_MS: STATE_TTL,
         IMAGE_ANALYSIS_STATE_FUTURE_SKEW_MS: 60 * 1000,
         imageAnalysisRetryStates,
-        imageAnalysisRetryTimers: new Map(),
         imageAnalysisPersistentStates: new Map(),
         imageAnalysisPersistentSaveTimer: null,
         imageAnalysisPersistentFailureCount: 0,
@@ -221,9 +230,8 @@ function loadHarness({ storage, baseURI = 'https://example.test/page/' } = {}) {
         'persistRetryState',
         'evaluateRetryState',
         'getImageAnalysisRetryDecision',
-        'clearImageAnalysisRetryTimer',
-        'scheduleImageAnalysisRetry',
         'recordImageAnalysisFailure',
+        'getImageAnalysisFailureOptions',
         'clearImageAnalysisFailure',
         'clearImageAnalysisStateForElement',
         'isImageAnalysisRetrySuppressed',
@@ -348,9 +356,11 @@ test('retries are capped per retention window and recover afterwards', () => {
             now += delay;
         }
     }
-    const latest = state.timers.filter(timer => !timer.cleared).pop();
-    assert.ok(latest, 'a retry timer is scheduled');
-    assert.equal(latest.ms, RETRY_RETENTION, 'the timer waits for the retention window after the limit');
+    assert.equal(
+        state.timers.some(timer => timer.ms >= RETRY_BASE && !timer.cleared),
+        false,
+        'no per-image retry timer is scheduled',
+    );
     assert.equal(getImageAnalysisRetryDecision(img, identity, now + 1000).suppressed, true, 'limit suppresses retries');
     assert.equal(
         getImageAnalysisRetryDecision(img, identity, now + RETRY_RETENTION - 1).suppressed,
@@ -364,57 +374,81 @@ test('retries are capped per retention window and recover afterwards', () => {
     );
 });
 
-test('a retry timer re-observes the image when the backoff expires', () => {
+test('failures are only re-evaluated on natural triggers, not per-image timers', () => {
     const { context, state } = loadHarness();
-    const { getImageSourceIdentity, recordImageAnalysisFailure } = context.__img;
-    const img = makeImg();
-    const identity = getImageSourceIdentity(img);
-    recordImageAnalysisFailure(img, identity, Date.now());
-    const retryTimer = state.timers.find(timer => timer.ms === RETRY_BASE && !timer.cleared);
-    assert.ok(retryTimer, 'the backoff timer is armed with the production delay');
-    retryTimer.fn();
-    assert.ok(state.observed.includes(img), 'the image is re-observed without external triggers');
-
-    const direct = loadHarness();
-    direct.context.viewportAnalysisQueue.observer = null;
-    const directImg = makeImg();
-    direct.context.__img.recordImageAnalysisFailure(
-        directImg,
-        direct.context.__img.getImageSourceIdentity(directImg),
-        Date.now(),
-    );
-    const directTimer = direct.state.timers.find(timer => timer.ms === RETRY_BASE && !timer.cleared);
-    assert.ok(directTimer, 'a direct image also arms a retry timer');
-    directTimer.fn();
-    assert.ok(direct.state.manual.includes(directImg), 'without an observer the direct image is re-checked');
-});
-
-test('a retry timer is armed even when suppression is encountered again', () => {
-    const { context, state } = loadHarness();
-    const { getImageSourceIdentity, recordImageAnalysisFailure, getImageAnalysisPrecheck, isImageAnalysisRetrySuppressed, clearImageAnalysisRetryTimer } = context.__img;
+    const { getImageSourceIdentity, recordImageAnalysisFailure, getImageAnalysisPrecheck, isImageAnalysisRetrySuppressed } = context.__img;
     const img = makeImg();
     const identity = getImageSourceIdentity(img);
     const now = Date.now();
     recordImageAnalysisFailure(img, identity, now);
-    clearImageAnalysisRetryTimer(img);
-    const beforePrecheck = state.timers.length;
+    assert.equal(
+        state.timers.some(timer => timer.ms >= RETRY_BASE && !timer.cleared),
+        false,
+        'recording a failure does not arm an image retry timer',
+    );
+    const before = state.timers.length;
     const pre = getImageAnalysisPrecheck(img, identity, false, '');
-    assert.equal(pre.skip, true, 'the precheck skips');
-    assert.ok(
-        state.timers.slice(beforePrecheck).some(timer => timer.ms > 0 && timer.ms <= RETRY_BASE && !timer.cleared),
-        'the suppressed precheck schedules a retry timer',
-    );
-
-    clearImageAnalysisRetryTimer(img);
-    const beforeSuppressed = state.timers.length;
-    assert.equal(isImageAnalysisRetrySuppressed(img, identity, Date.now()), true);
-    assert.ok(
-        state.timers.slice(beforeSuppressed).some(timer => timer.ms > 0 && timer.ms <= RETRY_BASE && !timer.cleared),
-        'the observation path also schedules a retry timer',
-    );
+    assert.equal(pre.skip, true, 'the precheck skips while suppressed');
+    assert.equal(pre.reason, 'retry-suppressed');
+    assert.equal(isImageAnalysisRetrySuppressed(img, identity, now + 1), true);
+    assert.equal(state.timers.length, before, 'precheck and observe checks do not arm timers');
 });
 
-test('a restored persisted suppression also arms a retry timer for a recreated element', async () => {
+test('permanent and host-cooldown failures suppress without image timers', () => {
+    const { context, state } = loadHarness();
+    const {
+        getImageSourceIdentity,
+        recordImageAnalysisFailure,
+        getImageAnalysisRetryDecision,
+        getImageAnalysisPrecheck,
+        getImageAnalysisFailureOptions,
+    } = context.__img;
+    const now = Date.now();
+    const hostOptions = getImageAnalysisFailureOptions({
+        success: false,
+        analysisState: 'unresolved',
+        hostCooldown: true,
+        retryAfterMs: 45 * 1000,
+        diagnostics: { retryable: true, status: 429 },
+    }, now);
+    assert.equal(hostOptions.permanent, false);
+    assert.equal(hostOptions.hostCooldownUntil, now + 45 * 1000);
+    const hostImg = makeImg({ src: 'https://cdn.example.test/host.jpg' });
+    const hostId = getImageSourceIdentity(hostImg);
+    const hostState = recordImageAnalysisFailure(hostImg, hostId, now, {
+        hostCooldownUntil: hostOptions.hostCooldownUntil,
+    });
+    assert.equal(hostState.hostCooldownUntil, now + 45 * 1000);
+    assert.equal(getImageAnalysisPrecheck(hostImg, hostId, false, '').reason, 'host-cooldown');
+    assert.equal(getImageAnalysisRetryDecision(hostImg, hostId, now + 1000).suppressed, true);
+    assert.equal(getImageAnalysisRetryDecision(hostImg, hostId, now + 45 * 1000).suppressed, false);
+    assert.equal(state.timers.some(timer => timer.ms >= RETRY_BASE && !timer.cleared), false);
+
+    const permanentOptions = getImageAnalysisFailureOptions({
+        success: false,
+        analysisState: 'failure',
+        diagnostics: { retryable: false, status: 404 },
+    }, now);
+    assert.equal(permanentOptions.permanent, true);
+    const permImg = makeImg({ src: 'https://cdn.example.test/missing.jpg' });
+    const permId = getImageSourceIdentity(permImg);
+    recordImageAnalysisFailure(permImg, permId, now, { permanent: true });
+    assert.equal(getImageAnalysisRetryDecision(permImg, permId, now + RETRY_RETENTION * 5).suppressed, true);
+    const pre = getImageAnalysisPrecheck(permImg, permId, false, '');
+    assert.equal(pre.skip, true);
+    assert.equal(pre.reason, 'permanent-failure');
+    assert.equal(state.timers.some(timer => timer.ms >= RETRY_BASE && !timer.cleared), false);
+
+    const transientOptions = getImageAnalysisFailureOptions({
+        success: false,
+        analysisState: 'unresolved',
+        diagnostics: { retryable: true, status: 503 },
+    }, now);
+    assert.equal(transientOptions.transient, true);
+    assert.equal(transientOptions.permanent, false);
+});
+
+test('a restored persisted suppression skips without arming a timer for a recreated element', async () => {
     const storage = createExtensionStorage();
     const first = loadHarness({ storage });
     const firstImg = makeImg({ src: 'https://cdn.example.test/restored.jpg' });
@@ -428,10 +462,7 @@ test('a restored persisted suppression also arms a retry timer for a recreated e
     const recreated = makeImg({ src: 'https://cdn.example.test/restored.jpg' });
     const precheck = second.context.__img.getImageAnalysisPrecheck(recreated, identity, false, '');
     assert.equal(precheck.skip, true, 'the restored suppression skips');
-    assert.ok(
-        second.state.timers.slice(before).some(timer => timer.ms > 0 && timer.ms <= RETRY_BASE && !timer.cleared),
-        'a timer is armed even for a recreated element after reload',
-    );
+    assert.equal(second.state.timers.length, before, 'no per-image timer is armed after reload');
 });
 
 test('a different image is not suppressed and resets the failure count; success clears it', () => {
@@ -869,7 +900,11 @@ test('a stalled analysis is counted as a failure with backoff', () => {
     assert.equal(state.cancelled.length, 1, 'the in-flight request is cancelled');
     const persisted = getPersistedImageAnalysisState(identity);
     assert.equal(persisted.state, 'failed', 'the abandoned attempt is recorded as a failure');
-    assert.ok(state.timers.some(timer => timer.ms === RETRY_BASE && !timer.cleared), 'a retry timer is armed');
+    assert.equal(
+        state.timers.some(timer => timer.ms >= RETRY_BASE && !timer.cleared),
+        false,
+        'a stalled analysis does not arm a per-image timer',
+    );
 });
 
 function requestHandlerSlice(action) {
@@ -896,7 +931,10 @@ test('manual cache clear and scan remove retry suppression and persisted skips',
     clearAllImageAnalysisFailures();
     assert.equal(isImageAnalysisRetrySuppressed(img, identity, Date.now()), false);
     assert.equal(getPersistedImageAnalysisState(identity), null, 'persisted failure is removed');
-    assert.ok(state.clearedTimers.length >= 1, 'pending retry timers are cleared');
+    assert.ok(
+        state.messages.some(message => message.action === 'clearHostCooldown'),
+        'manual reset also clears background host cooldown',
+    );
     assert.ok(
         requestHandlerSlice('triggerScan').includes('clearAllImageAnalysisFailures()'),
         'triggerScan clears suppression inside its own handler',
@@ -1142,8 +1180,11 @@ test('the analysis path uses the precheck gate before sending and records outcom
     assert.ok(precheckIndex > 0, 'the precheck is wired into analysis');
     const sendIndex = contentSource.indexOf('sendMessageToBrave(message)', precheckIndex);
     assert.ok(sendIndex > precheckIndex, 'the precheck returns before any request is sent');
-    assert.match(contentSource, /if \(precheck\.skip\) \{[\s\S]*?reason: 'retry-suppressed'/);
-    assert.match(contentSource, /if \(analysisOutcome === 'failure'\) \{\s*recordImageAnalysisFailure\(img, sourceIdentity, Date\.now\(\), \{/);
+    assert.match(contentSource, /if \(precheck\.skip\) \{/);
+    assert.match(contentSource, /const failureOptions = getImageAnalysisFailureOptions\(failureResponse, Date\.now\(\)\);/);
+    assert.match(contentSource, /recordImageAnalysisFailure\(img, sourceIdentity, Date\.now\(\), failureOptions\);/);
+    assert.equal(/function scheduleImageAnalysisRetry\(/.test(contentSource), false, 'content has no per-image retry timer');
+    assert.equal(/imageAnalysisRetryTimers/.test(contentSource), false, 'content has no timer map');
     assert.match(contentSource, /recordImageAnalysisSuccess\(finalIdentity, analysisOutcome, analysisTargetKey\);/);
     assert.match(contentSource, /isSameImageAfterSourceAttributeMutation\(target, sameSrc, recordedIdentity\)/);
     assert.match(contentSource, /processSourceElementAttributeMutation\(target, mutation\.attributeName\)/);
