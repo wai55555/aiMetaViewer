@@ -39,6 +39,8 @@
                 "*://*.civitai.red/*",
                 "*://aibooru.online/*",
                 "*://*.aibooru.online/*",
+                "*://danbooru.org/*",
+                "*://*.danbooru.org/*",
                 "*://chan.sankakucomplex.com/*",
                 "*://beta.sankakucomplex.com/*",
                 "*://www.sankakucomplex.com/*",
