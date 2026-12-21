@@ -4344,6 +4344,18 @@ function collectVideoElements(rootNode, output = new Set()) {
     return output;
 }
 
+/**
+ * DOM から取り除かれた動画要素を後始末する。
+ * 親の付け替えで文書に残っている要素は状態を保つ。
+ * @param {Node} node
+ */
+function cleanupRemovedVideoNode(node) {
+    for (const element of collectVideoElements(node)) {
+        if (element.isConnected === true) continue;
+        cleanupVideoElement(element);
+    }
+}
+
 function observeVideoCandidate(element) {
     if (!element || !['VIDEO', 'IMG'].includes(element.tagName)) return;
     if (element.tagName === 'IMG' && !isVideoLinkedThumbnail(element) && !videoSelectedSources.has(element)) return;
@@ -4406,9 +4418,7 @@ function observeVideoMetadata() {
                     }
                 }
                 for (const node of mutation.addedNodes || []) discover(node);
-                for (const node of mutation.removedNodes || []) {
-                    for (const element of collectVideoElements(node)) cleanupVideoElement(element);
-                }
+                for (const node of mutation.removedNodes || []) cleanupRemovedVideoNode(node);
                 if (mutation.type === 'childList') {
                     const target = mutation.target?.nodeType === Node.ELEMENT_NODE
                         ? mutation.target

@@ -1338,6 +1338,43 @@ function observeSiteSpecificElements() {
 let spaUrlTracker = null;
 
 /**
+ * URL 変化後も要素の解析状態を残してよいか判定する。
+ * 記録済みの画像 URL があれば現在の画像 URL と比べる。記録が無い要素
+ * （解析中・動画・リンク）は、要素種別ごとの現在の URL（動画 source／href）を
+ * 記録側の情報と突き合わせ、同一性を確認できない要素は残さない。
+ * @param {Element} element
+ * @param {Object|null|undefined} data - processedImages の値
+ * @param {string|undefined} recordedSource - imageAnalyzedSources の値
+ * @returns {boolean}
+ */
+function isProcessedElementConsistentAfterUrlChange(element, data, recordedSource) {
+    if (!element || element.isConnected !== true) return false;
+    if (element.tagName === 'IMG') {
+        const currentSource = getCurrentImageSource(element);
+        if (recordedSource) return recordedSource === currentSource;
+        const selectedVideoSource = typeof videoSelectedSources !== 'undefined'
+            ? videoSelectedSources.get(element)
+            : undefined;
+        if (selectedVideoSource !== undefined) {
+            return getVideoMetadataSource(element) === selectedVideoSource;
+        }
+        return false;
+    }
+    if (element.tagName === 'VIDEO') {
+        const selectedVideoSource = typeof videoSelectedSources !== 'undefined'
+            ? videoSelectedSources.get(element)
+            : undefined;
+        if (selectedVideoSource === undefined) return false;
+        return getVideoMetadataSource(element) === selectedVideoSource;
+    }
+    if (element.tagName === 'A') {
+        const originalUrl = data && data.badge ? data.badge._originalUrl : undefined;
+        return typeof originalUrl === 'string' && originalUrl !== '' && originalUrl === element.href;
+    }
+    return false;
+}
+
+/**
  * URL 変化時に、DOM に残っている解析済み要素の状態を精査する。
  *
  * 一覧の継ぎ足し（autopagerize 等）は URL だけを書き換えて DOM 上の画像を
@@ -1351,14 +1388,20 @@ function pruneProcessedImagesAfterUrlChange() {
     let dropped = 0;
     if (typeof processedImages === 'undefined') return { kept, dropped };
     for (const element of Array.from(processedImages.keys())) {
+        const data = processedImages.get(element);
         const recordedSource = imageAnalyzedSources.get(element);
-        const currentSource = getCurrentImageSource(element);
-        const connected = element.isConnected === true;
-        const consistent = connected && (!recordedSource || recordedSource === currentSource);
+        const currentSource = element && element.tagName === 'IMG' ? getCurrentImageSource(element) : undefined;
+        const consistent = isProcessedElementConsistentAfterUrlChange(element, data, recordedSource);
         if (consistent) {
             kept += 1;
             continue;
         }
+        // 解析中の要素も落とす。removeBadge は解析中マーカー（値が null）には
+        // 何もしないため、解析中バッジ・キュー・実行中の解析を個別に片付ける。
+        const wasRunning = viewportAnalysisQueue.running.has(element);
+        viewportAnalysisQueue.cancel(element, 'spa-url-change');
+        if (!wasRunning) cancelActiveAnalysis(element, 'spa-url-change');
+        clearImageAnalyzingBadge(element);
         removeBadge(element);
         processedImages.delete(element);
         imageAnalyzedSources.delete(element);
@@ -1378,11 +1421,29 @@ function handleSpaUrlChange(currentUrl, previousUrl) {
     debugLog('  New URL:', currentUrl);
 
     const beforeMapSize = typeof processedImages !== 'undefined' ? processedImages.size : 0;
+    const beforeVideoCount = typeof videoSelectedSources !== 'undefined' ? videoSelectedSources.size : 0;
     const preserved = pruneProcessedImagesAfterUrlChange();
+    let keptVideos = 0;
+    let droppedVideos = 0;
+    for (const [element, selectedSource] of Array.from(videoSelectedSources.entries())) {
+        // 解析済み画像の有無に依存させず、DOM に残っていて source が同じ
+        // 動画だけを保持する。外れた動画・source が変わった動画は後始末する。
+        const connected = element.isConnected === true;
+        const currentSource = connected ? getVideoMetadataSource(element) : null;
+        if (connected && currentSource === selectedSource) {
+            keptVideos += 1;
+            continue;
+        }
+        cleanupVideoElement(element);
+        droppedVideos += 1;
+        if (element.isConnected) {
+            videoMetadataIntersectionObserver?.observe(element);
+        }
+    }
     let removedBadges = 0;
     // 残せる解析済み要素が無い＝要素が入れ替わる遷移。従来どおり全部を
     // 後始末する（残せる要素がある継ぎ足しでは、キューも含めて保持する）。
-    if (preserved.kept === 0) {
+    if (preserved.kept === 0 && keptVideos === 0) {
         const existingBadges = document.querySelectorAll('.ai-meta-badge, .ai-meta-badge-analyzing');
         removedBadges = existingBadges.length;
         existingBadges.forEach(b => {
@@ -1402,18 +1463,8 @@ function handleSpaUrlChange(currentUrl, previousUrl) {
             viewportAnalysisQueue.observer?.observe(img);
         });
     }
-    for (const element of Array.from(videoSelectedSources.keys())) {
-        // DOM に残っている動画要素は状態を保持する。
-        if (preserved.kept > 0 && element.isConnected === true) continue;
-        cancelVideoElement(element);
-        videoAnalyzedSources.delete(element);
-        if (element.isConnected) {
-            videoMetadataIntersectionObserver?.unobserve(element);
-            videoMetadataIntersectionObserver?.observe(element);
-        }
-    }
 
-    debugLog(`[AI Meta Viewer] Cleanup complete. Badges removed: ${removedBadges} (Current in DOM: ${document.querySelectorAll('.ai-meta-badge').length}), Map entries cleared: ${beforeMapSize}`);
+    debugLog(`[AI Meta Viewer] Cleanup complete. Badges removed: ${removedBadges} (Current in DOM: ${document.querySelectorAll('.ai-meta-badge').length}), Processed entries kept: ${preserved.kept}, dropped: ${preserved.dropped} (before: ${beforeMapSize}), Videos kept: ${keptVideos}, dropped: ${droppedVideos} (before: ${beforeVideoCount})`);
 
     setTimeout(() => {
         const isCivitai = /(^|\.)civitai\.(?:com|red)$/i.test(window.location.hostname) || document.title.includes('Civitai');
@@ -2110,7 +2161,12 @@ function distanceFromViewportCenter(element) {
 function cleanupRemovedImage(img) {
     // DOM の中で親が付け替わっただけの要素は、まだ文書に残っている。
     // 解析済みの状態とバッジを保ち、外れた要素だけを後始末する。
-    if (img && img.isConnected === true) return;
+    // 付け替え後は位置が変わるため、固定配置バッジの座標は更新する。
+    if (img && img.isConnected === true) {
+        const data = typeof processedImages !== 'undefined' ? processedImages.get(img) : null;
+        if (data && typeof data.updatePosition === 'function') data.updatePosition();
+        return;
+    }
     viewportAnalysisQueue.observer?.unobserve(img);
     const wasRunning = viewportAnalysisQueue.running.has(img);
     logImageDiagnostic('dom-remove', img, {
