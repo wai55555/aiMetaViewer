@@ -1337,29 +1337,74 @@ function observeSiteSpecificElements() {
  */
 let spaUrlTracker = null;
 
+/**
+ * URL 変化時に、DOM に残っている解析済み要素の状態を精査する。
+ *
+ * 一覧の継ぎ足し（autopagerize 等）は URL だけを書き換えて DOM 上の画像を
+ * 残す。DOM に残っていて解析時の画像 URL のままの要素は「解析済み」として
+ * 保持し、消すのは DOM から外れた要素と、解析時から画像が差し替わった
+ * 不整合な要素だけにする。
+ * @returns {{kept: number, dropped: number}}
+ */
+function pruneProcessedImagesAfterUrlChange() {
+    let kept = 0;
+    let dropped = 0;
+    if (typeof processedImages === 'undefined') return { kept, dropped };
+    for (const element of Array.from(processedImages.keys())) {
+        const recordedSource = imageAnalyzedSources.get(element);
+        const currentSource = getCurrentImageSource(element);
+        const connected = element.isConnected === true;
+        const consistent = connected && (!recordedSource || recordedSource === currentSource);
+        if (consistent) {
+            kept += 1;
+            continue;
+        }
+        removeBadge(element);
+        processedImages.delete(element);
+        imageAnalyzedSources.delete(element);
+        logImageDiagnostic('stale-result', element, {
+            reason: 'url-change',
+            processed: false,
+            sameSrc: Boolean(recordedSource) && recordedSource === currentSource,
+        });
+        dropped += 1;
+    }
+    return { kept, dropped };
+}
+
 function handleSpaUrlChange(currentUrl, previousUrl) {
     debugLog('[AI Meta Viewer] SPA URL change detected');
     debugLog('  Old URL:', previousUrl);
     debugLog('  New URL:', currentUrl);
 
     const beforeMapSize = typeof processedImages !== 'undefined' ? processedImages.size : 0;
-    const existingBadges = document.querySelectorAll('.ai-meta-badge, .ai-meta-badge-analyzing');
-    existingBadges.forEach(b => {
-        try { b.remove(); } catch (e) { debugLog('Error removing badge:', e); }
-    });
+    const preserved = pruneProcessedImagesAfterUrlChange();
+    let removedBadges = 0;
+    // 残せる解析済み要素が無い＝要素が入れ替わる遷移。従来どおり全部を
+    // 後始末する（残せる要素がある継ぎ足しでは、キューも含めて保持する）。
+    if (preserved.kept === 0) {
+        const existingBadges = document.querySelectorAll('.ai-meta-badge, .ai-meta-badge-analyzing');
+        removedBadges = existingBadges.length;
+        existingBadges.forEach(b => {
+            try { b.remove(); } catch (e) { debugLog('Error removing badge:', e); }
+        });
 
-    // キュー側の状態（running／pending／ペーシング）も同じ契機で畳む。
-    // processedImages だけ消して枠が埋まったまま残ると、新しいページで
-    // 解析が始まらない。
-    viewportAnalysisQueue.resetForNavigation('spa-url-change');
+        // キュー側の状態（running／pending／ペーシング）も同じ契機で畳む。
+        // processedImages だけ消して枠が埋まったまま残ると、新しいページで
+        // 解析が始まらない。
+        viewportAnalysisQueue.resetForNavigation('spa-url-change');
+        if (typeof processedImages !== 'undefined') processedImages.clear();
+    }
     if (typeof processedImages !== 'undefined') {
-        for (const element of Array.from(processedImages.keys())) removeBadge(element);
-        processedImages.clear();
         document.querySelectorAll('img').forEach((img) => {
+            // 解析済みのまま残した要素は監視へ戻さない（再解析の機会を作らない）。
+            if (processedImages.has(img)) return;
             viewportAnalysisQueue.observer?.observe(img);
         });
     }
-    for (const element of videoSelectedSources.keys()) {
+    for (const element of Array.from(videoSelectedSources.keys())) {
+        // DOM に残っている動画要素は状態を保持する。
+        if (preserved.kept > 0 && element.isConnected === true) continue;
         cancelVideoElement(element);
         videoAnalyzedSources.delete(element);
         if (element.isConnected) {
@@ -1368,7 +1413,7 @@ function handleSpaUrlChange(currentUrl, previousUrl) {
         }
     }
 
-    debugLog(`[AI Meta Viewer] Cleanup complete. Badges removed: ${existingBadges.length} (Current in DOM: ${document.querySelectorAll('.ai-meta-badge').length}), Map entries cleared: ${beforeMapSize}`);
+    debugLog(`[AI Meta Viewer] Cleanup complete. Badges removed: ${removedBadges} (Current in DOM: ${document.querySelectorAll('.ai-meta-badge').length}), Map entries cleared: ${beforeMapSize}`);
 
     setTimeout(() => {
         const isCivitai = /(^|\.)civitai\.(?:com|red)$/i.test(window.location.hostname) || document.title.includes('Civitai');
@@ -2063,6 +2108,9 @@ function distanceFromViewportCenter(element) {
  * @param {HTMLImageElement} img - 対象画像
  */
 function cleanupRemovedImage(img) {
+    // DOM の中で親が付け替わっただけの要素は、まだ文書に残っている。
+    // 解析済みの状態とバッジを保ち、外れた要素だけを後始末する。
+    if (img && img.isConnected === true) return;
     viewportAnalysisQueue.observer?.unobserve(img);
     const wasRunning = viewportAnalysisQueue.running.has(img);
     logImageDiagnostic('dom-remove', img, {

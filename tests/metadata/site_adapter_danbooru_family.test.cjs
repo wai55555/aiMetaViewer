@@ -237,3 +237,26 @@ test('content.js routes adapter-reported video originals into the video path', (
     const resolveIndex = contentSource.indexOf('adapter.resolve(img)');
     assert.ok(excludeIndex > 0 && resolveIndex > excludeIndex, 'exclusion is checked before resolve');
 });
+
+test('danbooru.org is handled by the Danbooru-family adapter', () => {
+    const adapter = findAdapter(loadAdapters('danbooru.org'));
+    assert.ok(adapter, 'danbooru.org must match');
+    assert.equal(adapter.ignoreSizeLimits, true, 'listing thumbnails are the entry point');
+    // CDN のホスト名はサムネイルの src から引き継ぐ（パスは 2.x 系の /180x180/ → /original/）。
+    const thumb = `https://cdn.danbooru.org/180x180/1c/46/${MD5}.jpg`;
+    assert.deepEqual([...adapter.resolve(imageStub({ src: thumb }))], [
+        `https://cdn.danbooru.org/original/1c/46/${MD5}.png`,
+        `https://cdn.danbooru.org/original/1c/46/${MD5}.jpg`,
+        `https://cdn.danbooru.org/original/1c/46/${MD5}.webp`,
+    ]);
+    // 投稿ページの data-file-url はそのまま原本として採用する。
+    const original = `https://cdn.danbooru.org/original/1c/46/${MD5}.jpg`;
+    assert.equal(adapter.resolve(imageStub({ src: thumb, fileUrl: original })), original);
+    // 悪意ある類似ホストは対象にしない。
+    for (const host of ['danbooru.org.evil.test', 'notdanbooru.org']) {
+        assert.equal(findAdapter(loadAdapters(host)), null, `${host} must not match`);
+    }
+    const conditional = manifest.content_scripts.find(entry => entry.js.includes('adapters.js'));
+    assert.ok(conditional.matches.includes('*://danbooru.org/*'));
+    assert.ok(conditional.matches.includes('*://*.danbooru.org/*'));
+});

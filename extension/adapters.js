@@ -160,8 +160,9 @@ function civitaiApiOrigin() {
 // cdn.<host>/180x180/<xx>/<yy>/<md5>.jpg で、原本は同じ CDN の
 // original/<xx>/<yy>/<md5>.<ext>。サムネイルからは拡張子が分からないため候補を順に試す
 // （メタデータを保持し得る PNG を先頭に置く）。
-// Danbooru 本体とその all-ages ミラーも同じ CDN レイアウト（/original/<xx>/<yy>/<md5>.<ext>）。
-const DANBOORU_HOSTS = /(^|\.)(?:aibooru\.online|danbooru\.donmai\.us|safebooru\.donmai\.us)$/i;
+// Danbooru 本体とその all-ages ミラー、danbooru.org も同じ 2.x 系の URL レイアウト
+// （/180x180/ → /original/<xx>/<yy>/<md5>.<ext>）。
+const DANBOORU_HOSTS = /(^|\.)(?:aibooru\.online|danbooru\.donmai\.us|safebooru\.donmai\.us|danbooru\.org)$/i;
 const DANBOORU_ORIGINAL_EXTENSIONS = Object.freeze(['png', 'jpg', 'webp']);
 // 動画投稿の原本候補。mp4 が大半で、webm も少数ある（一覧サムネイルからは区別できない）。
 const DANBOORU_VIDEO_EXTENSIONS = Object.freeze(['mp4', 'webm']);
