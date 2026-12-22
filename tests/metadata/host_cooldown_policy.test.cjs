@@ -1235,6 +1235,37 @@ test('host pacing state map is bounded', () => {
     assert.ok(context.hostPacingStates.size <= max, 'pacing states do not grow without bound');
 });
 
+test('pacing enforces per-origin in-flight concurrency and releases slots', async () => {
+    const { api, context } = loadHostHarness();
+    context.Date = Date;
+    context.setTimeout = setTimeout;
+    context.clearTimeout = clearTimeout;
+    context.HOST_PACING_DEFAULT_INTERVAL_MS = 20;
+    const host = 'https://cdn.example.test';
+    const resolvers = [];
+    let calls = 0;
+    context.fetch = () => new Promise(resolve => {
+        calls += 1;
+        resolvers.push(() => resolve({ ok: true, status: 200, headers: { get: () => null } }));
+    });
+    const pending = [
+        api.pacedFetch(`${host}/a.jpg`, {}),
+        api.pacedFetch(`${host}/b.jpg`, {}),
+        api.pacedFetch(`${host}/c.jpg`, {}),
+    ];
+    const waitFor = async (predicate) => {
+        for (let i = 0; i < 100 && !predicate(); i += 1) await new Promise(r => setTimeout(r, 10));
+    };
+    await waitFor(() => calls >= 2);
+    assert.equal(calls, 2, 'the third request waits for an in-flight slot');
+    resolvers.shift()();
+    await new Promise(r => setTimeout(r, 30));
+    assert.equal(calls, 3, 'releasing a slot admits the waiting request');
+    while (resolvers.length > 0) resolvers.shift()();
+    await Promise.all(pending);
+    assert.equal(context.hostPacingStates.get(host).inflight, 0, 'all slots are released');
+});
+
 test('probe health classification treats network failures as unhealthy and non-host failures as healthy', () => {
     const { api, state } = loadHostHarness();
     const unhealthy = [
