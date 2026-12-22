@@ -463,6 +463,7 @@ let hostCooldownClearSeq = 0;
 // 解除通知を受けたホストと世代。hydrate が古い保存値を復活させないために使う。
 let hostCooldownClearedHosts = new Map();
 const hostCooldownStartedHosts = new Map();
+const hostCooldownClearedAt = new Map();
 let imageCandidatePermanentFailures = new WeakMap();
 // 同じタブのリロード・戻るで content script が入れ替わっても、解析済み・
 // 失敗抑制の状態を引き継ぐための軽量な永続化。ページから参照できない
@@ -1456,6 +1457,32 @@ function resolveImageAnalysisOutcome(input) {
     return { outcome, failureResponse };
 }
 
+/**
+ * 存在確認済みの空結果だけを候補打ち切りの根拠にする。
+ * 表示ゲート降格や未対応形式は「ファイルが無い」確認ではないため次候補を試す。
+ * @param {string} responseState
+ * @param {Object|null} response
+ * @param {boolean} adapterStopsOnConfirmedEmpty
+ * @returns {boolean}
+ */
+function shouldStopCachedCandidateSearch(cachedMetadata, adapterStopsOnConfirmedEmpty) {
+    if (adapterStopsOnConfirmedEmpty !== true) return false;
+    if (!cachedMetadata || typeof cachedMetadata !== 'object') return false;
+    // 新形式は保存時の判定を使う。旧形式の空キャッシュは、候補打ち切りを
+    // 宣言したアダプターでは従来どおり存在確認済みの空として扱う。
+    if (cachedMetadata.stopCandidateSearch === true) return true;
+    if (cachedMetadata.stopCandidateSearch === false) return false;
+    return true;
+}
+
+function shouldStopCandidateSearchAfterResponse(responseState, response, adapterStopsOnConfirmedEmpty) {
+    if (adapterStopsOnConfirmedEmpty !== true || responseState !== 'confirmed-empty') return false;
+    if (!response || typeof response !== 'object') return true;
+    if (response.displaySuppressed === true) return false;
+    if (response.parserState === 'unsupported-format') return false;
+    return true;
+}
+
 function hasUsableHostCooldownCandidate(targetUrl, debugAllDetections = false, now = Date.now()) {
     if (debugAllDetections) return true; // debug の強制取得は入口ゲートを迂回する
     const urls = Array.isArray(targetUrl) ? targetUrl : [targetUrl];
@@ -2129,6 +2156,13 @@ function handleHostCooldownStartedNotification(request) {
     if (!request || typeof request !== 'object') return false;
     const host = typeof request.host === 'string' ? getCandidateOriginKey(request.host) : '';
     if (!host) return false;
+    // 解除済みの古い開始通知を、現在の世代で書き戻さない。
+    const requestEpoch = Number.isFinite(request.epoch) ? Math.floor(request.epoch) : hostCooldownSyncEpoch;
+    const requestGeneration = Number.isFinite(request.generation) ? Math.floor(request.generation) : 0;
+    if (requestEpoch < hostCooldownSyncEpoch) return false;
+    if (requestGeneration < (hostCooldownGenerations.get(host) || 0)) return false;
+    const clearedAt = hostCooldownClearedAt.get(host) || 0;
+    if (Number.isFinite(request.startedAt) && clearedAt > 0 && request.startedAt <= clearedAt) return false;
     hostCooldownStartedHosts.set(host, {
         cooldownUntil: Number.isFinite(request.cooldownUntil) ? request.cooldownUntil : 0,
         retryAfterMs: Number.isFinite(request.retryAfterMs) ? request.retryAfterMs : 0,
@@ -2163,6 +2197,21 @@ function handleHostCooldownStartedNotification(request) {
  * @param {string} host
  * @param {number} retryAfterMs
  */
+function hideHostCooldownNotice() {
+    const hide = () => {
+        try {
+            if (typeof window.hideHostCooldownNotice === 'function') window.hideHostCooldownNotice();
+        } catch (_) { /* ignore */ }
+    };
+    try {
+        if (typeof ensureLazyUiModule === 'function') {
+            ensureLazyUiModule().then(hide).catch(() => {});
+            return;
+        }
+    } catch (_) { /* ignore */ }
+    hide();
+}
+
 function showHostCooldownNotice(host, retryAfterMs) {
     if (!host || !(retryAfterMs > 0)) return;
     const safeHost = String(host).replace(/^https?:\/\//i, '');
@@ -2220,8 +2269,11 @@ function handleHostCooldownClearedNotification(request) {
             Math.max(hostCooldownGenerations.get(origin) || 0, generation),
         );
     }
+    const clearTime = Number.isFinite(request.notifiedAt) ? request.notifiedAt : Date.now();
+    for (const origin of hosts) hostCooldownClearedAt.set(origin, clearTime);
     if (clearedAll) {
         hostCooldownStartedHosts.clear();
+        hostCooldownClearedAt.set('', clearTime);
         for (const [origin, entry] of Array.from(hostCooldownCache.entries())) {
             if (!entry || isFreshEnough(entry.updatedAt)) hostCooldownCache.delete(origin);
         }
@@ -2231,6 +2283,7 @@ function handleHostCooldownClearedNotification(request) {
     } else {
         for (const origin of hosts) {
             hostCooldownStartedHosts.delete(origin);
+            hostCooldownClearedAt.set(origin, clearTime);
             const entry = hostCooldownCache.get(origin);
             if (entry && !isFreshEnough(entry.updatedAt)) continue;
             hostCooldownCache.delete(origin);
@@ -2256,22 +2309,92 @@ function handleHostCooldownClearedNotification(request) {
         }
     }
     if (changed) schedulePersistImageAnalysisStates();
-    // 解除されたホストの未解析要素へ自然契機の再走査を 1 回だけ戻す。
-    if (!clearedAll && hosts.size > 0 && typeof document !== 'undefined') {
+    // 解除されたホストの未解析要素を、可視範囲の自然契機へ戻す。
+    if (clearedAll || hosts.size > 0) {
         try {
-            const list = document.querySelectorAll('img');
-            for (const img of list) {
-                if (processedImages.has(img)) continue;
-                const source = getCurrentImageSource(img);
-                if (!source) continue;
-                const origin = getCandidateOriginKey(source);
-                if (!hosts.has(origin)) continue;
-                if (typeof isAnalysisTargetOriginForHosts === 'function') { /* no-op */ }
-                viewportAnalysisQueue.enqueue(img);
-            }
+            reobserveCooledElementsAfterClear(hosts, clearedAll);
+            hideHostCooldownNotice();
         } catch (_) { /* 再投入できなくても他へ影響させない */ }
     }
     return changed;
+}
+
+/**
+ * 要素が冷却対象の origin に属するか。失敗記録の origin と候補 origin の両方を見る。
+ * @param {Element} element
+ * @param {Set<string>} hosts
+ * @returns {boolean}
+ */
+function elementMatchesClearedHosts(element, hosts) {
+    const retryStates = imageAnalysisRetryStates.get(element);
+    if (retryStates && typeof retryStates.values === 'function') {
+        for (const state of retryStates.values()) {
+            if (state?.hostCooldownOrigin && hosts.has(state.hostCooldownOrigin)) return true;
+        }
+    }
+    const origins = collectElementCandidateOrigins(element);
+    for (const origin of origins) {
+        if (hosts.has(origin)) return true;
+    }
+    return false;
+}
+
+/**
+ * 要素が取り得る候補 origin（表示中 source・アダプター解決結果・動画候補）。
+ * @param {Element} element
+ * @returns {Set<string>}
+ */
+function collectElementCandidateOrigins(element) {
+    const origins = new Set();
+    const add = value => {
+        if (typeof value === 'string') {
+            const origin = getCandidateOriginKey(value);
+            if (origin) origins.add(origin);
+            return;
+        }
+        if (Array.isArray(value)) {
+            for (const item of value) add(item);
+        }
+    };
+    add(element?.currentSrc || element?.src || '');
+    if (typeof window !== 'undefined' && Array.isArray(window.SiteAdapters)) {
+        for (const adapter of window.SiteAdapters) {
+            try {
+                if (typeof adapter?.match !== 'function' || adapter.match() !== true) continue;
+                if (typeof adapter.videoCandidates === 'function') add(adapter.videoCandidates(element));
+                if (element?.tagName === 'IMG' && typeof adapter.resolve === 'function') add(adapter.resolve(element));
+            } catch (_) { /* アダプター失敗は照合を止めない */ }
+        }
+    }
+    return origins;
+}
+
+/**
+ * 冷却解除後、未解析要素を可視範囲の observer へ戻す。
+ * 直接 enqueue すると画面外要素が待機列を埋めるため、必ず observer の再登録を使う。
+ * @param {Set<string>} hosts
+ * @param {boolean} clearedAll
+ */
+function reobserveCooledElementsAfterClear(hosts, clearedAll) {
+    if (typeof document === 'undefined' || typeof document.querySelectorAll !== 'function') return 0;
+    let count = 0;
+    const list = document.querySelectorAll('img, video');
+    for (const element of list) {
+        if (!element || element.isConnected === false) continue;
+        if (processedImages.has(element)) continue;
+        if (viewportAnalysisQueue.running?.has?.(element) || viewportAnalysisQueue.pending?.has?.(element)) continue;
+        if (runningVideoAnalyses.has(element) || pendingVideoAnalyses.has(element)) continue;
+        if (!clearedAll && !elementMatchesClearedHosts(element, hosts)) continue;
+        const isVideo = element.tagName === 'VIDEO' || videoSelectedSources.has(element);
+        const observer = isVideo ? videoMetadataIntersectionObserver : viewportAnalysisQueue.observer;
+        if (!observer || typeof observer.unobserve !== 'function' || typeof observer.observe !== 'function') continue;
+        try {
+            observer.unobserve(element);
+            observer.observe(element);
+            count += 1;
+        } catch (_) { /* 個別要素の失敗は他へ広げない */ }
+    }
+    return count;
 }
 
 function clearAllImageAnalysisFailures() {
@@ -2724,6 +2847,11 @@ async function checkImageMetadata(img, requestOptions = {}) {
                     analysisOutcome = 'resolved';
                     break;
                 }
+                if (!debugAllDetections && shouldStopCachedCandidateSearch(cachedMetadata, adapterStopsOnConfirmedEmpty)) {
+                    analysisOutcome = 'confirmed-empty';
+                    sawConfirmedEmpty = true;
+                    break;
+                }
                 continue;
             }
             const candidateKey = getCandidateFailureKey(url);
@@ -2836,10 +2964,20 @@ async function checkImageMetadata(img, requestOptions = {}) {
                 }
                 if (responseState === 'confirmed-empty') {
                     // 完了確認済みの空結果だけを候補の empty として扱う。
-                    if (!debugAllDetections) contentMetadataCache.set(url, {});
+                    const stopCandidateSearch = shouldStopCandidateSearchAfterResponse(
+                        responseState, response, adapterStopsOnConfirmedEmpty);
+                    if (!debugAllDetections) {
+                        const emptyEntry = {};
+                        Object.defineProperty(emptyEntry, 'stopCandidateSearch', {
+                            value: stopCandidateSearch,
+                            enumerable: false,
+                            configurable: false,
+                        });
+                        contentMetadataCache.set(url, emptyEntry);
+                    }
                     analysisOutcome = 'confirmed-empty';
                     sawConfirmedEmpty = true;
-                    if (adapterStopsOnConfirmedEmpty) break;
+                    if (stopCandidateSearch) break;
                     continue;
                 }
 

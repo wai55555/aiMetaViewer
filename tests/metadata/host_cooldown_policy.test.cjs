@@ -113,6 +113,7 @@ function loadHostHarness({ storage = createStorage(), now = 1_000_000 } = {}) {
         HOST_COOLDOWN_META_STORAGE_KEY: readProductionLiteral('HOST_COOLDOWN_META_STORAGE_KEY'),
         HOST_COOLDOWN_PROBE_WAIT_MS: readProductionLiteral('HOST_COOLDOWN_PROBE_WAIT_MS'),
         HOST_COOLDOWN_PROBE_STALE_MS: readProductionLiteral('HOST_COOLDOWN_PROBE_STALE_MS'),
+        HOST_COOLDOWN_PROBE_FAILURE_LIMIT: readProductionLiteral('HOST_COOLDOWN_PROBE_FAILURE_LIMIT'),
         HOST_COOLDOWN_SAVE_RETRY_BASE_MS: readProductionLiteral('HOST_COOLDOWN_SAVE_RETRY_BASE_MS'),
         HOST_COOLDOWN_SAVE_RETRY_MAX_MS: readProductionLiteral('HOST_COOLDOWN_SAVE_RETRY_MAX_MS'),
         HOST_COOLDOWN_RETRY_AFTER_MAX_MS: HOST_RETRY_AFTER_MAX,
@@ -122,6 +123,8 @@ function loadHostHarness({ storage = createStorage(), now = 1_000_000 } = {}) {
         HOST_PACING_DEFAULT_INTERVAL_MS: readProductionLiteral('HOST_PACING_DEFAULT_INTERVAL_MS'),
         HOST_PACING_MAX_INTERVAL_MS: readProductionLiteral('HOST_PACING_MAX_INTERVAL_MS'),
         HOST_PACING_MAX_INFLIGHT: readProductionLiteral('HOST_PACING_MAX_INFLIGHT'),
+        HOST_PACING_MAX_ENTRIES: readProductionLiteral('HOST_PACING_MAX_ENTRIES'),
+        HOST_PACING_STATE_TTL_MS: readProductionLiteral('HOST_PACING_STATE_TTL_MS'),
         HOST_PACING_PENALTY_DECAY_MS: readProductionLiteral('HOST_PACING_PENALTY_DECAY_MS'),
         HOST_PACING_MAX_PENALTY_LEVEL: readProductionLiteral('HOST_PACING_MAX_PENALTY_LEVEL'),
     };
@@ -130,12 +133,15 @@ function loadHostHarness({ storage = createStorage(), now = 1_000_000 } = {}) {
     const names = [
         'parseRetryAfterMs',
         'parseRateLimitResetMs',
+        'getResponseRateLimitDelayMs',
+        'createPacingWaitAbortError',
         'createResponseStatusError',
         'getHostnameForCooldown',
         'createHostCooldownDeferredResult',
         'notifyTabsHostCooldownCleared',
         'notifyTabsHostsCooldownCleared',
         'getHostPacingState',
+        'pruneHostPacingStates',
         'decayHostPacingPenalty',
         'getHostPacingIntervalMs',
         'getHostPacingBaseIntervalMs',
@@ -1031,6 +1037,40 @@ test('X-RateLimit-Reset is parsed in seconds, milliseconds, and HTTP date forms'
     assert.ok(error.retryAfterMs > 0, 'the reset header populates retryAfterMs when Retry-After is absent');
 });
 
+test('X-RateLimit-Reset epoch branches are explicit and past epochs do not wait', () => {
+    const now = 1_700_000_000_000;
+    const { api } = loadHostHarness({ now });
+    assert.ok(api.parseRateLimitResetMs(String(Math.floor((now + 4000) / 1000)), now) > 3000,
+        'epoch seconds are converted');
+    assert.ok(api.parseRateLimitResetMs(String(now + 4000), now) > 3000,
+        'epoch milliseconds are converted');
+    assert.equal(api.parseRateLimitResetMs(String(Math.floor((now - 4000) / 1000)), now), 0,
+        'a past epoch seconds value does not create a long wait');
+    assert.equal(api.parseRateLimitResetMs(String(now - 4000), now), 0,
+        'a past epoch milliseconds value does not create a long wait');
+});
+
+test('pacing releases slots on fetch errors and records 429 from paced fetch', async () => {
+    const { api, context, state } = loadHostHarness();
+    const host = 'https://cdn.example.test';
+    const realSetTimeout = context.setTimeout;
+    context.setTimeout = (fn, ms) => { state.now += Number(ms) || 0; Promise.resolve().then(fn); return 1; };
+    context.fetch = async () => { throw new Error('network down'); };
+    await assert.rejects(api.pacedFetch(`${host}/a.jpg`, {}));
+    assert.equal(context.hostPacingStates.get(host).inflight, 0, 'the slot is released on exception');
+
+    context.fetch = async () => ({
+        ok: false,
+        status: 429,
+        headers: { get: name => (name.toLowerCase() === 'retry-after' ? '5' : null) },
+    });
+    await api.pacedFetch(`${host}/b.jpg`, {});
+    const pacing = context.hostPacingStates.get(host);
+    assert.equal(pacing.penaltyLevel, 1, 'paced fetch records the 429 penalty');
+    assert.ok(pacing.nextAllowedAt >= state.now + 4000, 'the Retry-After delay is applied to pacing');
+    context.setTimeout = realSetTimeout;
+});
+
 test('same-origin pacing spaces requests and penalizes 429 without delaying other origins', async () => {
     const { api, context, state } = loadHostHarness();
     const starts = [];
@@ -1074,12 +1114,15 @@ test('rules and manifest support the host pacing and cooldown alarm wiring', () 
     const rules = JSON.parse(fs.readFileSync(path.join(extensionDir, 'rules.json'), 'utf8'));
     const pixiv = rules.find(rule => rule.condition && rule.condition.urlFilter === '||i.pximg.net');
     assert.ok(pixiv && pixiv.action.type === 'modifyHeaders', 'the existing pixiv rule stays');
-    const gelbooru = rules.find(rule => rule.condition && rule.condition.urlFilter === '||gelbooru.com');
+    const gelbooru = rules.find(rule => rule.condition && typeof rule.condition.regexFilter === 'string' &&
+        rule.condition.regexFilter.includes('gelbooru'));
     assert.ok(gelbooru, 'the gelbooru rule exists');
     assert.equal(gelbooru.action.type, 'modifyHeaders');
     assert.deepEqual(gelbooru.action.requestHeaders.map(header => header.header), ['Referer']);
     assert.equal(gelbooru.action.requestHeaders[0].value, 'https://gelbooru.com/');
     assert.deepEqual(gelbooru.condition.resourceTypes, ['xmlhttprequest']);
+    assert.match(gelbooru.condition.regexFilter, /img\[0-9\]\*/);
+    assert.ok(gelbooru.condition.regexFilter.includes('images|samples'));
     const manifest = JSON.parse(fs.readFileSync(path.join(extensionDir, 'manifest.json'), 'utf8'));
     assert.ok(manifest.permissions.includes('alarms'), 'alarms permission is declared');
     assert.match(backgroundSource, /alarmsApi\.onAlarm\.addListener/);
@@ -1087,7 +1130,9 @@ test('rules and manifest support the host pacing and cooldown alarm wiring', () 
     assert.match(backgroundSource, /action: 'hostCooldownStarted'/);
     assert.match(uiSource, /function showHostCooldownNotice\(/);
     assert.match(contentSource, /action === 'hostCooldownStarted'/);
-    assert.match(contentSource, /viewportAnalysisQueue\.enqueue\(img\)/);
+    assert.match(contentSource, /function reobserveCooledElementsAfterClear\(/);
+    assert.match(contentSource, /observer\.unobserve\(element\);/);
+    assert.match(contentSource, /observer\.observe\(element\);/);
     // 取得経路はすべてホストペーシングを通る。
     assert.match(backgroundSource.slice(backgroundSource.indexOf('async function probePngInfo(')), /hostFetch\(imageUrl/);
     assert.match(backgroundSource.slice(backgroundSource.indexOf('async function handleFetchVideoMetadata(')), /hostFetch\(videoUrl/);
@@ -1095,6 +1140,99 @@ test('rules and manifest support the host pacing and cooldown alarm wiring', () 
         backgroundSource.indexOf('async function handleFetchImageMetadata('),
     );
     assert.ok((imageSlice.match(/hostFetch\(/g) || []).length >= 5, 'image acquisition fetches are paced');
+});
+
+test('alarm probe forwards Retry-After into cooldown and pacing without mismatch', async () => {
+    const { api, context, state } = loadHostHarness();
+    const host = 'https://cdn.example.test';
+    const gate = api.acquireHostCooldownGate(`${host}/a.jpg`);
+    api.recordHostCooldownResult(gate, { success: false, diagnostics: { status: 429, retryable: true } });
+    context.fetch = async () => ({
+        ok: false,
+        status: 429,
+        headers: { get: name => (name.toLowerCase() === 'retry-after' ? '120' : null) },
+        body: { cancel: async () => {} },
+    });
+    state.now = context.hostCooldownStates.get(host).cooldownUntil + 100;
+    const handled = await api.handleHostCooldownAlarm({ name: context.HOST_COOLDOWN_ALARM_PREFIX + host });
+    assert.equal(handled, true);
+    const updated = context.hostCooldownStates.get(host);
+    assert.ok(updated, 'the cooldown remains active');
+    const remaining = updated.cooldownUntil - state.now;
+    assert.ok(remaining >= 119000 && remaining <= 121000, 'the cooldown uses the Retry-After delay');
+    const pacing = context.hostPacingStates.get(host);
+    assert.ok(pacing, 'pacing state exists');
+    assert.ok(Math.abs(pacing.nextAllowedAt - updated.cooldownUntil) <= 1000,
+        'pacing release aligns with the cooldown deadline');
+});
+
+test('pacing wait abort does not extend cooldown or count as a timeout', async () => {
+    const { api, context, state } = loadHostHarness();
+    const host = 'https://cdn.example.test';
+    const gate = api.acquireHostCooldownGate(`${host}/a.jpg`);
+    api.recordHostCooldownResult(gate, { success: false, diagnostics: { status: 429, retryable: true } });
+    const before = context.hostCooldownStates.get(host).cooldownUntil;
+    state.now = before + 100;
+    context.hostPacingStates.set(host, { nextAllowedAt: state.now + 60_000, inflight: 0, penaltyLevel: 0, lastPenaltyAt: 0 });
+    let fetchCalls = 0;
+    context.fetch = async () => { fetchCalls += 1; throw new Error('must not fetch'); };
+    context.setTimeout = (fn, ms) => {
+        if (ms === 10000) Promise.resolve().then(fn);
+        return 1;
+    };
+    const handled = await api.handleHostCooldownAlarm({ name: context.HOST_COOLDOWN_ALARM_PREFIX + host });
+    assert.equal(handled, false, 'an unsent probe is not treated as a completed probe');
+    assert.equal(fetchCalls, 0, 'no request was sent');
+    const after = context.hostCooldownStates.get(host);
+    assert.equal(after.cooldownUntil, before, 'the cooldown deadline is unchanged');
+    assert.equal(after.probeInFlight, 0, 'the probe marker is released');
+    assert.equal(after.lastStatus, 429, 'the last status is not replaced by timeout');
+});
+
+test('successful alarm probe clears cooldown and notifies tabs', async () => {
+    const { api, context, state } = loadHostHarness();
+    const host = 'https://cdn.example.test';
+    const gate = api.acquireHostCooldownGate(`${host}/a.jpg`);
+    api.recordHostCooldownResult(gate, { success: false, requestUrl: `${host}/a.jpg`, diagnostics: { status: 429, retryable: true } });
+    state.now = context.hostCooldownStates.get(host).cooldownUntil + 100;
+    context.fetch = async () => ({ ok: true, status: 206, headers: { get: () => null }, body: { cancel: async () => {} } });
+    const handled = await api.handleHostCooldownAlarm({ name: context.HOST_COOLDOWN_ALARM_PREFIX + host });
+    assert.equal(handled, true);
+    assert.equal(context.hostCooldownStates.has(host), false, 'a healthy probe clears the host cooldown');
+    await new Promise(r => setTimeout(r, 0));
+    assert.ok(state.tabMessages.some(message => message.action === 'hostCooldownCleared' && message.host === host),
+        'the clear notification is broadcast');
+});
+
+test('repeated 403 probe failures stop renewing cooldown indefinitely', async () => {
+    const { api, context, state } = loadHostHarness();
+    const host = 'https://cdn.example.test';
+    const gate = api.acquireHostCooldownGate(`${host}/a.jpg`);
+    api.recordHostCooldownResult(gate, { success: false, diagnostics: { status: 429, retryable: true } });
+    let fetchCalls = 0;
+    context.fetch = async () => {
+        fetchCalls += 1;
+        return { ok: false, status: 403, headers: { get: () => null }, body: { cancel: async () => {} } };
+    };
+    const limit = context.HOST_COOLDOWN_PROBE_FAILURE_LIMIT;
+    for (let i = 0; i < limit; i += 1) {
+        const current = context.hostCooldownStates.get(host);
+        if (!current) break;
+        state.now = current.cooldownUntil + 100;
+        await api.handleHostCooldownAlarm({ name: context.HOST_COOLDOWN_ALARM_PREFIX + host });
+    }
+    assert.equal(fetchCalls, limit, 'each alarm runs one probe');
+    assert.equal(context.hostCooldownStates.has(host), false,
+        'repeated non-429 probe failures release the host instead of renewing forever');
+});
+
+test('host pacing state map is bounded', () => {
+    const { api, context } = loadHostHarness();
+    const max = context.HOST_PACING_MAX_ENTRIES;
+    for (let index = 0; index < max + 20; index += 1) {
+        api.getHostPacingState(`https://h${index}.example.test`);
+    }
+    assert.ok(context.hostPacingStates.size <= max, 'pacing states do not grow without bound');
 });
 
 test('probe health classification treats network failures as unhealthy and non-host failures as healthy', () => {

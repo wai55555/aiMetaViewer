@@ -3560,6 +3560,14 @@ function showHostCooldownNotice(host, retryAfterMs) {
     }, retryAfterMs + 1000);
 }
 
+function hideHostCooldownNotice() {
+    if (typeof document === 'undefined') return;
+    const notice = document.getElementById('ai-meta-host-cooldown-notice');
+    if (!notice) return;
+    if (notice._aiMetaViewerTimer) clearTimeout(notice._aiMetaViewerTimer);
+    if (notice.parentNode) notice.parentNode.removeChild(notice);
+}
+
 /**
  * ページ内ダウンローダー起動ボタンを作成
  * @returns {HTMLElement}
@@ -4573,6 +4581,7 @@ window.observeVideoCandidate = observeVideoCandidate;
 window.enqueueVideoAnalysis = enqueueVideoAnalysis;
 window.observeGenericSafetensorsLinks = observeGenericSafetensorsLinks;
 window.showHostCooldownNotice = showHostCooldownNotice;
+window.hideHostCooldownNotice = hideHostCooldownNotice;
 window.handleDirectImageView = handleDirectImageView;
 window.checkMetadataForElement = checkMetadataForElement;
 window.showErrorNotification = showErrorNotification;

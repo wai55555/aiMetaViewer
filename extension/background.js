@@ -371,6 +371,7 @@ const HOST_COOLDOWN_STORAGE_KEY = 'aiMetaViewerHostCooldownV1';
 const HOST_COOLDOWN_META_STORAGE_KEY = 'aiMetaViewerHostCooldownMetaV1';
 const HOST_COOLDOWN_PROBE_WAIT_MS = 2000;
 const HOST_COOLDOWN_PROBE_STALE_MS = 4 * 60 * 1000;
+const HOST_COOLDOWN_PROBE_FAILURE_LIMIT = 3;
 const HOST_COOLDOWN_RETRY_AFTER_MAX_MS = 30 * 60 * 1000;
 const HOST_COOLDOWN_FUTURE_SKEW_MS = 60 * 1000;
 const HOST_COOLDOWN_SAVE_RETRY_BASE_MS = 1000;
@@ -383,6 +384,8 @@ const HOST_COOLDOWN_ALARM_PREFIX = 'hostCooldown:';
 const HOST_PACING_DEFAULT_INTERVAL_MS = 300;
 const HOST_PACING_MAX_INTERVAL_MS = 5000;
 const HOST_PACING_MAX_INFLIGHT = 2;
+const HOST_PACING_MAX_ENTRIES = 100;
+const HOST_PACING_STATE_TTL_MS = 10 * 60 * 1000;
 const HOST_PACING_PENALTY_DECAY_MS = 60 * 1000;
 const HOST_PACING_MAX_PENALTY_LEVEL = 4;
 let hostCooldownStates = new Map();
@@ -444,6 +447,24 @@ function parseRateLimitResetMs(value, now = Date.now()) {
     return Math.min(delta, HOST_COOLDOWN_RETRY_AFTER_MAX_MS);
 }
 
+/**
+ * 応答ヘッダから待ち時間を取り出す（Retry-After と X-RateLimit-Reset の大きい方）。
+ * @param {Response|Object|null} response
+ * @returns {number}
+ */
+function getResponseRateLimitDelayMs(response) {
+    const retryAfterMs = parseRetryAfterMs(response?.headers?.get?.('Retry-After'));
+    const resetMs = parseRateLimitResetMs(response?.headers?.get?.('X-RateLimit-Reset'));
+    return Math.max(retryAfterMs, resetMs);
+}
+
+function createPacingWaitAbortError() {
+    const error = new Error('Host pacing wait aborted.');
+    error.name = 'AbortError';
+    error.pacingWait = true;
+    return error;
+}
+
 function createResponseStatusError(response, message) {
     const error = new Error(message);
     error.name = 'ResponseStatusError';
@@ -453,9 +474,7 @@ function createResponseStatusError(response, message) {
     if (response && typeof response.url === 'string' && response.url) {
         error.responseUrl = response.url;
     }
-    const retryAfterMs = parseRetryAfterMs(response?.headers?.get?.('Retry-After'));
-    const resetMs = parseRateLimitResetMs(response?.headers?.get?.('X-RateLimit-Reset'));
-    const waitMs = Math.max(retryAfterMs, resetMs);
+    const waitMs = getResponseRateLimitDelayMs(response);
     if (waitMs > 0) error.retryAfterMs = waitMs;
     return error;
 }
@@ -726,6 +745,7 @@ async function loadHostCooldownStates() {
                 lastStatus: Number.isInteger(value.lastStatus) ? value.lastStatus : undefined,
                 redirectHost: typeof value.redirectHost === 'string' ? value.redirectHost : '',
                 probeUrl: typeof value.probeUrl === 'string' && /^https?:\/\//i.test(value.probeUrl) ? value.probeUrl : '',
+                probeFailures: Number.isFinite(value.probeFailures) ? Math.min(Math.max(0, Math.floor(value.probeFailures)), HOST_COOLDOWN_PROBE_FAILURE_LIMIT) : 0,
                 probeInFlight: 0,
                 probeId: 0,
             });
@@ -758,11 +778,34 @@ async function waitForHostCooldownInit() {
  * @param {string} origin
  * @returns {Object}
  */
+function pruneHostPacingStates(now = Date.now()) {
+    for (const [origin, state] of Array.from(hostPacingStates.entries())) {
+        if (!state || (state.inflight || 0) === 0 && now - (state.updatedAt || 0) >= HOST_PACING_STATE_TTL_MS) {
+            hostPacingStates.delete(origin);
+        }
+    }
+    while (hostPacingStates.size > HOST_PACING_MAX_ENTRIES) {
+        let oldestOrigin = '';
+        let oldestAt = Infinity;
+        for (const [origin, state] of hostPacingStates.entries()) {
+            if (!state || (state.inflight || 0) > 0) continue;
+            const at = Number(state.updatedAt) || 0;
+            if (at < oldestAt) {
+                oldestAt = at;
+                oldestOrigin = origin;
+            }
+        }
+        if (!oldestOrigin) break;
+        hostPacingStates.delete(oldestOrigin);
+    }
+}
+
 function getHostPacingState(origin) {
     let state = hostPacingStates.get(origin);
     if (!state) {
-        state = { nextAllowedAt: 0, inflight: 0, penaltyLevel: 0, lastPenaltyAt: 0 };
+        state = { nextAllowedAt: 0, inflight: 0, penaltyLevel: 0, lastPenaltyAt: 0, updatedAt: Date.now() };
         hostPacingStates.set(origin, state);
+        pruneHostPacingStates();
     }
     return state;
 }
@@ -824,11 +867,7 @@ async function acquireHostPacingSlot(origin, signal) {
     if (!origin) return () => {};
     const state = getHostPacingState(origin);
     while (true) {
-        if (signal?.aborted) {
-            const error = new Error('Analysis aborted');
-            error.name = 'AbortError';
-            throw error;
-        }
+        if (signal?.aborted) throw createPacingWaitAbortError();
         const now = Date.now();
         decayHostPacingPenalty(state, now);
         const interval = getHostPacingIntervalMs(state, now, origin);
@@ -836,16 +875,23 @@ async function acquireHostPacingSlot(origin, signal) {
         if (state.inflight < HOST_PACING_MAX_INFLIGHT && waitSpacing <= 0) {
             state.inflight += 1;
             state.nextAllowedAt = now + interval;
+            state.updatedAt = now;
             let released = false;
             return () => {
                 if (released) return;
                 released = true;
                 state.inflight = Math.max(0, state.inflight - 1);
+                state.updatedAt = Date.now();
             };
         }
         const waitMs = Math.min(Math.max(waitSpacing, 25), 250);
-        if (typeof sleepWithAbort === 'function') await sleepWithAbort(waitMs, signal);
-        else await new Promise(resolve => setTimeout(resolve, waitMs));
+        try {
+            if (typeof sleepWithAbort === 'function') await sleepWithAbort(waitMs, signal);
+            else await new Promise(resolve => setTimeout(resolve, waitMs));
+        } catch (error) {
+            if (error?.name === 'AbortError') error.pacingWait = true;
+            throw error;
+        }
     }
 }
 
@@ -885,7 +931,11 @@ async function pacedFetchForHost(url, init, signal) {
     try {
         response = await fetch(url, requestInit);
     } finally {
-        try { noteHostPacingResponse(origin, response); } catch (_) { /* ignore */ }
+        try {
+            noteHostPacingResponse(origin, response);
+            const finalOrigin = getHostPacingOrigin(response?.url || '');
+            if (finalOrigin && finalOrigin !== origin) noteHostPacingResponse(finalOrigin, response);
+        } catch (_) { /* ignore */ }
         release();
     }
     return response;
@@ -999,13 +1049,40 @@ async function probeHostCooldownAfterAlarm(host) {
         const ok = status === 200 || status === 206 ||
             (Number.isInteger(status) && status >= 400 && status < 500 &&
                 status !== 403 && status !== 408 && status !== 429);
+        const retryAfterMs = getResponseRateLimitDelayMs(response);
         try { await response?.body?.cancel?.(); } catch (_) { /* ignore */ }
+        const previousProbeFailures = hostCooldownStates.get(host)?.probeFailures || 0;
         result = {
             success: ok,
             status,
-            diagnostics: { status, retryable: !ok },
+            ...(retryAfterMs > 0 ? { retryAfterMs } : {}),
+            ...(ok ? { probeFailures: 0 } : (status === 429 ? { probeFailures: 0 } : {
+                probeFailures: previousProbeFailures + 1,
+            })),
+            diagnostics: { status, retryable: !ok, ...(retryAfterMs > 0 ? { retryAfterMs } : {}) },
         };
+        if (!ok && status !== 429 && result.probeFailures >= HOST_COOLDOWN_PROBE_FAILURE_LIMIT) {
+            // probeUrl 自体が恒久的に拒否されている可能性が高い。冷却を無期限に
+            // 更新せず解除して、通常の取得から新しい URL で再評価させる。
+            clearHostCooldownHost(host);
+            return true;
+        }
     } catch (error) {
+        if (error?.pacingWait === true || (error?.name === 'AbortError' && controller.signal.aborted && !hostCooldownStates.get(host)?.probeInFlight)) {
+            // ペーシング待ちの間に打ち切られた未送信要求。冷却は延長しない。
+            releaseHostCooldownProbe(gate);
+            const pacingOrigin = getHostPacingOrigin(probeUrl);
+            const pacingState = pacingOrigin ? getHostPacingState(pacingOrigin) : null;
+            const stateNow = hostCooldownStates.get(host);
+            const nextAt = Math.max(
+                stateNow?.cooldownUntil || 0,
+                pacingState?.nextAllowedAt || 0,
+                Date.now() + 1000,
+            );
+            scheduleHostCooldownAlarm(host, nextAt + 50);
+            clearTimeout(timer);
+            return false;
+        }
         result = {
             success: false,
             timedOut: error?.name === 'AbortError',
@@ -1327,6 +1404,9 @@ function recordHostCooldownResult(hostGate, result) {
             lastStatus: status,
             redirectHost: host !== primaryHost ? host : (primaryState?.redirectHost || ''),
             probeUrl,
+            probeFailures: Number.isFinite(result.probeFailures)
+                ? Math.max(0, Math.floor(result.probeFailures))
+                : (primaryState?.probeFailures || 0),
             probeInFlight: 0,
             probeId: 0,
         };
@@ -2859,8 +2939,8 @@ async function probePngInfo(imageUrl) {
                     status: response.status,
                     retryable: response.status === 403 || response.status === 429 ||
                         (response.status >= 500 && response.status <= 599),
-                    retryAfterMs: typeof parseRetryAfterMs === 'function'
-                        ? parseRetryAfterMs(response.headers?.get?.('Retry-After')) : 0,
+                    retryAfterMs: typeof getResponseRateLimitDelayMs === 'function'
+                        ? getResponseRateLimitDelayMs(response) : 0,
                 },
             };
             if (hostGate && typeof recordHostCooldownResult === 'function') {
@@ -2885,6 +2965,13 @@ async function probePngInfo(imageUrl) {
         }
         return rememberPngInfoProbe(imageUrl, result);
     } catch (error) {
+        if (error?.pacingWait === true) {
+            if (hostGate && typeof releaseHostCooldownProbe === 'function') {
+                releaseHostCooldownProbe(hostGate);
+                hostResultRecorded = true;
+            }
+            return rememberPngInfoProbe(imageUrl, { success: false, pacingWait: true });
+        }
         const errorType = error?.name === 'AbortError' ? 'timeout' : 'unknown';
         if (hostGate && typeof recordHostCooldownResult === 'function') {
             recordHostCooldownResult(hostGate, {
@@ -3415,6 +3502,7 @@ function applyMetadataDisplayGate(result) {
         ...result,
         metadata: {},
         analysisState: 'confirmed-empty',
+        displaySuppressed: true,
     };
     if (result.parserState === 'resolved') downgraded.parserState = 'empty-confirmed';
     // オンデマンドの Stealth 走査は通常メタデータとは別の結果を持つ。
@@ -4760,6 +4848,7 @@ async function handleFetchVideoMetadata(videoUrl, signal, cacheUrl, options = {}
     let rangeIgnoredOverLimit = false;
     let fetchBudgetBlocked = false;
     let responseStatus = null;
+    let rateLimitRetryAfterMs = 0;
     let rangeValidator = null;
     let rangeIdentityUnavailable = false;
     let rangeRepresentationChanged = false;
@@ -4818,6 +4907,12 @@ async function handleFetchVideoMetadata(videoUrl, signal, cacheUrl, options = {}
                 signal: controller.signal,
             });
             responseStatus = response.status;
+            if (response.status === 403 || response.status === 408 || response.status === 429 ||
+                (response.status >= 500 && response.status <= 599)) {
+                const waitMs = typeof getResponseRateLimitDelayMs === 'function'
+                    ? getResponseRateLimitDelayMs(response) : 0;
+                if (waitMs > rateLimitRetryAfterMs) rateLimitRetryAfterMs = waitMs;
+            }
             if (response.status === HTTP_PARTIAL_CONTENT_STATUS && !isFile) {
                 const contentEncoding = response.headers.get('content-encoding');
                 if (typeof contentEncoding === 'string' && contentEncoding.trim() !== '') {
@@ -4938,6 +5033,7 @@ async function handleFetchVideoMetadata(videoUrl, signal, cacheUrl, options = {}
             success: false,
             analysisState: 'unresolved',
             parserState: state,
+            ...(rateLimitRetryAfterMs > 0 ? { retryAfterMs: rateLimitRetryAfterMs } : {}),
             reason: isResourceLimit
                 ? (state === 'resource-limit' ? parserResult?.parserReason || parserResult?.reason || 'resource-limit' : 'resource-limit')
                 : parserResult?.parserReason || parserResult?.reason || 'metadata-unresolved',
@@ -4949,6 +5045,7 @@ async function handleFetchVideoMetadata(videoUrl, signal, cacheUrl, options = {}
                 scheme: isFile ? 'file' : undefined,
                 status: responseStatus || undefined,
                 bodyPresent: totalFetched > 0,
+                ...(rateLimitRetryAfterMs > 0 ? { retryAfterMs: rateLimitRetryAfterMs } : {}),
             },
         };
     };
@@ -5052,6 +5149,7 @@ async function handleFetchVideoMetadata(videoUrl, signal, cacheUrl, options = {}
             return {
                 success: false,
                 analysisState: 'unresolved',
+                ...(rateLimitRetryAfterMs > 0 ? { retryAfterMs: rateLimitRetryAfterMs } : {}),
                 diagnostics: {
                     category: 'acquisition',
                     phase: 'background',
@@ -5060,6 +5158,7 @@ async function handleFetchVideoMetadata(videoUrl, signal, cacheUrl, options = {}
                     scheme: isFile ? 'file' : undefined,
                     status: responseStatus || undefined,
                     bodyPresent: totalFetched > 0,
+                    ...(rateLimitRetryAfterMs > 0 ? { retryAfterMs: rateLimitRetryAfterMs } : {}),
                 },
             };
         }
@@ -6342,6 +6441,7 @@ async function handleFetchImageMetadata(imageUrl) {
                 try {
                     response = await hostFetch(url, { redirect: 'follow', signal: controller.signal });
                 } catch (error) {
+                    if (error?.pacingWait === true) throw error;
                     if (signal?.aborted) throw createAnalysisAbortError();
                     if (timedOut) throw createHeadersTimeoutError();
                     throw error;

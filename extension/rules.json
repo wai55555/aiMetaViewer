@@ -33,7 +33,7 @@
             ]
         },
         "condition": {
-            "urlFilter": "||gelbooru.com",
+            "regexFilter": "^https://img[0-9]*\\.gelbooru\\.com/(?:images|samples)/",
             "resourceTypes": [
                 "xmlhttprequest"
             ]

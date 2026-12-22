@@ -78,6 +78,7 @@ test('a listing thumbnail resolves to the original on the same image host', () =
     const adapter = findAdapter('gelbooru.com');
     assert.ok(adapter, 'a Gelbooru-family adapter must match');
     assert.equal(adapter.ignoreSizeLimits, true, 'listing thumbnails are below the size limit');
+    assert.equal(adapter.continueOnConfirmedEmpty, false, 'stops at the first existing candidate');
 
     const candidates = adapter.resolve(imageStub(
         `https://img4.gelbooru.com/thumbnails/ec/ea/thumbnail_${MD5}.jpg`

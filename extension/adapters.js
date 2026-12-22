@@ -159,7 +159,7 @@ function civitaiApiOrigin() {
 // 投稿ページは画像コンテナに data-file-url を持つ。一覧ページのサムネイルは
 // cdn.<host>/180x180/<xx>/<yy>/<md5>.jpg で、原本は同じ CDN の
 // original/<xx>/<yy>/<md5>.<ext>。サムネイルからは拡張子が分からないため候補を順に試す
-// （メタデータを保持し得る PNG を先頭に置く）。
+// （実測で最多の JPG を先頭に置く）。
 // Danbooru 本体とその all-ages ミラー、danbooru.org も同じ 2.x 系の URL レイアウト
 // （/180x180/ → /original/<xx>/<yy>/<md5>.<ext>）。
 const DANBOORU_HOSTS = /(^|\.)(?:aibooru\.online|danbooru\.donmai\.us|safebooru\.donmai\.us|danbooru\.org)$/i;

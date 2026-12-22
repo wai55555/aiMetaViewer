@@ -167,6 +167,7 @@ function loadHarness({ storage, baseURI = 'https://example.test/page/' } = {}) {
         hostCooldownCache: new Map(),
         hostCooldownClearedHosts: new Map(),
         hostCooldownStartedHosts: new Map(),
+        hostCooldownClearedAt: new Map(),
         imageCandidatePermanentFailures: new WeakMap(),
         contentMetadataCache: new Map(),
         IMAGE_ANALYSIS_STATE_STORAGE_KEY: STATE_STORAGE_KEY,
@@ -265,6 +266,12 @@ function loadHarness({ storage, baseURI = 'https://example.test/page/' } = {}) {
         'hasUsableHostCooldownCandidate',
         'hasCooledCandidateFailure',
         'shouldRunImageAnalysisPrecheck',
+        'shouldStopCandidateSearchAfterResponse',
+        'hideHostCooldownNotice',
+        'shouldStopCachedCandidateSearch',
+        'collectElementCandidateOrigins',
+        'elementMatchesClearedHosts',
+        'reobserveCooledElementsAfterClear',
         'resolveImageAnalysisOutcome',
         'getCooledCandidateDecision',
         'noteCandidateHostCooldown',
@@ -1131,7 +1138,7 @@ test('a confirmed-empty candidate stops the loop when the adapter declares it', 
     const { resolveImageAnalysisOutcome } = context.__img;
     // adapter flag is read in checkImageMetadata; verify wiring and empty-result behavior.
     assert.match(contentSource, /if \(adapter\.continueOnConfirmedEmpty === false\) adapterStopsOnConfirmedEmpty = true;/);
-    assert.match(contentSource, /if \(adapterStopsOnConfirmedEmpty\) break;/);
+    assert.match(contentSource, /if \(stopCandidateSearch\) break;/);
     const result = resolveImageAnalysisOutcome({
         analysisOutcome: 'confirmed-empty',
         failureResponse: null,
@@ -1139,6 +1146,152 @@ test('a confirmed-empty candidate stops the loop when the adapter declares it', 
         candidateFailureResponses: [],
     });
     assert.equal(result.outcome, 'confirmed-empty');
+});
+
+test('stale hostCooldownStarted after a clear is discarded, new starts apply', () => {
+    const { context } = loadHarness();
+    const { handleHostCooldownClearedNotification, handleHostCooldownStartedNotification, getHostCooldownStateForUrl } = context.__img;
+    const now = Date.now();
+    context.hostCooldownSyncEpoch = 3;
+    context.hostCooldownGenerations.set('https://cdn.example.test', 4);
+    handleHostCooldownClearedNotification({
+        action: 'hostCooldownCleared',
+        host: 'https://cdn.example.test',
+        generation: 5,
+        epoch: 3,
+        notifiedAt: now - 100,
+    });
+    const stale = handleHostCooldownStartedNotification({
+        action: 'hostCooldownStarted',
+        host: 'https://cdn.example.test',
+        cooldownUntil: now + 60_000,
+        retryAfterMs: 60_000,
+        generation: 4,
+        epoch: 3,
+        startedAt: now - 200,
+    });
+    assert.equal(stale, false, 'an older generation start is discarded');
+    assert.equal(getHostCooldownStateForUrl('https://cdn.example.test/a.jpg', now), null);
+    const staleByTime = handleHostCooldownStartedNotification({
+        action: 'hostCooldownStarted',
+        host: 'https://cdn.example.test',
+        cooldownUntil: now + 60_000,
+        retryAfterMs: 60_000,
+        generation: 5,
+        epoch: 3,
+        startedAt: now - 200,
+    });
+    assert.equal(staleByTime, false, 'a start older than the clear timestamp is discarded');
+    const fresh = handleHostCooldownStartedNotification({
+        action: 'hostCooldownStarted',
+        host: 'https://cdn.example.test',
+        cooldownUntil: now + 60_000,
+        retryAfterMs: 60_000,
+        generation: 5,
+        epoch: 3,
+        startedAt: now + 100,
+    });
+    assert.equal(fresh, true, 'a new start after the clear applies');
+    assert.ok(getHostCooldownStateForUrl('https://cdn.example.test/a.jpg', now + 200));
+});
+
+test('cooldown clear re-observes elements by failed origin and viewport, not by enqueue-all', () => {
+    const { context, state, processedImages } = loadHarness();
+    const { reobserveCooledElementsAfterClear, getImageSourceIdentity, recordImageAnalysisFailure } = context.__img;
+    const cooledOrigin = 'https://cooled.example.test';
+    const matching = makeImg({ src: 'https://display.example.test/thumb.jpg' });
+    const unrelated = makeImg({ src: 'https://other.example.test/thumb.jpg' });
+    matching.isConnected = true;
+    unrelated.isConnected = true;
+    const video = { tagName: 'VIDEO', isConnected: true, currentSrc: 'https://cooled.example.test/v.mp4', src: '' };
+    const processed = makeImg({ src: 'https://cooled.example.test/done.jpg' });
+    processed.isConnected = true;
+    processedImages.set(processed, { badge: { _mediaType: 'image' } });
+    recordImageAnalysisFailure(matching, getImageSourceIdentity(matching), Date.now(), {
+        hostCooldownUntil: Date.now() + 60_000,
+        hostCooldownOrigin: cooledOrigin,
+        targetKey: '',
+    });
+    context.viewportAnalysisQueue.running.set(makeImg({ src: 'https://cooled.example.test/running.jpg' }), {});
+    const observedImages = [];
+    const observedVideos = [];
+    context.viewportAnalysisQueue.observer = {
+        observe: img => observedImages.push(img),
+        unobserve: () => {},
+    };
+    context.videoMetadataIntersectionObserver = {
+        observe: el => observedVideos.push(el),
+        unobserve: () => {},
+    };
+    context.videoSelectedSources = new Map();
+    context.videoSelectedSources.set(video, 'https://cooled.example.test/v.mp4');
+    context.pendingVideoAnalyses = new Map();
+    context.runningVideoAnalyses = new Set();
+    context.document = {
+        baseURI: 'https://display.example.test/',
+        querySelectorAll: () => [matching, unrelated, video, processed],
+    };
+    const count = reobserveCooledElementsAfterClear(new Set([cooledOrigin]), false);
+    assert.equal(count, 2, 'the failed-origin image and the cooled video are re-observed');
+    assert.deepEqual(observedImages, [matching], 'only the matching image uses the viewport observer');
+    assert.deepEqual(observedVideos, [video], 'video candidates use the video observer');
+    assert.equal(state.enqueued.length, 0, 're-observation never enqueues offscreen elements directly');
+    const all = reobserveCooledElementsAfterClear(new Set(), true);
+    assert.equal(all, 3, 'clearedAll re-observes every unprocessed element through observers');
+});
+
+test('candidate stops only on existence-confirmed empty and cached empty matches', () => {
+    const { context } = loadHarness();
+    const { shouldStopCandidateSearchAfterResponse, shouldStopCachedCandidateSearch } = context.__img;
+    assert.equal(shouldStopCandidateSearchAfterResponse('confirmed-empty', {}, true), true);
+    assert.equal(shouldStopCandidateSearchAfterResponse('confirmed-empty', { parserState: 'empty-confirmed' }, true), true);
+    assert.equal(shouldStopCandidateSearchAfterResponse('confirmed-empty', { displaySuppressed: true }, true), false,
+        'display-gate downgrade still tries later candidates');
+    assert.equal(shouldStopCandidateSearchAfterResponse('confirmed-empty', { parserState: 'unsupported-format' }, true), false,
+        'unsupported-format still tries later candidates');
+    assert.equal(shouldStopCandidateSearchAfterResponse('confirmed-empty', {}, false), false);
+    assert.equal(shouldStopCandidateSearchAfterResponse('resolved', {}, true), false);
+    const emptyCandidate = {};
+    Object.defineProperty(emptyCandidate, 'stopCandidateSearch', { value: true, enumerable: false });
+    assert.equal(shouldStopCachedCandidateSearch(emptyCandidate, true), true);
+    assert.equal(shouldStopCachedCandidateSearch({}, true), true, 'legacy empty cache also stops');
+    assert.equal(shouldStopCachedCandidateSearch({ stopCandidateSearch: false }, true), false);
+    assert.equal(shouldStopCachedCandidateSearch({}, false), false);
+    assert.match(contentSource, /shouldStopCachedCandidateSearch\(cachedMetadata, adapterStopsOnConfirmedEmpty\)/);
+    assert.match(contentSource, /shouldStopCandidateSearchAfterResponse\(/);
+});
+
+test('cooldown clear handler re-observes matching elements through the viewport observer', () => {
+    const { context, state, processedImages } = loadHarness();
+    const { getImageSourceIdentity, recordImageAnalysisFailure, handleHostCooldownClearedNotification } = context.__img;
+    const host = 'https://cooled.example.test';
+    const img = makeImg({ src: 'https://display.example.test/thumb.jpg' });
+    img.isConnected = true;
+    recordImageAnalysisFailure(img, getImageSourceIdentity(img), Date.now(), {
+        hostCooldownUntil: Date.now() + 60_000,
+        hostCooldownOrigin: host,
+        targetKey: '',
+    });
+    const observed = [];
+    context.viewportAnalysisQueue.observer = { observe: el => observed.push(el), unobserve: () => {} };
+    context.videoMetadataIntersectionObserver = { observe: () => {}, unobserve: () => {} };
+    context.videoSelectedSources = new Map();
+    context.pendingVideoAnalyses = new Map();
+    context.runningVideoAnalyses = new Set();
+    context.document = {
+        baseURI: 'https://display.example.test/',
+        querySelectorAll: () => [img],
+    };
+    handleHostCooldownClearedNotification({
+        action: 'hostCooldownCleared',
+        host,
+        generation: 1,
+        epoch: context.hostCooldownSyncEpoch,
+        notifiedAt: Date.now(),
+    });
+    assert.deepEqual(observed, [img], 'the handler re-enters the natural viewport path');
+    assert.equal(state.enqueued.length, 0, 'the handler does not bypass the queue with direct enqueues');
+    assert.equal(processedImages.has(img), false);
 });
 
 test('srcset candidate selection keeps identity while partial-overlap replacement changes it', () => {
