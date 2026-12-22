@@ -18,5 +18,25 @@
                 "xmlhttprequest"
             ]
         }
+    },
+    {
+        "id": 2,
+        "priority": 1,
+        "action": {
+            "type": "modifyHeaders",
+            "requestHeaders": [
+                {
+                    "header": "Referer",
+                    "operation": "set",
+                    "value": "https://gelbooru.com/"
+                }
+            ]
+        },
+        "condition": {
+            "urlFilter": "||gelbooru.com",
+            "resourceTypes": [
+                "xmlhttprequest"
+            ]
+        }
     }
 ]

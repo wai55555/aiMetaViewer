@@ -3537,6 +3537,30 @@ function showNotification(message, type = 'success') {
 }
 
 /**
+ * ホスト冷却の残り時間を画面に表示する。
+ * @param {string} host
+ * @param {number} retryAfterMs
+ */
+function showHostCooldownNotice(host, retryAfterMs) {
+    if (!host || !(retryAfterMs > 0) || typeof document === 'undefined' || !document.body) return;
+    const id = 'ai-meta-host-cooldown-notice';
+    let notice = document.getElementById(id);
+    if (!notice) {
+        notice = document.createElement('div');
+        notice.id = id;
+        notice.className = 'ai-meta-host-cooldown-notice';
+        notice.style.cssText = 'position:fixed;right:16px;bottom:16px;z-index:2147483646;padding:8px 12px;border-radius:6px;background:#7a3e00;color:#fff;font-size:12px;box-shadow:0 2px 8px rgba(0,0,0,.35);';
+        document.body.appendChild(notice);
+    }
+    const seconds = Math.max(1, Math.ceil(retryAfterMs / 1000));
+    notice.textContent = `AI Meta Viewer: ${host} is temporarily rate limited (retry in ${seconds}s)`;
+    if (notice._aiMetaViewerTimer) clearTimeout(notice._aiMetaViewerTimer);
+    notice._aiMetaViewerTimer = setTimeout(() => {
+        if (notice.parentNode) notice.parentNode.removeChild(notice);
+    }, retryAfterMs + 1000);
+}
+
+/**
  * ページ内ダウンローダー起動ボタンを作成
  * @returns {HTMLElement}
  */
@@ -4548,6 +4572,7 @@ window.observeVideoMetadata = observeVideoMetadata;
 window.observeVideoCandidate = observeVideoCandidate;
 window.enqueueVideoAnalysis = enqueueVideoAnalysis;
 window.observeGenericSafetensorsLinks = observeGenericSafetensorsLinks;
+window.showHostCooldownNotice = showHostCooldownNotice;
 window.handleDirectImageView = handleDirectImageView;
 window.checkMetadataForElement = checkMetadataForElement;
 window.showErrorNotification = showErrorNotification;

@@ -163,7 +163,7 @@ function civitaiApiOrigin() {
 // Danbooru 本体とその all-ages ミラー、danbooru.org も同じ 2.x 系の URL レイアウト
 // （/180x180/ → /original/<xx>/<yy>/<md5>.<ext>）。
 const DANBOORU_HOSTS = /(^|\.)(?:aibooru\.online|danbooru\.donmai\.us|safebooru\.donmai\.us|danbooru\.org)$/i;
-const DANBOORU_ORIGINAL_EXTENSIONS = Object.freeze(['png', 'jpg', 'webp']);
+const DANBOORU_ORIGINAL_EXTENSIONS = Object.freeze(['jpg', 'png', 'webp']);
 // 動画投稿の原本候補。mp4 が大半で、webm も少数ある（一覧サムネイルからは区別できない）。
 const DANBOORU_VIDEO_EXTENSIONS = Object.freeze(['mp4', 'webm']);
 const DANBOORU_VIDEO_FILE = /\.(?:mp4|m4v|mov|webm|mkv)$/i;
@@ -1259,6 +1259,8 @@ window.SiteAdapters = [
             const fromDom = danbooruFileUrlFromDom(img);
             return Boolean(fromDom && DANBOORU_VIDEO_FILE.test(fromDom));
         },
+        // 存在が確認できた候補で打ち切る（存在しない拡張子を次々に試さない）。
+        continueOnConfirmedEmpty: false,
         // 動画経路から参照される原本（投稿ページの <video>、一覧のポスター）。
         // 一覧は mp4 / webm の候補を返し、動画側が順に試す。
         videoOriginal: (element) => danbooruVideoOriginal(element),
@@ -1279,6 +1281,8 @@ window.SiteAdapters = [
         ignoreSizeLimits: true,
         // 一覧をスクロールしただけで原本へ連続アクセスしないよう、解析の開始間隔を空ける。
         requestIntervalMs: 300,
+        // 存在が確認できた候補で打ち切る（存在しない拡張子を次々に試さない）。
+        continueOnConfirmedEmpty: false,
         // 投稿ページの <img id="image"> は既に原本なので null を返し、そのまま解析させる。
         resolve: (img) => gelbooruOriginalCandidates(img?.currentSrc || img?.src),
     },

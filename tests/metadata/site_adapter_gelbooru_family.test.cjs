@@ -116,8 +116,8 @@ test('Danbooru proper and its mirror reuse the Danbooru-family resolver', () => 
         assert.ok(adapter, `${host} must be handled`);
         const candidates = adapter.resolve(imageStub(`https://cdn.donmai.us/180x180/44/40/${MD5}.jpg`));
         assert.deepEqual([...candidates], [
-            `https://cdn.donmai.us/original/44/40/${MD5}.png`,
             `https://cdn.donmai.us/original/44/40/${MD5}.jpg`,
+            `https://cdn.donmai.us/original/44/40/${MD5}.png`,
             `https://cdn.donmai.us/original/44/40/${MD5}.webp`,
         ]);
     }

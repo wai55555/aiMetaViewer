@@ -95,8 +95,8 @@ test('the list thumbnail resolves to original candidates on the same CDN', () =>
     const thumb = `https://cdn.example-cdn.test/180x180/1c/46/${MD5}.jpg`;
     const candidates = adapter.resolve(imageStub({ src: thumb }));
     assert.deepEqual([...candidates], [
-        `https://cdn.example-cdn.test/original/1c/46/${MD5}.png`,
         `https://cdn.example-cdn.test/original/1c/46/${MD5}.jpg`,
+        `https://cdn.example-cdn.test/original/1c/46/${MD5}.png`,
         `https://cdn.example-cdn.test/original/1c/46/${MD5}.webp`,
     ]);
 });
@@ -119,7 +119,7 @@ test('the sample and preview paths are understood as thumbnails', () => {
     ]) {
         const candidates = adapter.resolve(imageStub({ src }));
         assert.ok(Array.isArray(candidates), `${src} must resolve`);
-        assert.equal(candidates[0], `https://cdn.example-cdn.test/original/1c/46/${MD5}.png`);
+        assert.equal(candidates[0], `https://cdn.example-cdn.test/original/1c/46/${MD5}.jpg`);
     }
 });
 
@@ -138,6 +138,7 @@ test('the adapter only matches its own hosts and opts out of the size gate', () 
     const onSite = findAdapter(loadAdapters('aibooru.online'));
     assert.ok(onSite);
     assert.equal(onSite.ignoreSizeLimits, true, 'thumbnails are the entry point');
+    assert.equal(onSite.continueOnConfirmedEmpty, false, 'stops at the first existing candidate');
 
     for (const host of ['example.test', 'aibooru.online.evil.test', 'notaibooru.online']) {
         assert.equal(findAdapter(loadAdapters(host)), null, `${host} must not match`);
@@ -245,8 +246,8 @@ test('danbooru.org is handled by the Danbooru-family adapter', () => {
     // CDN のホスト名はサムネイルの src から引き継ぐ（パスは 2.x 系の /180x180/ → /original/）。
     const thumb = `https://cdn.danbooru.org/180x180/1c/46/${MD5}.jpg`;
     assert.deepEqual([...adapter.resolve(imageStub({ src: thumb }))], [
-        `https://cdn.danbooru.org/original/1c/46/${MD5}.png`,
         `https://cdn.danbooru.org/original/1c/46/${MD5}.jpg`,
+        `https://cdn.danbooru.org/original/1c/46/${MD5}.png`,
         `https://cdn.danbooru.org/original/1c/46/${MD5}.webp`,
     ]);
     // 投稿ページの data-file-url はそのまま原本として採用する。

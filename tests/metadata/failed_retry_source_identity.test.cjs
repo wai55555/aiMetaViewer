@@ -166,6 +166,7 @@ function loadHarness({ storage, baseURI = 'https://example.test/page/' } = {}) {
         hostCooldownGenerations: new Map(),
         hostCooldownCache: new Map(),
         hostCooldownClearedHosts: new Map(),
+        hostCooldownStartedHosts: new Map(),
         imageCandidatePermanentFailures: new WeakMap(),
         contentMetadataCache: new Map(),
         IMAGE_ANALYSIS_STATE_STORAGE_KEY: STATE_STORAGE_KEY,
@@ -285,6 +286,8 @@ function loadHarness({ storage, baseURI = 'https://example.test/page/' } = {}) {
         'recordImageAnalysisSuccess',
         'clearAllImageAnalysisFailures',
         'handleHostCooldownClearedNotification',
+        'handleHostCooldownStartedNotification',
+        'showHostCooldownNotice',
         'invalidateChangedImageSource',
         'reanalyzeElement',
     ];
@@ -837,8 +840,6 @@ test('host clear notification clears only the matching host cache entry', () => 
     });
     assert.equal(getHostCooldownStateForUrl('https://b.example.test/x.jpg', now + 1000), null,
         'clear-all clears remaining host caches');
-    assert.match(contentSource, /if \(clearedAll\) \{\s*for \(const \[origin, entry\] of Array\.from\(hostCooldownCache\.entries\(\)\)\) \{/);
-    assert.match(contentSource, /for \(const origin of hosts\) \{\s*const entry = hostCooldownCache\.get\(origin\);/);
 });
 
 test('precheck stays bypassed by cached candidates and runs before the candidate loop', () => {
@@ -1102,6 +1103,42 @@ test('background persisted host cooldown format round-trips into the content par
     ]));
     assert.equal(parseLoadedHostCooldownStates(tooMany, now).length, HOST_COOLDOWN_MAX_ENTRIES,
         'content caps hydrated host cooldown entries');
+});
+
+test('hostCooldownStarted notification caches the deadline and started state', () => {
+    const { context } = loadHarness();
+    const { handleHostCooldownStartedNotification, getHostCooldownStateForUrl } = context.__img;
+    const now = Date.now();
+    const handled = handleHostCooldownStartedNotification({
+        action: 'hostCooldownStarted',
+        host: 'https://cdn.example.test',
+        cooldownUntil: now + 55_000,
+        retryAfterMs: 55_000,
+        status: 429,
+        generation: 1,
+        epoch: context.hostCooldownSyncEpoch,
+    });
+    assert.equal(handled, true);
+    const state = getHostCooldownStateForUrl('https://cdn.example.test/a.jpg', now + 1000);
+    assert.ok(state && state.retryAfterMs > 0, 'started notification fills the host cache');
+    assert.ok(context.hostCooldownStartedHosts.has('https://cdn.example.test'), 'started state is tracked for UI');
+    assert.equal(handleHostCooldownStartedNotification({ host: 'file:///tmp/x.png', retryAfterMs: 5000 }), false,
+        'non-http hosts are ignored');
+});
+
+test('a confirmed-empty candidate stops the loop when the adapter declares it', () => {
+    const { context } = loadHarness();
+    const { resolveImageAnalysisOutcome } = context.__img;
+    // adapter flag is read in checkImageMetadata; verify wiring and empty-result behavior.
+    assert.match(contentSource, /if \(adapter\.continueOnConfirmedEmpty === false\) adapterStopsOnConfirmedEmpty = true;/);
+    assert.match(contentSource, /if \(adapterStopsOnConfirmedEmpty\) break;/);
+    const result = resolveImageAnalysisOutcome({
+        analysisOutcome: 'confirmed-empty',
+        failureResponse: null,
+        sawConfirmedEmpty: true,
+        candidateFailureResponses: [],
+    });
+    assert.equal(result.outcome, 'confirmed-empty');
 });
 
 test('srcset candidate selection keeps identity while partial-overlap replacement changes it', () => {

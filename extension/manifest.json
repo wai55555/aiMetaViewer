@@ -9,7 +9,8 @@
         "scripting",
         "storage",
         "declarativeNetRequest",
-        "downloads"
+        "downloads",
+        "alarms"
     ],
     "host_permissions": [
         "<all_urls>"

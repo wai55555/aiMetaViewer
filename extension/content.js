@@ -462,6 +462,7 @@ let hostCooldownCache = new Map();
 let hostCooldownClearSeq = 0;
 // 解除通知を受けたホストと世代。hydrate が古い保存値を復活させないために使う。
 let hostCooldownClearedHosts = new Map();
+const hostCooldownStartedHosts = new Map();
 let imageCandidatePermanentFailures = new WeakMap();
 // 同じタブのリロード・戻るで content script が入れ替わっても、解析済み・
 // 失敗抑制の状態を引き継ぐための軽量な永続化。ページから参照できない
@@ -2124,6 +2125,63 @@ function recordImageAnalysisSuccess(identity, state, targetKey) {
 /**
  * 手動スキャン・キャッシュクリア時に再試行抑制と保存済みスキップを解除する。
  */
+function handleHostCooldownStartedNotification(request) {
+    if (!request || typeof request !== 'object') return false;
+    const host = typeof request.host === 'string' ? getCandidateOriginKey(request.host) : '';
+    if (!host) return false;
+    hostCooldownStartedHosts.set(host, {
+        cooldownUntil: Number.isFinite(request.cooldownUntil) ? request.cooldownUntil : 0,
+        retryAfterMs: Number.isFinite(request.retryAfterMs) ? request.retryAfterMs : 0,
+        status: Number.isInteger(request.status) ? request.status : undefined,
+    });
+    if (Number.isFinite(request.epoch)) {
+        hostCooldownSyncEpoch = Math.max(hostCooldownSyncEpoch, Math.floor(request.epoch));
+    }
+    if (Number.isFinite(request.generation)) {
+        hostCooldownGenerations.set(
+            host,
+            Math.max(hostCooldownGenerations.get(host) || 0, Math.floor(request.generation)),
+        );
+    }
+    const until = Number.isFinite(request.cooldownUntil)
+        ? request.cooldownUntil
+        : (Number.isFinite(request.retryAfterMs) ? Date.now() + request.retryAfterMs : 0);
+    if (!(until > Date.now())) return false;
+    updateHostCooldownCache({
+        hostCooldownUntil: until,
+        hostCooldownOrigin: host,
+        hostCooldownGeneration: hostCooldownGenerations.get(host) || 0,
+        hostCooldownEpoch: hostCooldownSyncEpoch,
+    }, Date.now());
+    // 画面上に残り時間を出す（ui.js は必要になった時点で遅延注入する）。
+    showHostCooldownNotice(host, Math.max(0, until - Date.now()));
+    return true;
+}
+
+/**
+ * ホスト冷却の残り時間をページ上に表示する。
+ * @param {string} host
+ * @param {number} retryAfterMs
+ */
+function showHostCooldownNotice(host, retryAfterMs) {
+    if (!host || !(retryAfterMs > 0)) return;
+    const safeHost = String(host).replace(/^https?:\/\//i, '');
+    const render = () => {
+        try {
+            if (typeof window.showHostCooldownNotice === 'function') {
+                window.showHostCooldownNotice(safeHost, retryAfterMs);
+            }
+        } catch (_) { /* 表示できなくても解析は止めない */ }
+    };
+    try {
+        if (typeof ensureLazyUiModule === 'function') {
+            ensureLazyUiModule().then(render).catch(() => {});
+            return;
+        }
+    } catch (_) { /* ignore */ }
+    render();
+}
+
 function handleHostCooldownClearedNotification(request) {
     if (!request || typeof request !== 'object') return false;
     hostCooldownClearSeq += 1;
@@ -2163,6 +2221,7 @@ function handleHostCooldownClearedNotification(request) {
         );
     }
     if (clearedAll) {
+        hostCooldownStartedHosts.clear();
         for (const [origin, entry] of Array.from(hostCooldownCache.entries())) {
             if (!entry || isFreshEnough(entry.updatedAt)) hostCooldownCache.delete(origin);
         }
@@ -2171,6 +2230,7 @@ function handleHostCooldownClearedNotification(request) {
         }
     } else {
         for (const origin of hosts) {
+            hostCooldownStartedHosts.delete(origin);
             const entry = hostCooldownCache.get(origin);
             if (entry && !isFreshEnough(entry.updatedAt)) continue;
             hostCooldownCache.delete(origin);
@@ -2196,6 +2256,21 @@ function handleHostCooldownClearedNotification(request) {
         }
     }
     if (changed) schedulePersistImageAnalysisStates();
+    // 解除されたホストの未解析要素へ自然契機の再走査を 1 回だけ戻す。
+    if (!clearedAll && hosts.size > 0 && typeof document !== 'undefined') {
+        try {
+            const list = document.querySelectorAll('img');
+            for (const img of list) {
+                if (processedImages.has(img)) continue;
+                const source = getCurrentImageSource(img);
+                if (!source) continue;
+                const origin = getCandidateOriginKey(source);
+                if (!hosts.has(origin)) continue;
+                if (typeof isAnalysisTargetOriginForHosts === 'function') { /* no-op */ }
+                viewportAnalysisQueue.enqueue(img);
+            }
+        } catch (_) { /* 再投入できなくても他へ影響させない */ }
+    }
     return changed;
 }
 
@@ -2431,6 +2506,8 @@ async function checkImageMetadata(img, requestOptions = {}) {
     let adapterIgnoresSizeLimits = false;
     // アニメーション WebP を即打ち切りするサイト（アダプターの宣言）。
     let adapterSkipsAnimatedWebp = false;
+    // 存在が確認できた候補で打ち切るか（アダプターの宣言）。
+    let adapterStopsOnConfirmedEmpty = false;
 
     // アダプターを使ってオリジナル画像を探索（対象ホストでのみ adapters.js が読み込まれる）
     if (Array.isArray(window.SiteAdapters)) {
@@ -2454,6 +2531,7 @@ async function checkImageMetadata(img, requestOptions = {}) {
                 }
                 if (adapter.ignoreSizeLimits === true) adapterIgnoresSizeLimits = true;
                 if (adapter.skipAnimatedWebp === true) adapterSkipsAnimatedWebp = true;
+                if (adapter.continueOnConfirmedEmpty === false) adapterStopsOnConfirmedEmpty = true;
                 const resolvedUrl = adapter.resolve(img);
                 if (resolvedUrl) {
                     targetUrl = resolvedUrl;
@@ -2761,6 +2839,7 @@ async function checkImageMetadata(img, requestOptions = {}) {
                     if (!debugAllDetections) contentMetadataCache.set(url, {});
                     analysisOutcome = 'confirmed-empty';
                     sawConfirmedEmpty = true;
+                    if (adapterStopsOnConfirmedEmpty) break;
                     continue;
                 }
 
@@ -4442,6 +4521,11 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
 
     if (request.action === 'hostCooldownCleared') {
         handleHostCooldownClearedNotification(request);
+        return false;
+    }
+
+    if (request.action === 'hostCooldownStarted') {
+        handleHostCooldownStartedNotification(request);
         return false;
     }
 
