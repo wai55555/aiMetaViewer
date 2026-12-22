@@ -1603,10 +1603,10 @@ function resolveImageAnalysisOutcome(input) {
 }
 
 /**
- * 存在確認済みの空結果だけを候補打ち切りの根拠にする。
- * 表示ゲート降格や未対応形式は「ファイルが無い」確認ではないため次候補を試す。
- * @param {string} responseState
- * @param {Object|null} response
+ * キャッシュ済みの空結果を候補打ち切りの根拠にできるか。
+ * 打ち切りを宣言したアダプターでは、表示ゲートで降格した空結果も
+ * ファイル存在の確認済みとして扱う（未対応形式だけは次候補を試す）。
+ * @param {Object|null} cachedMetadata
  * @param {boolean} adapterStopsOnConfirmedEmpty
  * @returns {boolean}
  */
