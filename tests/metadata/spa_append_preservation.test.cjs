@@ -139,6 +139,7 @@ function loadSpaHarness() {
         URL,
         processedImages,
         imageAnalyzedSources,
+        imageCandidatePermanentFailures: new WeakMap(),
         videoSelectedSources,
         videoAnalyzedSources,
         debugLog: (...args) => { state.logs.push(args.map(String).join(' ')); },
@@ -211,6 +212,7 @@ function loadSpaHarness() {
             'pruneProcessedImagesAfterUrlChange',
             'handleSpaUrlChange',
             'cleanupRemovedImage',
+            'clearImageCandidateFailures',
         ].map(sliceFunction).join('\n')
         + '\nglobalThis.__spa = { handleSpaUrlChange, cleanupRemovedImage, pruneProcessedImagesAfterUrlChange, getImageSourceIdentity, isProcessedElementConsistentAfterUrlChange };',
         context,
