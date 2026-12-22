@@ -214,7 +214,7 @@ function loadSpaHarness() {
             'cleanupRemovedImage',
             'clearImageCandidateFailures',
         ].map(sliceFunction).join('\n')
-        + '\nglobalThis.__spa = { handleSpaUrlChange, cleanupRemovedImage, pruneProcessedImagesAfterUrlChange, getImageSourceIdentity, isProcessedElementConsistentAfterUrlChange };',
+        + '\nglobalThis.__spa = { handleSpaUrlChange, cleanupRemovedImage, pruneProcessedImagesAfterUrlChange, getImageSourceIdentity, isProcessedElementConsistentAfterUrlChange, getVideoMetadataSource };',
         context,
         { filename: 'spa-handler.js' },
     );
@@ -617,6 +617,21 @@ function loadVideoMoveHarness() {
     );
     return { context, state };
 }
+
+test('video metadata source falls back to a relative source element URL', () => {
+    const harness = loadSpaHarness();
+    const source = { src: 'media/clip.webm', getAttribute: name => (name === 'src' ? 'media/clip.webm' : null) };
+    const video = {
+        tagName: 'VIDEO',
+        isConnected: true,
+        currentSrc: '',
+        src: '',
+        querySelector: selector => (selector === 'source[src]' ? source : null),
+    };
+    const resolved = harness.context.__spa.getVideoMetadataSource(video);
+    assert.equal(resolved, 'https://example.test/media/clip.webm',
+        'the first source is resolved against the document base when currentSrc/src are empty');
+});
 
 test('a moved video that is still connected keeps its video state', () => {
     const harness = loadVideoMoveHarness();
