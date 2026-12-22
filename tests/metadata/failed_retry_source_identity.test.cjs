@@ -64,6 +64,7 @@ const RETRY_TRANSIENT_RETENTION = readProductionLiteral('IMAGE_ANALYSIS_RETRY_TR
 const RETRY_RETENTION = readProductionLiteral('IMAGE_ANALYSIS_RETRY_RETENTION_MS');
 const RETRY_PERMANENT_RETENTION = readProductionLiteral('IMAGE_ANALYSIS_RETRY_PERMANENT_RETENTION_MS');
 const HOST_RETRY_AFTER_MAX = readProductionLiteral('IMAGE_ANALYSIS_HOST_COOLDOWN_RETRY_AFTER_MAX_MS');
+const HOST_META_STORAGE_KEY = readProductionLiteral('HOST_COOLDOWN_META_STORAGE_KEY');
 const STATE_STORAGE_KEY = readProductionLiteral('IMAGE_ANALYSIS_STATE_STORAGE_KEY');
 const STATE_MAX_ENTRIES = readProductionLiteral('IMAGE_ANALYSIS_STATE_MAX_ENTRIES');
 const STATE_ENTRY_MAX_BYTES = readProductionLiteral('IMAGE_ANALYSIS_STATE_ENTRY_MAX_BYTES');
@@ -151,7 +152,11 @@ function loadHarness({ storage, baseURI = 'https://example.test/page/' } = {}) {
         IMAGE_ANALYSIS_RETRY_RETENTION_MS: RETRY_RETENTION,
         IMAGE_ANALYSIS_RETRY_PERMANENT_RETENTION_MS: RETRY_PERMANENT_RETENTION,
         IMAGE_ANALYSIS_HOST_COOLDOWN_RETRY_AFTER_MAX_MS: HOST_RETRY_AFTER_MAX,
+        HOST_COOLDOWN_META_STORAGE_KEY: HOST_META_STORAGE_KEY,
         hostCooldownSyncEpoch: 0,
+        hostCooldownGenerations: new Map(),
+        imageCandidatePermanentFailures: new WeakMap(),
+        contentMetadataCache: new Map(),
         IMAGE_ANALYSIS_STATE_STORAGE_KEY: STATE_STORAGE_KEY,
         IMAGE_ANALYSIS_STATE_MAX_ENTRIES: STATE_MAX_ENTRIES,
         IMAGE_ANALYSIS_STATE_ENTRY_MAX_BYTES: STATE_ENTRY_MAX_BYTES,
@@ -222,6 +227,7 @@ function loadHarness({ storage, baseURI = 'https://example.test/page/' } = {}) {
         'estimatePersistedImageAnalysisEntryBytes',
         'isPersistedImageAnalysisEntryFresh',
         'parseLoadedImageAnalysisState',
+        'parseHostCooldownMeta',
         'hydrateImageAnalysisPersistentStates',
         'waitForImageAnalysisPersistentStates',
         'pruneImageAnalysisPersistentStates',
@@ -236,9 +242,19 @@ function loadHarness({ storage, baseURI = 'https://example.test/page/' } = {}) {
         'buildFailureStateForPersistence',
         'persistRetryState',
         'evaluateRetryState',
+        'getRetryStateKey',
+        'getElementRetryState',
+        'setElementRetryState',
+        'deleteElementRetryState',
         'getImageAnalysisRetryDecision',
         'recordImageAnalysisFailure',
         'getImageAnalysisFailureOptions',
+        'aggregateImageCandidateFailureOptions',
+        'hasCachedImageTargetResult',
+        'clearImageCandidateFailures',
+        'getCandidateFailureKey',
+        'isImageCandidatePermanentlyFailed',
+        'markImageCandidatePermanentlyFailed',
         'clearImageAnalysisFailure',
         'clearImageAnalysisStateForElement',
         'isImageAnalysisRetrySuppressed',
@@ -247,6 +263,7 @@ function loadHarness({ storage, baseURI = 'https://example.test/page/' } = {}) {
         'processSourceElementAttributeMutation',
         'recordImageAnalysisSuccess',
         'clearAllImageAnalysisFailures',
+        'handleHostCooldownClearedNotification',
         'invalidateChangedImageSource',
         'reanalyzeElement',
     ];
@@ -1289,13 +1306,13 @@ test('no failure state returns false before generating an image identity', () =>
 
 test('the analysis path uses the precheck gate before sending and records outcomes', () => {
     const precheckIndex = contentSource.indexOf(
-        'const precheck = getImageAnalysisPrecheck(img, sourceIdentity, debugAllDetections, analysisTargetKey);',
+        'getImageAnalysisPrecheck(img, sourceIdentity, debugAllDetections, analysisTargetKey)',
     );
     assert.ok(precheckIndex > 0, 'the precheck is wired into analysis');
     const sendIndex = contentSource.indexOf('sendMessageToBrave(message)', precheckIndex);
     assert.ok(sendIndex > precheckIndex, 'the precheck returns before any request is sent');
     assert.match(contentSource, /if \(precheck\.skip\) \{/);
-    assert.match(contentSource, /const failureOptions = getImageAnalysisFailureOptions\(failureResponse, Date\.now\(\)\);/);
+    assert.match(contentSource, /const failureOptions = aggregateImageCandidateFailureOptions\(/);
     assert.match(contentSource, /recordImageAnalysisFailure\(img, sourceIdentity, Date\.now\(\), failureOptions\);/);
     assert.equal(/function scheduleImageAnalysisRetry\(/.test(contentSource), false, 'content has no per-image retry timer');
     assert.equal(/imageAnalysisRetryTimers/.test(contentSource), false, 'content has no timer map');
@@ -1305,4 +1322,196 @@ test('the analysis path uses the precheck gate before sending and records outcom
     assert.match(contentSource, /attributeFilter: \[[^\]]*'srcset'[^\]]*'media'[^\]]*'sizes'[^\]]*'type'[^\]]*\]/);
     assert.match(contentSource, /!isSameImageIdentity\(sourceIdentity, getImageSourceIdentity\(img\)\)/);
     assert.match(contentSource, /await waitForImageAnalysisPersistentStates\(\)/);
+});
+
+test('candidate failures aggregate without overwriting each other', () => {
+    const { context } = loadHarness();
+    const {
+        getImageSourceIdentity,
+        aggregateImageCandidateFailureOptions,
+        getImageAnalysisFailureOptions,
+        markImageCandidatePermanentlyFailed,
+        isImageCandidatePermanentlyFailed,
+        clearImageCandidateFailures,
+        hasCachedImageTargetResult,
+    } = context.__img;
+    const now = Date.now();
+    const deferred = {
+        success: false,
+        analysisState: 'unresolved',
+        hostCooldown: true,
+        retryAfterMs: 45_000,
+        hostCooldownOrigin: 'https://cdn.example.test',
+        hostCooldownGeneration: 0,
+        hostCooldownEpoch: context.hostCooldownSyncEpoch,
+        diagnostics: { status: 429, retryable: true },
+    };
+    const permanent404 = {
+        success: false,
+        analysisState: 'failure',
+        diagnostics: { status: 404, retryable: false },
+    };
+    const transient503 = {
+        success: false,
+        analysisState: 'unresolved',
+        diagnostics: { status: 503, retryable: true },
+    };
+    const first = aggregateImageCandidateFailureOptions([deferred, permanent404], now);
+    assert.ok(first.hostCooldownUntil > now, 'deferred candidate is kept alongside a 404');
+    assert.equal(first.permanent, false, 'the 404 candidate does not make the whole image permanent');
+    const reversed = aggregateImageCandidateFailureOptions([permanent404, deferred], now);
+    assert.ok(reversed.hostCooldownUntil > now, 'order does not change the aggregated host cooldown');
+    const withTransient = aggregateImageCandidateFailureOptions([permanent404, transient503], now);
+    assert.equal(withTransient.transient, true, 'a retryable candidate survives a permanent candidate');
+    assert.equal(withTransient.permanent, false);
+    const allPermanent = aggregateImageCandidateFailureOptions([permanent404, {
+        success: false,
+        diagnostics: { status: 410, retryable: false },
+    }], now);
+    assert.equal(allPermanent.permanent, true, 'only all-permanent candidates become permanent');
+    const mixedPermanentAndNormal = aggregateImageCandidateFailureOptions([permanent404, {
+        success: false,
+        diagnostics: { category: 'response-contract' },
+    }], now);
+    assert.equal(mixedPermanentAndNormal.permanent, false, 'unknown failure keeps normal recovery');
+
+    const element = makeImg();
+    const key = 'candidate-key';
+    markImageCandidatePermanentlyFailed(element, key, now);
+    assert.equal(isImageCandidatePermanentlyFailed(element, key), true);
+    clearImageCandidateFailures(element);
+    assert.equal(isImageCandidatePermanentlyFailed(element, key), false);
+
+    context.contentMetadataCache.set('https://cdn.example.test/cached.jpg', { width: 1 });
+    assert.equal(hasCachedImageTargetResult('https://cdn.example.test/cached.jpg', false), true);
+    assert.equal(hasCachedImageTargetResult('https://cdn.example.test/other.jpg', false), false);
+    assert.equal(hasCachedImageTargetResult('https://cdn.example.test/cached.jpg', true), false,
+        'debugAllDetections bypasses the cached-candidate shortcut');
+    assert.match(contentSource, /hasCachedImageTargetResult\(targetUrl, debugAllDetections\)/);
+    assert.match(contentSource, /const hasCachedCandidate = hasCachedImageTargetResult/);
+    assert.match(contentSource, /const failureOptions = aggregateImageCandidateFailureOptions\(/);
+    assert.match(contentSource, /if \(isImageCandidatePermanentlyFailed\(img, candidateKey\)\) continue;/);
+    assert.match(contentSource, /if \(analysisOutcome !== 'resolved' && failureResponse && !sawConfirmedEmpty\)/);
+    const loopStart = contentSource.indexOf('for (const [candidateIndex, url] of urlsToTry.entries())');
+    const loopEnd = contentSource.indexOf('sendMessageToBrave(message)', loopStart);
+    const cacheIndex = contentSource.indexOf('contentMetadataCache.has(url)', loopStart);
+    const permanentIndex = contentSource.indexOf('isImageCandidatePermanentlyFailed(img, candidateKey)', loopStart);
+    const cooledIndex = contentSource.indexOf('isCooledCandidateUrl(url, cooledCandidateOrigins)', loopStart);
+    assert.ok(loopStart > 0 && loopEnd > loopStart);
+    assert.ok(cacheIndex > loopStart && cacheIndex < loopEnd, 'candidate cache lookup stays in the candidate loop');
+    assert.ok(permanentIndex > cacheIndex && permanentIndex < loopEnd, 'cached result takes priority over failure history');
+    assert.ok(cooledIndex > cacheIndex && cooledIndex < loopEnd, 'cached result takes priority over cooled-host skip');
+});
+
+test('image and video failure states on the same element do not clear each other', () => {
+    const { context } = loadHarness();
+    const {
+        getImageSourceIdentity,
+        recordImageAnalysisFailure,
+        getImageAnalysisRetryDecision,
+        clearImageAnalysisFailure,
+    } = context.__img;
+    const element = makeImg({ src: 'https://cdn.example.test/thumb.jpg' });
+    const imageIdentity = getImageSourceIdentity(element);
+    const videoIdentity = 'video:hashed-key';
+    recordImageAnalysisFailure(element, imageIdentity, Date.now(), { targetKey: '' });
+    recordImageAnalysisFailure(element, videoIdentity, Date.now(), { targetKey: '' });
+    assert.equal(getImageAnalysisRetryDecision(element, imageIdentity, Date.now() + 1, '').suppressed, true);
+    assert.equal(getImageAnalysisRetryDecision(element, videoIdentity, Date.now() + 1, '').suppressed, true);
+    clearImageAnalysisFailure(element, videoIdentity, '');
+    assert.equal(getImageAnalysisRetryDecision(element, videoIdentity, Date.now() + 1, '').suppressed, false);
+    assert.equal(getImageAnalysisRetryDecision(element, imageIdentity, Date.now() + 1, '').suppressed, true,
+        'clearing video state leaves the image state intact');
+});
+
+test('background generation meta invalidates stale persisted host cooldown on reload', async () => {
+    const storage = createExtensionStorage();
+    const now = Date.now();
+    const harness = loadHarness({ storage });
+    const img = makeImg({ src: 'https://cdn.example.test/meta.jpg' });
+    const identity = harness.context.__img.getImageSourceIdentity(img);
+    const persisted = JSON.stringify([[identity, {
+        state: 'failed',
+        updatedAt: now,
+        targetKey: '',
+        failures: 0,
+        transientFailures: 0,
+        permanent: false,
+        hostCooldownUntil: now + 60_000,
+        hostCooldownOrigin: 'https://cdn.example.test',
+        hostCooldownGeneration: 0,
+        hostCooldownEpoch: 0,
+    }]]);
+    storage.data.set(STATE_STORAGE_KEY, persisted);
+    storage.data.set(HOST_META_STORAGE_KEY, JSON.stringify({
+        epoch: 1,
+        generations: [['https://cdn.example.test', 2]],
+    }));
+    await harness.context.__img.hydrateImageAnalysisPersistentStates();
+    const restored = harness.context.__img.getPersistedImageAnalysisState(identity);
+    assert.equal(restored.hostCooldownUntil, 0, 'meta generation from background invalidates stale copy');
+    assert.equal(harness.context.__img.getImageAnalysisRetryDecision(img, identity, now + 1).suppressed, false);
+
+    const storage2 = createExtensionStorage();
+    storage2.data.set(STATE_STORAGE_KEY, persisted);
+    storage2.data.set(HOST_META_STORAGE_KEY, JSON.stringify({
+        epoch: 0,
+        generations: [['https://cdn.example.test', 0]],
+    }));
+    const h2 = loadHarness({ storage: storage2 });
+    await h2.context.__img.hydrateImageAnalysisPersistentStates();
+    assert.equal(h2.context.__img.getPersistedImageAnalysisState(identity).hostCooldownUntil, now + 60_000,
+        'matching generation keeps the cooldown across reload');
+});
+
+test('host-specific clear notification keeps other host copies and ignores stale deferred responses', () => {
+    const { context } = loadHarness();
+    const {
+        getImageSourceIdentity,
+        recordImageAnalysisFailure,
+        getImageAnalysisFailureOptions,
+        handleHostCooldownClearedNotification,
+    } = context.__img;
+    const now = Date.now();
+    context.hostCooldownSyncEpoch = 2;
+    const hostA = makeImg({ src: 'https://a.example.test/1.jpg' });
+    const hostB = makeImg({ src: 'https://b.example.test/1.jpg' });
+    const idA = getImageSourceIdentity(hostA);
+    const idB = getImageSourceIdentity(hostB);
+    recordImageAnalysisFailure(hostA, idA, now, {
+        hostCooldownUntil: now + 60_000,
+        hostCooldownOrigin: 'https://a.example.test',
+        hostCooldownGeneration: 0,
+        hostCooldownEpoch: 2,
+        targetKey: '',
+    });
+    recordImageAnalysisFailure(hostB, idB, now, {
+        hostCooldownUntil: now + 60_000,
+        hostCooldownOrigin: 'https://b.example.test',
+        hostCooldownGeneration: 0,
+        hostCooldownEpoch: 2,
+        targetKey: '',
+    });
+    handleHostCooldownClearedNotification({
+        action: 'hostCooldownCleared',
+        host: 'https://a.example.test',
+        generation: 1,
+        epoch: 2,
+    });
+    assert.equal(context.imageAnalysisPersistentStates.has(idA) ? context.imageAnalysisPersistentStates.get(idA).hostCooldownUntil : 0, 0);
+    assert.equal(context.imageAnalysisPersistentStates.get(idB).hostCooldownUntil, now + 60_000,
+        'another host copy is not cleared by a host-specific notification');
+
+    const staleResponse = {
+        success: false,
+        analysisState: 'unresolved',
+        hostCooldown: true,
+        retryAfterMs: 60_000,
+        hostCooldownOrigin: 'https://a.example.test',
+        hostCooldownGeneration: 0,
+        hostCooldownEpoch: 2,
+    };
+    const options = getImageAnalysisFailureOptions(staleResponse, now);
+    assert.equal(options.skipRecording, true, 'a stale generation deferred response is not re-recorded');
+    assert.equal(options.hostCooldownUntil, 0);
 });

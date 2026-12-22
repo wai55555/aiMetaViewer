@@ -88,7 +88,10 @@ function loadHostHarness({ storage = createStorage(), now = 1_000_000 } = {}) {
             },
         },
         hostCooldownStates: new Map(),
+        hostCooldownGenerations: new Map(),
         hostCooldownSaveTimer: null,
+        hostCooldownSaveRetryTimer: null,
+        hostCooldownSaveRetryDelayMs: 1000,
         hostCooldownNeedsSave: false,
         hostCooldownEpoch: 0,
         hostCooldownProbeSequence: 0,
@@ -101,7 +104,11 @@ function loadHostHarness({ storage = createStorage(), now = 1_000_000 } = {}) {
         HOST_COOLDOWN_TTL_MS: HOST_TTL,
         HOST_COOLDOWN_MAX_ENTRIES: HOST_MAX_ENTRIES,
         HOST_COOLDOWN_STORAGE_KEY: HOST_KEY,
+        HOST_COOLDOWN_META_STORAGE_KEY: readProductionLiteral('HOST_COOLDOWN_META_STORAGE_KEY'),
         HOST_COOLDOWN_PROBE_WAIT_MS: readProductionLiteral('HOST_COOLDOWN_PROBE_WAIT_MS'),
+        HOST_COOLDOWN_PROBE_STALE_MS: readProductionLiteral('HOST_COOLDOWN_PROBE_STALE_MS'),
+        HOST_COOLDOWN_SAVE_RETRY_BASE_MS: readProductionLiteral('HOST_COOLDOWN_SAVE_RETRY_BASE_MS'),
+        HOST_COOLDOWN_SAVE_RETRY_MAX_MS: readProductionLiteral('HOST_COOLDOWN_SAVE_RETRY_MAX_MS'),
         HOST_COOLDOWN_RETRY_AFTER_MAX_MS: HOST_RETRY_AFTER_MAX,
         HOST_COOLDOWN_FUTURE_SKEW_MS: readProductionLiteral('HOST_COOLDOWN_FUTURE_SKEW_MS'),
     };
@@ -121,6 +128,7 @@ function loadHostHarness({ storage = createStorage(), now = 1_000_000 } = {}) {
         'acquireHostCooldownGate',
         'releaseHostCooldownProbe',
         'clearHostCooldownHost',
+        'isHostUnhealthyFailure',
         'recordHostCooldownResult',
         'clearHostCooldownStates',
         'inferSafeErrorType',
@@ -140,7 +148,7 @@ function loadHostHarness({ storage = createStorage(), now = 1_000_000 } = {}) {
 test('host cooldown specification values are fixed', () => {
     assert.equal(HOST_BASE, 30 * 1000);
     assert.equal(HOST_MAX, 10 * 60 * 1000);
-    assert.equal(HOST_TTL, 30 * 60 * 1000);
+    assert.equal(HOST_TTL, 60 * 60 * 1000);
     assert.equal(HOST_MAX_ENTRIES, 100);
     assert.equal(HOST_RETRY_AFTER_MAX, 30 * 60 * 1000);
     assert.equal(HOST_KEY, 'aiMetaViewerHostCooldownV1');
@@ -496,7 +504,7 @@ test('concurrent burst 403/429 responses advance the cooldown stage only once', 
 });
 
 test('redirect cooldown keys use the final origin and distinguish scheme/port', () => {
-    const { api, context } = loadHostHarness();
+    const { api, context, state } = loadHostHarness();
     const gate = api.acquireHostCooldownGate('https://initial.example.test/a.jpg');
     const result = api.recordHostCooldownResult(gate, {
         success: false,
@@ -504,15 +512,33 @@ test('redirect cooldown keys use the final origin and distinguish scheme/port', 
         diagnostics: { status: 429, retryable: true },
     });
     assert.equal(result.hostCooldown, true);
-    assert.equal(context.hostCooldownStates.has('https://initial.example.test'), false, 'initial host is not cooled');
+    assert.equal(context.hostCooldownStates.has('https://initial.example.test'), true, 'initial origin is cooled for the redirect path');
+    assert.equal(api.acquireHostCooldownGate('https://initial.example.test/retry.jpg').blocked, true,
+        'a retry through the initial origin is deferred by the cooled redirect path');
     assert.equal(api.acquireHostCooldownGate('https://final.example.test/b.jpg').blocked, true);
     assert.equal(api.acquireHostCooldownGate('https://final.example.test:8443/b.jpg').blocked, false, 'different port is distinct');
     assert.equal(api.acquireHostCooldownGate('http://final.example.test/b.jpg').blocked, false, 'different scheme is distinct');
+
+    state.now += HOST_BASE;
+    const probe = api.acquireHostCooldownGate('https://initial.example.test/retry.jpg');
+    assert.equal(probe.isProbe, true);
+    api.recordHostCooldownResult(probe, { success: true, metadata: {} });
+    assert.equal(api.acquireHostCooldownGate('https://initial.example.test/after.jpg').blocked, false,
+        'probe success clears the initial origin cooldown');
+    assert.equal(api.acquireHostCooldownGate('https://final.example.test/after.jpg').blocked, false,
+        'probe success clears the redirect target cooldown');
 });
 
-test('manual clear waits for and wins over an in-flight load; failed flush is retried', async () => {
+test('manual clear wins over a seeded in-flight load and failed flush retries automatically', async () => {
     let resolveLoad;
     const storage = createStorage();
+    const seededUntil = 1_000_000 + 120_000;
+    storage.data.set(HOST_KEY, JSON.stringify([['https://cdn.example.test', {
+        failures: 2,
+        cooldownUntil: seededUntil,
+        updatedAt: 1_000_000,
+        lastStatus: 429,
+    }]]));
     const originalGet = storage.get;
     storage.get = key => new Promise(resolve => { resolveLoad = () => resolve(originalGet(key)); });
     const harness = loadHostHarness({ storage });
@@ -522,7 +548,7 @@ test('manual clear waits for and wins over an in-flight load; failed flush is re
     const clearPromise = harness.api.clearHostCooldownStates();
     resolveLoad();
     await Promise.all([loadPromise, clearPromise]);
-    assert.equal(harness.context.hostCooldownStates.size, 0, 'clear is not rolled back by stale load');
+    assert.equal(harness.context.hostCooldownStates.size, 0, 'seeded state is not rolled back by stale load');
 
     const failStorage = createStorage();
     let failOnce = true;
@@ -536,8 +562,11 @@ test('manual clear waits for and wins over an in-flight load; failed flush is re
     h2.api.recordHostCooldownResult(gate, { success: false, diagnostics: { status: 429, retryable: true } });
     await h2.api.flushHostCooldownStates();
     assert.equal(h2.context.hostCooldownNeedsSave, true, 'failed save remains pending');
-    await h2.api.flushHostCooldownStates();
-    assert.equal(h2.context.hostCooldownNeedsSave, false, 'retry succeeds');
+    assert.ok(h2.state.timers.length > 0, 'a retry timer is scheduled after a failed save');
+    const retryTimer = h2.state.timers[h2.state.timers.length - 1];
+    await retryTimer.fn();
+    await new Promise(r => setTimeout(r, 0));
+    assert.equal(h2.context.hostCooldownNeedsSave, false, 'automatic retry succeeds');
     assert.equal(typeof failStorage.data.get(HOST_KEY), 'string');
 });
 
@@ -550,7 +579,11 @@ test('background cooldown notifications reach content scripts', async () => {
     api.recordHostCooldownResult(probe, { success: true, metadata: {} });
     await new Promise(r => setTimeout(r, 0));
     assert.ok(state.tabMessages.some(m => m.action === 'hostCooldownCleared'), 'clear broadcasts to tabs');
+    const clearedMessage = state.tabMessages.find(m => m.action === 'hostCooldownCleared');
+    assert.ok(Number.isFinite(clearedMessage.epoch) && Number.isFinite(clearedMessage.generation),
+        'clear notification carries background epoch and generation');
     assert.match(contentSource, /request\.action === 'hostCooldownCleared'/);
+    assert.match(contentSource, /handleHostCooldownClearedNotification\(request\)/);
 });
 
 test('background acquisition classification feeds content failure classification', () => {
@@ -571,6 +604,8 @@ test('background acquisition classification feeds content failure classification
         Math,
         Number,
         IMAGE_ANALYSIS_HOST_COOLDOWN_RETRY_AFTER_MAX_MS: HOST_RETRY_AFTER_MAX,
+        hostCooldownGenerations: new Map(),
+        hostCooldownSyncEpoch: 0,
         Date,
     });
     vm.runInContext(contentSlice, contentCtx, { filename: 'content-failure-options.js' });
@@ -578,6 +613,10 @@ test('background acquisition classification feeds content failure classification
     const cases = [
         ['404', api.createAcquisitionFailureResult({ name: 'ResponseStatusError', status: 404, message: 'HTTP 404' }), { permanent: true }],
         ['401', api.createAcquisitionFailureResult({ name: 'ResponseStatusError', status: 401, message: 'HTTP 401' }), { permanent: false, transient: false }],
+        ['400', api.createAcquisitionFailureResult({ name: 'ResponseStatusError', status: 400, message: 'HTTP 400' }), { permanent: true }],
+        ['408', api.createAcquisitionFailureResult({ name: 'ResponseStatusError', status: 408, message: 'HTTP 408' }), { transient: true }],
+        ['425', api.createAcquisitionFailureResult({ name: 'ResponseStatusError', status: 425, message: 'HTTP 425' }), { permanent: false, transient: false }],
+        ['410', api.createAcquisitionFailureResult({ name: 'ResponseStatusError', status: 410, message: 'HTTP 410' }), { permanent: true }],
         ['403', api.createAcquisitionFailureResult({ name: 'ResponseStatusError', status: 403, message: 'HTTP 403' }), { transient: true }],
         ['429', api.createAcquisitionFailureResult({ name: 'ResponseStatusError', status: 429, message: 'HTTP 429' }), { transient: true }],
         ['500', api.createAcquisitionFailureResult({ name: 'ResponseStatusError', status: 500, message: 'HTTP 500' }), { transient: true }],
@@ -633,7 +672,7 @@ test('video deferred responses use the shared host cooldown state', () => {
         getImageAnalysisRetryDecision: () => ({ suppressed: true }),
     });
     vm.runInContext(
-        [sliceUi('videoSourceKey'), sliceUi('getVideoAnalysisFailureIdentity'), sliceUi('isVideoAnalysisSuppressed'), sliceUi('applyVideoHostCooldown')].join('\n'),
+        [sliceUi('videoSourceKey'), sliceUi('hashVideoFailureIdentity'), sliceUi('getVideoAnalysisFailureIdentity'), sliceUi('isVideoAnalysisSuppressed'), sliceUi('applyVideoHostCooldown'), sliceUi('clearVideoAnalysisFailure')].join('\n'),
         context,
         { filename: 'ui-video-cooldown.js' },
     );
@@ -674,14 +713,18 @@ test('probePngInfo returns deferred without fetching while the host is cooling',
         pngInfoProbeCache: cache,
         PNG_INFO_PROBE_BYTES: 64,
         PNG_INFO_PROBE_TIMEOUT_MS: 8000,
+        PNG_INFO_PROBE_CACHE_LIMIT: 512,
+        PNG_INFO_PROBE_FAILURE_TTL_MS: 30 * 1000,
         NON_PNG_LOCAL_FILE: /\.png$/i,
+        HTTP_PARTIAL_CONTENT_STATUS: 206,
+        HOST_COOLDOWN_RETRY_AFTER_MAX_MS: HOST_RETRY_AFTER_MAX,
         acquireHostCooldownGate: () => ({ host: 'https://cdn.example.test', blocked: true, isProbe: false, retryAfterMs: 4321, status: 429 }),
         waitForHostCooldownInit: async () => {},
         recordHostCooldownResult: () => {},
         releaseHostCooldownProbe: () => {},
         fetch: async () => { fetchCalls += 1; return { ok: true, status: 200 }; },
     });
-    const names = ['pngInfoProbeCacheable', 'readPngInfoProbe', 'probePngInfo'];
+    const names = ['pngInfoProbeCacheable', 'rememberPngInfoProbe', 'readPngInfoProbe', 'probePngInfo'];
     vm.runInContext(
         [sliceFunction('parseRetryAfterMs'), ...names.map(sliceFunction)].join('\n')
         + '\nglobalThis.__probe = probePngInfo;',
@@ -772,4 +815,255 @@ test('cached success preserves cooldown state and TTL/backoff bounds behave', ()
     const afterTtl = api.acquireHostCooldownGate(`${host}/fresh.jpg`);
     assert.equal(afterTtl.blocked, false);
     assert.equal(context.hostCooldownStates.has(host), false, 'TTL expiry prunes stale state');
+});
+
+test('probe health classification treats network failures as unhealthy and non-host failures as healthy', () => {
+    const { api, state } = loadHostHarness();
+    const unhealthy = [
+        { success: false, status: 408, diagnostics: { status: 408, retryable: true } },
+        { success: false, status: 503, diagnostics: { status: 503, retryable: true } },
+        { success: false, errorType: 'timeout', diagnostics: { category: 'acquisition', errorType: 'timeout', retryable: true } },
+        { success: false, diagnostics: { category: 'acquisition', errorType: 'unknown', retryable: true } },
+        { success: false, timedOut: true, diagnostics: { errorType: 'timeout', retryable: true } },
+        { success: false, status: 429, diagnostics: { status: 429, retryable: true } },
+        { success: false, status: 403, diagnostics: { status: 403, retryable: true } },
+    ];
+    for (const result of unhealthy) {
+        assert.equal(api.isHostUnhealthyFailure(result), true, JSON.stringify(result));
+    }
+    const healthy = [
+        { success: false, status: 404, diagnostics: { status: 404, retryable: false } },
+        { success: false, status: 400, diagnostics: { status: 400, retryable: false } },
+        { success: false, status: 401, diagnostics: { status: 401, retryable: false } },
+        { success: false, error: 'init', diagnostics: { category: 'fatal-initialization', retryable: false } },
+        { success: false, error: 'limit', diagnostics: { category: 'resource-limit', retryable: false } },
+        { success: false, error: 'parser', diagnostics: { category: 'parser', retryable: false } },
+        { success: false, analysisState: 'cancelled', diagnostics: { category: 'cancelled', errorType: 'abort' } },
+    ];
+    for (const result of healthy) {
+        assert.equal(api.isHostUnhealthyFailure(result), false, JSON.stringify(result));
+    }
+    const host = 'https://cdn.example.test';
+    const first = api.acquireHostCooldownGate(`${host}/a.jpg`);
+    api.recordHostCooldownResult(first, { success: false, diagnostics: { status: 408, retryable: true } });
+    // 408 does not create host cooldown non-probe; it only marks unhealthy for probes.
+    assert.equal(api.acquireHostCooldownGate(`${host}/b.jpg`).blocked, false);
+    state.now += HOST_BASE;
+    const probeGate = api.acquireHostCooldownGate(`${host}/c.jpg`);
+    // A probe with PNG/動画 network exception (unknown errorType + retryable) extends cooldown.
+    const initial = api.acquireHostCooldownGate(`${host}/seed.jpg`);
+    api.recordHostCooldownResult(initial, { success: false, diagnostics: { status: 429, retryable: true } });
+    state.now += HOST_BASE;
+    const probe = api.acquireHostCooldownGate(`${host}/d.jpg`);
+    assert.equal(probe.isProbe, true);
+    const extended = api.recordHostCooldownResult(probe, {
+        success: false,
+        error: 'probe network failed',
+        diagnostics: { category: 'acquisition', errorType: 'unknown', retryable: true },
+    });
+    assert.equal(extended.hostCooldown, true, 'unknown network failure extends the probe cooldown');
+    void probeGate;
+});
+
+test('a non-probe completion does not clear an active probe marker', () => {
+    const { api, state, context } = loadHostHarness();
+    const host = 'https://cdn.example.test';
+    const early = api.acquireHostCooldownGate(`${host}/early.jpg`);
+    const seed = api.acquireHostCooldownGate(`${host}/seed.jpg`);
+    api.recordHostCooldownResult(seed, { success: false, diagnostics: { status: 429, retryable: true } });
+    state.now += HOST_BASE;
+    const probe = api.acquireHostCooldownGate(`${host}/probe.jpg`);
+    assert.equal(probe.isProbe, true);
+    const before = context.hostCooldownStates.get(host).probeId;
+    // Old normal request finishes successfully/aborts while the probe is active.
+    api.recordHostCooldownResult(early, { success: true, metadata: {} });
+    assert.equal(context.hostCooldownStates.get(host).probeId, before, 'non-probe success keeps probe owner');
+    assert.equal(context.hostCooldownStates.get(host).probeInFlight > 0, true);
+    const blocked = api.acquireHostCooldownGate(`${host}/second.jpg`);
+    assert.equal(blocked.blocked, true, 'second probe is still blocked');
+
+    const earlyAbort = api.acquireHostCooldownGate(`${host}/early2.jpg`); // would be blocked? use existing early gate
+    api.recordHostCooldownResult(early, { success: false, analysisState: 'cancelled', diagnostics: { category: 'cancelled', errorType: 'abort' } });
+    assert.equal(context.hostCooldownStates.get(host).probeId, before, 'non-probe abort keeps probe owner');
+    void earlyAbort;
+});
+
+test('probe ownership recovers after the stale timeout and long Retry-After uses single probe', () => {
+    const { api, state, context } = loadHostHarness();
+    const host = 'https://cdn.example.test';
+    const gate = api.acquireHostCooldownGate(`${host}/a.jpg`);
+    const longDelay = HOST_RETRY_AFTER_MAX;
+    api.recordHostCooldownResult(gate, {
+        success: false,
+        diagnostics: { status: 429, retryable: true, retryAfterMs: longDelay },
+    });
+    state.now += longDelay - 1;
+    assert.equal(api.acquireHostCooldownGate(`${host}/x.jpg`).blocked, true);
+    state.now += 1;
+    // TTL must not expire together with the 30-minute Retry-After.
+    const probe = api.acquireHostCooldownGate(`${host}/b.jpg`);
+    assert.equal(probe.blocked, false, 'cooldown expiry at max Retry-After still allows probe');
+    assert.equal(probe.isProbe, true, 'the first request after cooldown is a probe, not a normal burst');
+    const second = api.acquireHostCooldownGate(`${host}/c.jpg`);
+    assert.equal(second.blocked, true, 'other requests remain deferred during the probe');
+    // Stale owner recovery: after PROBE_STALE_MS a new probe is allowed and old result ignored.
+    state.now += readProductionLiteral('HOST_COOLDOWN_PROBE_STALE_MS') + 1;
+    const newProbe = api.acquireHostCooldownGate(`${host}/d.jpg`);
+    assert.equal(newProbe.isProbe, true, 'stale probe owner is recovered');
+    assert.notEqual(newProbe.probeId, probe.probeId);
+    const oldResult = api.recordHostCooldownResult(probe, { success: true, metadata: {} });
+    assert.equal(oldResult.success, true);
+    assert.equal(context.hostCooldownStates.has(host), true, 'old probe result does not clear the new probe cooldown state');
+    assert.equal(context.hostCooldownStates.get(host).probeId, newProbe.probeId);
+});
+
+test('prune removes idle hosts first and keeps active cooldown/probe entries', () => {
+    const { api, context } = loadHostHarness();
+    const now = 1_000_000;
+    context.hostCooldownStates.clear();
+    for (let index = 0; index < HOST_MAX_ENTRIES; index += 1) {
+        const isActive = index === 0;
+        context.hostCooldownStates.set(`https://h${index}.example.test`, {
+            failures: 1,
+            cooldownUntil: isActive ? now + 60_000 : now - 1,
+            updatedAt: now,
+            lastStatus: 429,
+            redirectHost: '',
+            probeInFlight: index === 1 ? now : 0,
+            probeId: index === 1 ? 1 : 0,
+        });
+    }
+    api.pruneHostCooldownStates(now);
+    assert.equal(context.hostCooldownStates.has('https://h0.example.test'), true, 'active cooldown is retained');
+    assert.equal(context.hostCooldownStates.has('https://h1.example.test'), true, 'active probe is retained');
+    assert.equal(context.hostCooldownStates.size <= HOST_MAX_ENTRIES, true);
+});
+
+test('clear generation blocks in-flight results from recreating cooldown', async () => {
+    const { api, state, context, storage } = loadHostHarness();
+    const host = 'https://cdn.example.test';
+    const gate = api.acquireHostCooldownGate(`${host}/inflight.jpg`);
+    await api.clearHostCooldownStates();
+    const result = api.recordHostCooldownResult(gate, {
+        success: false,
+        diagnostics: { status: 429, retryable: true },
+    });
+    assert.equal(result.hostCooldown, undefined, 'pre-clear request cannot recreate cooldown');
+    assert.equal(context.hostCooldownStates.has(host), false);
+    assert.equal(storage.data.has(HOST_KEY), true, 'clear persisted generation and empty state');
+
+    const gate2 = api.acquireHostCooldownGate(`${host}/after.jpg`);
+    api.recordHostCooldownResult(gate2, { success: false, diagnostics: { status: 429, retryable: true } });
+    assert.equal(api.acquireHostCooldownGate(`${host}/blocked.jpg`).blocked, true, 'post-clear failure records normally');
+    void state;
+});
+
+test('redirect error responseUrl reaches finalHost in acquisition classification', () => {
+    const { api } = loadHostHarness();
+    const error = api.createResponseStatusError({
+        status: 429,
+        url: 'https://final.example.test/image.jpg',
+        headers: { get: () => null },
+    }, 'HTTP 429');
+    assert.equal(error.responseUrl, 'https://final.example.test/image.jpg');
+    const result = api.createAcquisitionFailureResult(error);
+    assert.equal(result.finalHost, 'https://final.example.test');
+    assert.equal(result.diagnostics.status, 429);
+    assert.equal(result.diagnostics.retryable, true);
+});
+
+test('probePngInfo records 429 and network probe failures into host cooldown', async () => {
+    async function runProbe(fetchImpl, gateState) {
+        const cache = new Map();
+        const recorded = [];
+        const context = vm.createContext({
+            console,
+            Map,
+            URL,
+            AbortController,
+            setTimeout,
+            clearTimeout,
+            pngInfoProbeCache: cache,
+            PNG_INFO_PROBE_BYTES: 64,
+            PNG_INFO_PROBE_TIMEOUT_MS: 8000,
+            PNG_INFO_PROBE_CACHE_LIMIT: 512,
+            PNG_INFO_PROBE_FAILURE_TTL_MS: 30 * 1000,
+            NON_PNG_LOCAL_FILE: /\.png$/i,
+            HTTP_PARTIAL_CONTENT_STATUS: 206,
+            HOST_COOLDOWN_RETRY_AFTER_MAX_MS: HOST_RETRY_AFTER_MAX,
+            acquireHostCooldownGate: () => ({ host: 'https://cdn.example.test', blocked: false, isProbe: false, retryAfterMs: 0, ...gateState }),
+            waitForHostCooldownInit: async () => {},
+            recordHostCooldownResult: (gate, result) => {
+                recorded.push(result);
+                if (result && result.status === 429) {
+                    result.hostCooldown = true;
+                    result.retryAfterMs = 30000;
+                }
+                return result;
+            },
+            releaseHostCooldownProbe: () => {},
+            fetch: fetchImpl,
+        });
+        const names = ['pngInfoProbeCacheable', 'rememberPngInfoProbe', 'readPngInfoProbe', 'probePngInfo'];
+        vm.runInContext(
+            [sliceFunction('parseRetryAfterMs'), ...names.map(sliceFunction)].join('\n')
+            + '\nglobalThis.__probe = probePngInfo;',
+            context,
+            { filename: 'probe-cooldown.js' },
+        );
+        const result = await context.__probe('https://cdn.example.test/a.png');
+        return { result, recorded };
+    }
+    const denied = await runProbe(async () => ({ ok: false, status: 429, headers: { get: () => '2' } }), {});
+    assert.equal(denied.recorded.length, 1, '429 probe result is passed to host recorder');
+    assert.equal(denied.result.hostCooldown, true);
+    assert.equal(denied.result.retryAfterMs, 30000);
+
+    const network = await runProbe(async () => { throw new TypeError('Failed to fetch'); }, {});
+    assert.equal(network.recorded.length, 1, 'network probe exception is passed to host recorder');
+    assert.equal(network.recorded[0].success, false);
+    assert.equal(network.recorded[0].diagnostics.errorType, 'unknown');
+    assert.equal(network.recorded[0].diagnostics.retryable, true);
+});
+
+test('video failure identity is hashed and success clears video failure state', () => {
+    function sliceUi(name) {
+        const start = uiSource.indexOf(`function ${name}(`);
+        assert.ok(start > 0, `${name} exists in ui.js`);
+        let depth = 0;
+        for (let index = uiSource.indexOf('{', start); index < uiSource.length; index += 1) {
+            if (uiSource[index] === '{') depth += 1;
+            else if (uiSource[index] === '}') {
+                depth -= 1;
+                if (depth === 0) return uiSource.slice(start, index + 1);
+            }
+        }
+        throw new Error(`${name} unclosed`);
+    }
+    const cleared = [];
+    const context = vm.createContext({
+        URL,
+        Date,
+        String,
+        Object,
+        Array,
+        RegExp,
+        getSafeUrlId: value => `hash:${value.length}`,
+        clearImageAnalysisFailure: (element, identity, targetKey) => cleared.push({ element, identity, targetKey }),
+    });
+    vm.runInContext(
+        [sliceUi('videoSourceKey'), sliceUi('hashVideoFailureIdentity'), sliceUi('getVideoAnalysisFailureIdentity'), sliceUi('clearVideoAnalysisFailure')].join('\n'),
+        context,
+        { filename: 'video-identity.js' },
+    );
+    const longUrl = 'https://cdn.example.test/' + 'a'.repeat(300) + '.mp4';
+    const identity = context.getVideoAnalysisFailureIdentity(longUrl);
+    assert.match(identity, /^video:/);
+    assert.ok(identity.length < 80, 'long video URLs are hashed into a bounded identity');
+    const element = { tagName: 'VIDEO' };
+    context.clearVideoAnalysisFailure(element, longUrl);
+    assert.equal(cleared.length, 1);
+    assert.equal(cleared[0].identity, identity);
+    assert.match(uiSource, /analysis resolved'[\s\S]{0,1200}clearVideoAnalysisFailure\(element, url\)/);
+    assert.match(uiSource, /analysis empty'[\s\S]{0,400}clearVideoAnalysisFailure\(element, url\)/);
 });

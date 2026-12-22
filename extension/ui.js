@@ -4256,8 +4256,29 @@ function showVideoAnalyzingBadge(element) {
     }
 }
 
+function hashVideoFailureIdentity(value) {
+    const text = String(value || '');
+    if (typeof getSafeUrlId === 'function') {
+        return `${getSafeUrlId('v1:' + text)}${getSafeUrlId('v2:' + text)}`;
+    }
+    let hashA = 2166136261;
+    let hashB = 0x9e3779b9;
+    for (let index = 0; index < text.length; index += 1) {
+        const code = text.charCodeAt(index);
+        hashA = Math.imul(hashA ^ code, 16777619);
+        hashB = Math.imul(hashB ^ code, 2246822519);
+    }
+    return `${(hashA >>> 0).toString(16).padStart(8, '0')}${(hashB >>> 0).toString(16).padStart(8, '0')}`;
+}
+
 function getVideoAnalysisFailureIdentity(url) {
-    return 'video:' + videoSourceKey(url);
+    return 'video:' + hashVideoFailureIdentity(videoSourceKey(url));
+}
+
+function clearVideoAnalysisFailure(element, url) {
+    if (typeof clearImageAnalysisFailure === 'function') {
+        clearImageAnalysisFailure(element, getVideoAnalysisFailureIdentity(url), '');
+    }
 }
 
 function isVideoAnalysisSuppressed(element, url, now = Date.now()) {
@@ -4331,12 +4352,14 @@ async function runVideoAnalysis(element, url) {
                 if (applied.added === true) {
                     videoAnalyzedSources.set(element, videoSourceKey(url));
                 }
+                clearVideoAnalysisFailure(element, url);
                 return;
             }
             if (response?.analysisState === 'confirmed-empty' && response.success === true) {
                 // ファイルは存在する（メタデータが無いだけ）。別候補は試さない。
                 videoDebug('analysis empty', { attempt: candidateIndex + 1 });
                 videoAnalyzedSources.set(element, videoSourceKey(url));
+                clearVideoAnalysisFailure(element, url);
                 if (processedImages.get(element)?.badge?._mediaType === 'video') removeBadge(element);
                 return;
             }

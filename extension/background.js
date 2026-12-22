@@ -365,14 +365,21 @@ const isChrome = typeof chrome !== 'undefined' && !isFirefox;
 // 永続化した時刻で判定する。
 const HOST_COOLDOWN_BASE_MS = 30 * 1000;
 const HOST_COOLDOWN_MAX_MS = 10 * 60 * 1000;
-const HOST_COOLDOWN_TTL_MS = 30 * 60 * 1000;
+const HOST_COOLDOWN_TTL_MS = 60 * 60 * 1000;
 const HOST_COOLDOWN_MAX_ENTRIES = 100;
 const HOST_COOLDOWN_STORAGE_KEY = 'aiMetaViewerHostCooldownV1';
+const HOST_COOLDOWN_META_STORAGE_KEY = 'aiMetaViewerHostCooldownMetaV1';
 const HOST_COOLDOWN_PROBE_WAIT_MS = 2000;
+const HOST_COOLDOWN_PROBE_STALE_MS = 4 * 60 * 1000;
 const HOST_COOLDOWN_RETRY_AFTER_MAX_MS = 30 * 60 * 1000;
 const HOST_COOLDOWN_FUTURE_SKEW_MS = 60 * 1000;
+const HOST_COOLDOWN_SAVE_RETRY_BASE_MS = 1000;
+const HOST_COOLDOWN_SAVE_RETRY_MAX_MS = 30000;
 let hostCooldownStates = new Map();
+let hostCooldownGenerations = new Map();
 let hostCooldownSaveTimer = null;
+let hostCooldownSaveRetryTimer = null;
+let hostCooldownSaveRetryDelayMs = HOST_COOLDOWN_SAVE_RETRY_BASE_MS;
 let hostCooldownNeedsSave = false;
 let hostCooldownEpoch = 0;
 let hostCooldownProbeSequence = 0;
@@ -423,6 +430,9 @@ function createHostCooldownDeferredResult(hostGate) {
         analysisState: 'unresolved',
         hostCooldown: true,
         retryAfterMs: hostGate.retryAfterMs,
+        hostCooldownOrigin: hostGate.host,
+        hostCooldownGeneration: hostCooldownGenerations.get(hostGate.host) || 0,
+        hostCooldownEpoch: hostCooldownEpoch,
         diagnostics: {
             category: 'acquisition',
             phase: 'background',
@@ -433,14 +443,22 @@ function createHostCooldownDeferredResult(hostGate) {
     };
 }
 
-async function notifyTabsHostCooldownCleared(host) {
+async function notifyTabsHostCooldownCleared(host, options) {
+    const opts = options || {};
     try {
         if (!browserAPI?.tabs?.query || !browserAPI?.tabs?.sendMessage) return;
         const tabs = await browserAPI.tabs.query({});
+        const message = {
+            action: 'hostCooldownCleared',
+            host: host || '',
+            clearedAll: opts.clearedAll === true || !host,
+            epoch: Number.isFinite(opts.epoch) ? opts.epoch : hostCooldownEpoch,
+            ...(host ? { generation: hostCooldownGenerations.get(host) || 0 } : {}),
+        };
         for (const tab of tabs || []) {
             if (!tab || tab.id == null) continue;
             try {
-                await browserAPI.tabs.sendMessage(tab.id, { action: 'hostCooldownCleared', host: host || '' });
+                await browserAPI.tabs.sendMessage(tab.id, message);
             } catch (_) { /* content script の無いタブは無視 */ }
         }
     } catch (_) { /* 通知失敗は解析を止めない */ }
@@ -452,10 +470,12 @@ function pruneHostCooldownStates(now = Date.now()) {
             hostCooldownStates.delete(host);
         }
     }
-    while (hostCooldownStates.size > HOST_COOLDOWN_MAX_ENTRIES) {
-        const oldest = hostCooldownStates.keys().next().value;
-        if (oldest === undefined) break;
-        hostCooldownStates.delete(oldest);
+    if (hostCooldownStates.size <= HOST_COOLDOWN_MAX_ENTRIES) return;
+    // 冷却中・プローブ中のホストは優先して残し、待機中/期限切れの古い順から捨てる。
+    for (const [host, state] of Array.from(hostCooldownStates.entries())) {
+        if (hostCooldownStates.size <= HOST_COOLDOWN_MAX_ENTRIES) break;
+        const active = state && (state.probeInFlight || (Number.isFinite(state.cooldownUntil) && state.cooldownUntil > now));
+        if (!active) hostCooldownStates.delete(host);
     }
 }
 
@@ -464,17 +484,35 @@ async function flushHostCooldownStates() {
         clearTimeout(hostCooldownSaveTimer);
         hostCooldownSaveTimer = null;
     }
+    if (hostCooldownSaveRetryTimer !== null) {
+        clearTimeout(hostCooldownSaveRetryTimer);
+        hostCooldownSaveRetryTimer = null;
+    }
     if (!hostCooldownNeedsSave) return;
     hostCooldownNeedsSave = false;
     try {
         if (!browserAPI?.storage?.local) return;
         pruneHostCooldownStates();
+        const meta = JSON.stringify({
+            epoch: hostCooldownEpoch,
+            generations: Array.from(hostCooldownGenerations.entries()),
+        });
         await browserAPI.storage.local.set({
             [HOST_COOLDOWN_STORAGE_KEY]: JSON.stringify(Array.from(hostCooldownStates.entries())),
+            [HOST_COOLDOWN_META_STORAGE_KEY]: meta,
         });
+        hostCooldownSaveRetryDelayMs = HOST_COOLDOWN_SAVE_RETRY_BASE_MS;
     } catch (_) {
-        // 保存失敗分は次の変更・flush 時に再保存する。
+        // 保存失敗分は次の変更・flush、または自動再試行で再保存する。
         hostCooldownNeedsSave = true;
+        if (hostCooldownSaveRetryTimer === null) {
+            const delay = hostCooldownSaveRetryDelayMs;
+            hostCooldownSaveRetryDelayMs = Math.min(delay * 2, HOST_COOLDOWN_SAVE_RETRY_MAX_MS);
+            hostCooldownSaveRetryTimer = setTimeout(() => {
+                hostCooldownSaveRetryTimer = null;
+                Promise.resolve(flushHostCooldownStates()).catch(() => {});
+            }, delay);
+        }
     }
 }
 
@@ -492,8 +530,26 @@ async function loadHostCooldownStates() {
     try {
         if (!browserAPI?.storage?.local) return;
         const stored = await browserAPI.storage.local.get(HOST_COOLDOWN_STORAGE_KEY);
+        const metaStored = await browserAPI.storage.local.get(HOST_COOLDOWN_META_STORAGE_KEY);
         // 読み込み中に手動クリアが走った場合は、古い内容で巻き戻さない。
         if (loadEpoch !== hostCooldownEpoch) return;
+        const metaRaw = metaStored ? metaStored[HOST_COOLDOWN_META_STORAGE_KEY] : undefined;
+        if (typeof metaRaw === 'string' && metaRaw) {
+            const meta = JSON.parse(metaRaw);
+            if (meta && typeof meta === 'object') {
+                if (Number.isFinite(meta.epoch) && meta.epoch >= 0) hostCooldownEpoch = Math.max(hostCooldownEpoch, Math.floor(meta.epoch));
+                if (Array.isArray(meta.generations)) {
+                    const generations = new Map();
+                    for (const entry of meta.generations) {
+                        if (!Array.isArray(entry) || entry.length !== 2) continue;
+                        const [host, gen] = entry;
+                        if (typeof host !== 'string' || !host || !Number.isFinite(gen) || gen < 0) continue;
+                        generations.set(host, Math.floor(gen));
+                    }
+                    hostCooldownGenerations = generations;
+                }
+            }
+        }
         const raw = stored ? stored[HOST_COOLDOWN_STORAGE_KEY] : undefined;
         if (typeof raw !== 'string' || !raw) return;
         const parsed = JSON.parse(raw);
@@ -515,6 +571,7 @@ async function loadHostCooldownStates() {
                 cooldownUntil,
                 updatedAt,
                 lastStatus: Number.isInteger(value.lastStatus) ? value.lastStatus : undefined,
+                redirectHost: typeof value.redirectHost === 'string' ? value.redirectHost : '',
                 probeInFlight: 0,
                 probeId: 0,
             });
@@ -535,17 +592,27 @@ function acquireHostCooldownGate(imageUrl, options) {
     const reserveProbe = opts.reserveProbe !== false;
     const host = getHostnameForCooldown(imageUrl);
     const now = Date.now();
+    const hostGeneration = host ? (hostCooldownGenerations.get(host) || 0) : 0;
     if (!host) {
-        return { host: '', blocked: false, isProbe: false, retryAfterMs: 0, startedAt: now, probeId: 0 };
+        return {
+            host: '', blocked: false, isProbe: false, retryAfterMs: 0,
+            startedAt: now, probeId: 0, epoch: hostCooldownEpoch, hostGeneration: 0,
+        };
     }
     const state = hostCooldownStates.get(host);
     if (!state) {
-        return { host, blocked: false, isProbe: false, retryAfterMs: 0, startedAt: now, probeId: 0 };
+        return {
+            host, blocked: false, isProbe: false, retryAfterMs: 0,
+            startedAt: now, probeId: 0, epoch: hostCooldownEpoch, hostGeneration,
+        };
     }
     if (!Number.isFinite(state.updatedAt) || now - state.updatedAt >= HOST_COOLDOWN_TTL_MS) {
         hostCooldownStates.delete(host);
         scheduleHostCooldownSave();
-        return { host, blocked: false, isProbe: false, retryAfterMs: 0, startedAt: now, probeId: 0 };
+        return {
+            host, blocked: false, isProbe: false, retryAfterMs: 0,
+            startedAt: now, probeId: 0, epoch: hostCooldownEpoch, hostGeneration,
+        };
     }
     if (state.cooldownUntil > now) {
         return {
@@ -556,9 +623,12 @@ function acquireHostCooldownGate(imageUrl, options) {
             status: state.lastStatus,
             startedAt: now,
             probeId: 0,
+            epoch: hostCooldownEpoch,
+            hostGeneration,
         };
     }
-    if (state.probeInFlight) {
+    if (state.probeInFlight &&
+        now - state.probeInFlight < HOST_COOLDOWN_PROBE_STALE_MS) {
         return {
             host,
             blocked: true,
@@ -567,6 +637,8 @@ function acquireHostCooldownGate(imageUrl, options) {
             status: state.lastStatus,
             startedAt: now,
             probeId: 0,
+            epoch: hostCooldownEpoch,
+            hostGeneration,
         };
     }
     if (!reserveProbe) {
@@ -578,6 +650,8 @@ function acquireHostCooldownGate(imageUrl, options) {
             status: state.lastStatus,
             startedAt: now,
             probeId: 0,
+            epoch: hostCooldownEpoch,
+            hostGeneration,
         };
     }
     hostCooldownProbeSequence += 1;
@@ -591,6 +665,8 @@ function acquireHostCooldownGate(imageUrl, options) {
         status: state.lastStatus,
         startedAt: now,
         probeId: state.probeId,
+        epoch: hostCooldownEpoch,
+        hostGeneration,
     };
 }
 
@@ -598,35 +674,73 @@ function releaseHostCooldownProbe(hostGate) {
     if (!hostGate || !hostGate.host || !hostGate.isProbe) return;
     const state = hostCooldownStates.get(hostGate.host);
     if (!state) return;
-    if (!hostGate.probeId || state.probeId === hostGate.probeId) {
+    if (hostGate.probeId && state.probeId === hostGate.probeId) {
         state.probeInFlight = 0;
         state.probeId = 0;
     }
 }
 
-function clearHostCooldownHost(host) {
+function isHostUnhealthyFailure(result) {
+    if (!result || typeof result !== 'object') return false;
+    const rawDiagnostics = Array.isArray(result.diagnostics) ? result.diagnostics[0] : result.diagnostics;
+    const diag = rawDiagnostics && typeof rawDiagnostics === 'object' ? rawDiagnostics : {};
+    const status = Number.isInteger(result.status)
+        ? result.status
+        : (Number.isInteger(diag.status) ? diag.status : undefined);
+    if (status === 403 || status === 408 || status === 429) return true;
+    if (Number.isInteger(status)) return status >= 500 && status <= 599;
+    if (diag.retryable === false || result.retryable === false) return false;
+    const category = typeof diag.category === 'string' ? diag.category : '';
+    const nonHostCategories = [
+        'parser', 'resource-limit', 'scanner-failure', 'representation-mismatch',
+        'file-access', 'fatal-initialization', 'storage', 'settings', 'cancelled',
+    ];
+    if (nonHostCategories.includes(category)) return false;
+    if (result.timedOut === true) return true;
+    const errorType = typeof diag.errorType === 'string' ? diag.errorType : '';
+    if (errorType === 'timeout' || errorType === 'network' || errorType === 'abort') {
+        return errorType !== 'abort';
+    }
+    if (typeof result.error === 'string' && result.error) return true;
+    return diag.retryable === true;
+}
+
+function clearHostCooldownHost(host, options) {
+    const opts = options || {};
     if (!host) return false;
-    if (!hostCooldownStates.delete(host)) return false;
+    const previousState = hostCooldownStates.get(host);
+    hostCooldownStates.delete(host);
+    hostCooldownGenerations.set(host, (hostCooldownGenerations.get(host) || 0) + 1);
     scheduleHostCooldownSave();
-    void notifyTabsHostCooldownCleared(host);
+    if (opts.notify !== false) {
+        void notifyTabsHostCooldownCleared(host, { epoch: hostCooldownEpoch });
+    }
+    const redirectHost = previousState && typeof previousState.redirectHost === 'string'
+        ? previousState.redirectHost : '';
+    if (redirectHost && redirectHost !== host && hostCooldownStates.has(redirectHost)) {
+        // A -> B のリダイレクトで付けた冷却も、A 側の解除に合わせて消す。
+        clearHostCooldownHost(redirectHost, opts);
+    }
     return true;
 }
 
 function recordHostCooldownResult(hostGate, result) {
     if (!hostGate || !hostGate.host || !result || typeof result !== 'object') return result;
     const now = Date.now();
-    const host = (typeof result.finalHost === 'string' && result.finalHost)
+    // 手動クリア（clear-all epoch / host generation）より前に始まった要求の
+    // 遅延結果で冷却を作り直さない。
+    if (Number.isFinite(hostGate.epoch) && hostGate.epoch !== hostCooldownEpoch) {
+        return result;
+    }
+    const currentGateGeneration = hostCooldownGenerations.get(hostGate.host) || 0;
+    if (Number.isFinite(hostGate.hostGeneration) && hostGate.hostGeneration < currentGateGeneration) {
+        return result;
+    }
+    const finalHost = (typeof result.finalHost === 'string' && result.finalHost)
         ? result.finalHost
         : hostGate.host;
-    if (host !== hostGate.host) {
-        // リダイレクト先へ冷却を付けるとき、元ホストのプローブ印は解放する。
-        const originalState = hostCooldownStates.get(hostGate.host);
-        if (originalState && hostGate.isProbe &&
-            (!hostGate.probeId || originalState.probeId === hostGate.probeId)) {
-            originalState.probeInFlight = 0;
-            originalState.probeId = 0;
-        }
-    }
+    const host = finalHost;
+    const primaryHost = hostGate.host;
     const diagnostics = Array.isArray(result.diagnostics) ? result.diagnostics[0] : result.diagnostics;
     const diag = diagnostics && typeof diagnostics === 'object' ? diagnostics : {};
     const status = Number.isInteger(result.status)
@@ -636,25 +750,30 @@ function recordHostCooldownResult(hostGate, result) {
         result.analysisState === 'resolved' ||
         result.analysisState === 'confirmed-empty';
     let state = hostCooldownStates.get(host) || null;
-    if (hostGate.isProbe && state && state.probeInFlight &&
-        state.probeId && hostGate.probeId && state.probeId !== hostGate.probeId) {
+    const isOwnProbe = hostGate.isProbe && hostGate.probeId &&
+        hostCooldownStates.get(primaryHost) &&
+        hostCooldownStates.get(primaryHost).probeId === hostGate.probeId;
+    if (hostGate.isProbe && hostCooldownStates.get(primaryHost) &&
+        hostCooldownStates.get(primaryHost).probeId &&
+        hostGate.probeId &&
+        hostCooldownStates.get(primaryHost).probeId !== hostGate.probeId) {
         // 古いプローブの遅延結果は、新しいプローブの印を消さない。
         return result;
     }
     if (success) {
         if (result.cached === true) {
             // キャッシュ由来の成功では冷却状態を解除しない。
-            if (state && hostGate.isProbe && (!hostGate.probeId || state.probeId === hostGate.probeId)) {
-                state.probeInFlight = 0;
-                state.probeId = 0;
+            const primaryState = hostCooldownStates.get(primaryHost);
+            if (isOwnProbe && primaryState) {
+                primaryState.probeInFlight = 0;
+                primaryState.probeId = 0;
             }
             return result;
         }
-        if (hostGate.isProbe || !state || !state.cooldownUntil || state.cooldownUntil <= now) {
-            clearHostCooldownHost(host);
-        } else if (state.probeInFlight && (!hostGate.probeId || state.probeId === hostGate.probeId)) {
-            state.probeInFlight = 0;
-            state.probeId = 0;
+        // 冷却を解除できるのは、所有者が一致するプローブの成功だけ。
+        if (isOwnProbe) {
+            clearHostCooldownHost(primaryHost);
+            if (host !== primaryHost) clearHostCooldownHost(host);
         }
         return result;
     }
@@ -663,9 +782,10 @@ function recordHostCooldownResult(hostGate, result) {
         diag.category === 'cancelled' ||
         diag.errorType === 'abort';
     if (aborted) {
-        if (state && state.probeInFlight && (!hostGate.probeId || state.probeId === hostGate.probeId)) {
-            state.probeInFlight = 0;
-            state.probeId = 0;
+        const primaryState = hostCooldownStates.get(primaryHost);
+        if (isOwnProbe && primaryState) {
+            primaryState.probeInFlight = 0;
+            primaryState.probeId = 0;
         }
         return result;
     }
@@ -675,51 +795,60 @@ function recordHostCooldownResult(hostGate, result) {
         if (state.cooldownUntil > now) {
             result.hostCooldown = true;
             result.retryAfterMs = state.cooldownUntil - now;
+            result.hostCooldownOrigin = host;
+            result.hostCooldownGeneration = hostCooldownGenerations.get(host) || 0;
+            result.hostCooldownEpoch = hostCooldownEpoch;
         }
         return result;
     }
-    const networkOrTimeout = diag.errorType === 'timeout' ||
-        diag.errorType === 'network' ||
-        result.timedOut === true ||
-        (!Number.isInteger(status) && result.error);
-    const hostUnhealthy = statusBlocking || (Number.isInteger(status) && status >= 500) || networkOrTimeout;
+    const hostUnhealthy = isHostUnhealthyFailure(result);
     if (hostGate.isProbe && !hostUnhealthy) {
-        // プローブが 4xx（404等）や恒久失敗を返したならホスト自体は応答している。
-        clearHostCooldownHost(host);
+        // プローブが 4xx（404等）やホスト無関係な恒久失敗を返したならホストは応答している。
+        if (isOwnProbe) {
+            clearHostCooldownHost(primaryHost);
+            if (host !== primaryHost) clearHostCooldownHost(host);
+        }
         return result;
     }
     if (hostGate.isProbe || statusBlocking) {
-        if (!state) {
-            state = {
-                failures: 0,
-                cooldownUntil: 0,
-                updatedAt: now,
-                lastStatus: undefined,
-                probeInFlight: 0,
-                probeId: 0,
-            };
-        }
-        state.failures = Math.min(Math.max(1, (state.failures || 0) + 1), 8);
+        const primaryState = hostCooldownStates.get(primaryHost) || null;
+        let failures = primaryState && Number.isFinite(primaryState.failures) ? primaryState.failures : 0;
+        if (hostGate.isProbe) failures += 1;
+        else if (state && state.updatedAt >= (hostGate.startedAt || 0)) {
+            // burst guard already returned above
+        } else failures += 1;
+        failures = Math.min(Math.max(1, failures), 8);
         const supplied = Number.isFinite(result.retryAfterMs)
             ? result.retryAfterMs
             : (Number.isFinite(diag.retryAfterMs) ? diag.retryAfterMs : 0);
         const computed = Math.min(
-            HOST_COOLDOWN_BASE_MS * Math.pow(2, state.failures - 1),
+            HOST_COOLDOWN_BASE_MS * Math.pow(2, failures - 1),
             HOST_COOLDOWN_MAX_MS,
         );
         const delay = supplied > 0
             ? Math.min(Math.max(supplied, 1000), HOST_COOLDOWN_RETRY_AFTER_MAX_MS)
             : computed;
-        state.cooldownUntil = now + delay;
-        state.updatedAt = now;
-        state.lastStatus = status;
-        state.probeInFlight = 0;
-        state.probeId = 0;
-        hostCooldownStates.set(host, state);
+        const cooldownUntil = now + delay;
+        const updatedState = {
+            failures,
+            cooldownUntil,
+            updatedAt: now,
+            lastStatus: status,
+            redirectHost: host !== primaryHost ? host : (primaryState?.redirectHost || ''),
+            probeInFlight: 0,
+            probeId: 0,
+        };
+        hostCooldownStates.set(primaryHost, updatedState);
+        if (host !== primaryHost) {
+            hostCooldownStates.set(host, { ...updatedState, redirectHost: '' });
+        }
         pruneHostCooldownStates(now);
         scheduleHostCooldownSave();
         result.hostCooldown = true;
         result.retryAfterMs = delay;
+        result.hostCooldownOrigin = primaryHost;
+        result.hostCooldownGeneration = hostCooldownGenerations.get(primaryHost) || 0;
+        result.hostCooldownEpoch = hostCooldownEpoch;
         if (!Array.isArray(result.diagnostics)) {
             result.diagnostics = {
                 ...(result.diagnostics && typeof result.diagnostics === 'object' ? result.diagnostics : {}),
@@ -731,12 +860,19 @@ function recordHostCooldownResult(hostGate, result) {
         }
         return result;
     }
-    if (state && state.cooldownUntil > now) {
+    const fallbackState = state && state.cooldownUntil > now ? state : null;
+    if (fallbackState) {
         result.hostCooldown = true;
-        result.retryAfterMs = state.cooldownUntil - now;
-    } else if (state && state.probeInFlight && (!hostGate.probeId || state.probeId === hostGate.probeId)) {
-        state.probeInFlight = 0;
-        state.probeId = 0;
+        result.retryAfterMs = fallbackState.cooldownUntil - now;
+        result.hostCooldownOrigin = host;
+        result.hostCooldownGeneration = hostCooldownGenerations.get(host) || 0;
+        result.hostCooldownEpoch = hostCooldownEpoch;
+    } else if (isOwnProbe) {
+        const primaryState = hostCooldownStates.get(primaryHost);
+        if (primaryState) {
+            primaryState.probeInFlight = 0;
+            primaryState.probeId = 0;
+        }
     }
     return result;
 }
@@ -745,7 +881,7 @@ async function clearHostCooldownStates() {
     hostCooldownEpoch += 1;
     hostCooldownStates = new Map();
     hostCooldownNeedsSave = true;
-    void notifyTabsHostCooldownCleared('');
+    void notifyTabsHostCooldownCleared('', { clearedAll: true, epoch: hostCooldownEpoch });
     await flushHostCooldownStates();
 }
 
