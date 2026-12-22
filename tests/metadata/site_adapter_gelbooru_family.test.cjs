@@ -92,6 +92,58 @@ test('a listing thumbnail resolves to the original on the same image host', () =
     ]);
 });
 
+test('video posts resolve from list posters and video elements', () => {
+    const adapter = findAdapter('gelbooru.com');
+    assert.ok(adapter);
+    assert.equal(typeof adapter.videoCandidates, 'function');
+    assert.equal(typeof adapter.videoOriginal, 'function');
+    const posterSrc = `https://img4.gelbooru.com/thumbnails/08/8d/thumbnail_${MD5}.jpg`;
+    const poster = {
+        tagName: 'IMG',
+        currentSrc: posterSrc,
+        src: posterSrc,
+        title: `1girl animated video sound score:1 rating:general`,
+        getAttribute: name => (name === 'title' ? poster.title : null),
+        closest: () => null,
+        querySelectorAll: () => [],
+    };
+    assert.deepEqual([...adapter.videoCandidates(poster)], [
+        `https://img4.gelbooru.com/images/08/8d/${MD5}.mp4`,
+        `https://img4.gelbooru.com/images/08/8d/${MD5}.webm`,
+    ]);
+    assert.equal(adapter.videoOriginal(poster), `https://img4.gelbooru.com/images/08/8d/${MD5}.mp4`);
+    assert.equal(adapter.resolve(poster), null, 'video posters stay out of the image path');
+
+    const imagePoster = {
+        tagName: 'IMG',
+        currentSrc: posterSrc,
+        src: posterSrc,
+        title: '1girl animated score:1 rating:general',
+        getAttribute: name => (name === 'title' ? imagePoster.title : null),
+        closest: () => null,
+        querySelectorAll: () => [],
+    };
+    assert.deepEqual([...adapter.videoCandidates(imagePoster)], []);
+    assert.ok(Array.isArray(adapter.resolve(imagePoster)), 'animated image posts still resolve as images');
+
+    const sourceStub = src => ({ getAttribute: name => (name === 'src' ? src : null), src });
+    const video = {
+        tagName: 'VIDEO',
+        currentSrc: '',
+        src: '',
+        getAttribute: () => null,
+        querySelectorAll: selector => (selector === 'source[src]'
+            ? [sourceStub(`https://img4.gelbooru.com/images/08/8d/${MD5}.mp4`),
+                sourceStub(`https://img4.gelbooru.com/images/08/8d/${MD5}.webm`)]
+            : []),
+    };
+    assert.deepEqual([...adapter.videoCandidates(video)], [
+        `https://img4.gelbooru.com/images/08/8d/${MD5}.mp4`,
+        `https://img4.gelbooru.com/images/08/8d/${MD5}.webm`,
+    ]);
+    assert.equal(adapter.videoOriginal(video), `https://img4.gelbooru.com/images/08/8d/${MD5}.mp4`);
+});
+
 test('the sample path keeps the single-level directory of Safebooru', () => {
     const adapter = findAdapter('safebooru.org');
     const candidates = adapter.resolve(imageStub(

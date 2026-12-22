@@ -218,6 +218,29 @@ test('video posts on post pages use the container file-url', () => {
     assert.equal(adapter.resolve(image), png);
 });
 
+test('short-id thumbnails without directory prefixes resolve to original candidates', () => {
+    const adapter = findAdapter(loadAdapters('aibooru.online'));
+    assert.ok(adapter);
+    const thumb = 'https://cdn.aibooru.download/180x180/0vkbcHRLYsj8.jpg';
+    const videoPost = imageStub({ src: thumb, tags: '1girl animated video solo' });
+    assert.deepEqual([...adapter.videoCandidates(videoPost)], [
+        'https://cdn.aibooru.download/original/0vkbcHRLYsj8.mp4',
+        'https://cdn.aibooru.download/original/0vkbcHRLYsj8.webm',
+    ]);
+    assert.equal(adapter.videoOriginal(videoPost), 'https://cdn.aibooru.download/original/0vkbcHRLYsj8.mp4');
+    assert.equal(adapter.resolve(videoPost), null, 'video posts are not sent to the image path');
+
+    const imageThumb = 'https://cdn.aibooru.download/180x180/AQC8WCsUE2iF.jpg';
+    const imagePost = imageStub({ src: imageThumb, tags: '1girl highres solo' });
+    assert.deepEqual([...adapter.resolve(imagePost)], [
+        'https://cdn.aibooru.download/original/AQC8WCsUE2iF.jpg',
+        'https://cdn.aibooru.download/original/AQC8WCsUE2iF.png',
+        'https://cdn.aibooru.download/original/AQC8WCsUE2iF.webp',
+    ]);
+    const sample = imageStub({ src: 'https://cdn.aibooru.download/sample/AQC8WCsUE2iF.jpg' });
+    assert.equal(adapter.resolve(sample)[0], 'https://cdn.aibooru.download/original/AQC8WCsUE2iF.jpg');
+});
+
 test('content.js routes adapter-reported video originals into the video path', () => {
     assert.match(contentSource, /function getAdapterVideoOriginal\(element\)/);
     assert.match(contentSource, /return Boolean\(getVideoLinkedAnchor\(img\)\) \|\| Boolean\(getAdapterVideoOriginal\(img\)\);/);
