@@ -4102,6 +4102,9 @@ function refreshVideoElement(element, reobserve = false) {
     if (oldSource) {
         cancelVideoElement(element);
         videoAnalyzedSources.delete(element);
+        if (typeof clearImageAnalysisFailure === 'function') {
+            clearImageAnalysisFailure(element, getVideoAnalysisFailureIdentity(oldSource), '');
+        }
         const badge = processedImages.get(element)?.badge;
         if (badge?._mediaType === 'video' || element.tagName === 'IMG') removeBadge(element);
         processedImages.delete(element);
@@ -4135,6 +4138,7 @@ function enqueueVideoAnalysis(element) {
     const url = videoSelectedSources.get(element);
     // 署名は再発行で変わるので、解析済み判定は投稿の同一性（md5）で行う。
     if (!url || videoAnalyzedSources.get(element) === videoSourceKey(url) || !element.isConnected) return;
+    if (isVideoAnalysisSuppressed(element, url)) return;
     pendingVideoAnalyses.set(element, { url });
     drainVideoAnalyses();
 }
@@ -4252,18 +4256,47 @@ function showVideoAnalyzingBadge(element) {
     }
 }
 
+function getVideoAnalysisFailureIdentity(url) {
+    return 'video:' + videoSourceKey(url);
+}
+
+function isVideoAnalysisSuppressed(element, url, now = Date.now()) {
+    if (typeof getImageAnalysisRetryDecision !== 'function') return false;
+    return getImageAnalysisRetryDecision(element, getVideoAnalysisFailureIdentity(url), now, '').suppressed;
+}
+
+function applyVideoHostCooldown(element, url, response, now = Date.now()) {
+    if (!response || (response.hostCooldown !== true && response.deferred !== true)) return false;
+    if (typeof getImageAnalysisFailureOptions === 'function' && typeof recordImageAnalysisFailure === 'function') {
+        const options = getImageAnalysisFailureOptions(response, now);
+        if (options && options.hostCooldownUntil > 0) {
+            recordImageAnalysisFailure(element, getVideoAnalysisFailureIdentity(url), now, {
+                ...options,
+                targetKey: '',
+            });
+        }
+    }
+    return true;
+}
+
 async function runVideoAnalysis(element, url) {
     if (!isExtensionContextValid()) return;
+    if (isVideoAnalysisSuppressed(element, url)) return;
     const state = { url, cancelled: false };
     activeVideoAnalysisStates.set(element, state);
     runningVideoAnalyses.add(element);
     const candidates = videoAnalysisCandidates(element, url);
+    const cooledHostOrigins = new Set();
     videoDebug('analysis start', { tag: element.tagName, candidates: candidates.length });
     // 動画の取得は数秒かかることがある。何も出ないと反応が無いように見えるため、
     // 解析中は画像と同じ Analyzing を出す。
     const analyzingBadge = showVideoAnalyzingBadge(element);
     try {
         for (const [candidateIndex, candidate] of candidates.entries()) {
+            const candidateOrigin = (() => {
+                try { return new URL(candidate).origin.toLowerCase(); } catch (_) { return ''; }
+            })();
+            if (candidateOrigin && cooledHostOrigins.has(candidateOrigin)) continue;
             const response = await sendMessageToBrave({ action: 'fetchVideoMetadata', videoUrl: candidate });
             const currentSource = getVideoMetadataSource(element);
             const sourceSame = videoSourceKey(currentSource) === videoSourceKey(url);
@@ -4278,6 +4311,13 @@ async function runVideoAnalysis(element, url) {
                 return;
             }
 
+            if (applyVideoHostCooldown(element, url, response)) {
+                videoDebug('analysis deferred', {
+                    retryAfterMs: Number.isFinite(response?.retryAfterMs) ? response.retryAfterMs : 0,
+                });
+                if (candidateOrigin) cooledHostOrigins.add(candidateOrigin);
+                continue;
+            }
             const responseState = classifyMetadataResponse(response);
             if (responseState === 'resolved') {
                 videoDebug('analysis resolved', {

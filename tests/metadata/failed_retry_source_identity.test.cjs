@@ -62,6 +62,8 @@ const RETRY_TRANSIENT_BASE = readProductionLiteral('IMAGE_ANALYSIS_RETRY_TRANSIE
 const RETRY_TRANSIENT_LIMIT = readProductionLiteral('IMAGE_ANALYSIS_RETRY_TRANSIENT_LIMIT');
 const RETRY_TRANSIENT_RETENTION = readProductionLiteral('IMAGE_ANALYSIS_RETRY_TRANSIENT_RETENTION_MS');
 const RETRY_RETENTION = readProductionLiteral('IMAGE_ANALYSIS_RETRY_RETENTION_MS');
+const RETRY_PERMANENT_RETENTION = readProductionLiteral('IMAGE_ANALYSIS_RETRY_PERMANENT_RETENTION_MS');
+const HOST_RETRY_AFTER_MAX = readProductionLiteral('IMAGE_ANALYSIS_HOST_COOLDOWN_RETRY_AFTER_MAX_MS');
 const STATE_STORAGE_KEY = readProductionLiteral('IMAGE_ANALYSIS_STATE_STORAGE_KEY');
 const STATE_MAX_ENTRIES = readProductionLiteral('IMAGE_ANALYSIS_STATE_MAX_ENTRIES');
 const STATE_ENTRY_MAX_BYTES = readProductionLiteral('IMAGE_ANALYSIS_STATE_ENTRY_MAX_BYTES');
@@ -147,6 +149,9 @@ function loadHarness({ storage, baseURI = 'https://example.test/page/' } = {}) {
         IMAGE_ANALYSIS_RETRY_TRANSIENT_LIMIT: RETRY_TRANSIENT_LIMIT,
         IMAGE_ANALYSIS_RETRY_TRANSIENT_RETENTION_MS: RETRY_TRANSIENT_RETENTION,
         IMAGE_ANALYSIS_RETRY_RETENTION_MS: RETRY_RETENTION,
+        IMAGE_ANALYSIS_RETRY_PERMANENT_RETENTION_MS: RETRY_PERMANENT_RETENTION,
+        IMAGE_ANALYSIS_HOST_COOLDOWN_RETRY_AFTER_MAX_MS: HOST_RETRY_AFTER_MAX,
+        hostCooldownSyncEpoch: 0,
         IMAGE_ANALYSIS_STATE_STORAGE_KEY: STATE_STORAGE_KEY,
         IMAGE_ANALYSIS_STATE_MAX_ENTRIES: STATE_MAX_ENTRIES,
         IMAGE_ANALYSIS_STATE_ENTRY_MAX_BYTES: STATE_ENTRY_MAX_BYTES,
@@ -208,6 +213,8 @@ function loadHarness({ storage, baseURI = 'https://example.test/page/' } = {}) {
         'getImageSourceIdentity',
         'parseImageIdentity',
         'isSameImageIdentity',
+        'getCandidateOriginKey',
+        'isCooledCandidateUrl',
         'getImageAnalysisTargetKey',
         'getImageAnalysisStorageArea',
         'storageGetAsync',
@@ -313,6 +320,8 @@ test('production specification values are fixed', () => {
     assert.equal(RETRY_TRANSIENT_LIMIT, 3);
     assert.equal(RETRY_TRANSIENT_RETENTION, 2 * 60 * 1000);
     assert.equal(RETRY_RETENTION, 10 * 60 * 1000);
+    assert.equal(RETRY_PERMANENT_RETENTION, 6 * 60 * 60 * 1000);
+    assert.equal(HOST_RETRY_AFTER_MAX, 30 * 60 * 1000);
     assert.equal(STATE_MAX_ENTRIES, 500);
     assert.equal(STATE_ENTRY_MAX_BYTES, 512);
     assert.equal(STATE_TOTAL_MAX_BYTES, 48 * 1024);
@@ -515,6 +524,111 @@ test('failure counts persist across recreated elements and identity revisits', (
     const back = recordImageAnalysisFailure(roundTrip, identityA, t0 + 2);
     assert.equal(back.failures, 2, 'returning to an earlier identity keeps its count');
     assert.equal(getImageAnalysisRetryDecision(roundTrip, identityA, t0 + 3).suppressed, true);
+});
+
+test('unknown failures stay normal failures instead of permanent suppression', () => {
+    const { context } = loadHarness();
+    const {
+        getImageSourceIdentity,
+        getImageAnalysisFailureOptions,
+        recordImageAnalysisFailure,
+        getImageAnalysisRetryDecision,
+        getImageAnalysisPrecheck,
+    } = context.__img;
+    const now = Date.now();
+    for (const response of [
+        null,
+        { success: false, analysisState: 'unresolved', diagnostics: { category: 'response-contract', phase: 'content' } },
+        { success: false, analysisState: 'failure', diagnostics: { retryable: false, status: 401 } },
+        { success: false, analysisState: 'failure' },
+    ]) {
+        const options = getImageAnalysisFailureOptions(response, now);
+        assert.equal(options.permanent, false, 'unknown/unauthorised failures are not permanent');
+        assert.equal(options.transient, false);
+    }
+
+    const unknownImg = makeImg({ src: 'https://cdn.example.test/unknown.jpg' });
+    const unknownId = getImageSourceIdentity(unknownImg);
+    const options = getImageAnalysisFailureOptions({ success: false, analysisState: 'failure' }, now);
+    recordImageAnalysisFailure(unknownImg, unknownId, now, { ...options, targetKey: '' });
+    assert.equal(getImageAnalysisRetryDecision(unknownImg, unknownId, now + RETRY_BASE + 1).suppressed, false,
+        'unknown failure recovers after the normal backoff');
+    const precheck = getImageAnalysisPrecheck(makeImg({ src: 'https://cdn.example.test/unknown.jpg' }), unknownId, false, '');
+    assert.equal(precheck.reason, 'retry-suppressed', 'normal failure is not labelled permanent');
+
+    const resourceImg = makeImg({ src: 'https://cdn.example.test/resource.jpg' });
+    const resourceId = getImageSourceIdentity(resourceImg);
+    const resourceOptions = getImageAnalysisFailureOptions({
+        success: false,
+        diagnostics: { retryable: false, category: 'resource-limit' },
+    }, now);
+    assert.equal(resourceOptions.permanent, true, 'resource-limit is an evidenced permanent failure');
+});
+
+test('permanent deadline is fixed at record time and host cooldown cap matches specification', () => {
+    const { context } = loadHarness();
+    const {
+        getImageSourceIdentity,
+        recordImageAnalysisFailure,
+        getImageAnalysisRetryDecision,
+        parseLoadedImageAnalysisState,
+    } = context.__img;
+    const now = 1_000_000;
+    const img = makeImg({ src: 'https://cdn.example.test/permanent.jpg' });
+    const identity = getImageSourceIdentity(img);
+    recordImageAnalysisFailure(img, identity, now, { transient: true, targetKey: '' });
+    recordImageAnalysisFailure(img, identity, now + 1, { permanent: true, targetKey: '' });
+    // Transient expiry causes another evaluation/persist, but permanentUntil must not move.
+    assert.equal(getImageAnalysisRetryDecision(img, identity, now + 1 + RETRY_TRANSIENT_RETENTION + 1).suppressed, true);
+    const permanentUntil = now + 1 + RETRY_PERMANENT_RETENTION;
+    assert.equal(getImageAnalysisRetryDecision(img, identity, permanentUntil - 1).suppressed, true);
+    assert.equal(getImageAnalysisRetryDecision(img, identity, permanentUntil).suppressed, false);
+
+    const raw = JSON.stringify([['["img",["x"]]', {
+        state: 'failed',
+        updatedAt: now,
+        targetKey: '',
+        hostCooldownUntil: now + HOST_RETRY_AFTER_MAX + 120_000,
+        hostCooldownEpoch: 0,
+    }]]);
+    const parsed = parseLoadedImageAnalysisState(raw, now);
+    const value = parsed.get('["img",["x"]]');
+    assert.equal(value.hostCooldownUntil, 0, 'host cooldown beyond the 30-minute cap is rejected');
+});
+
+test('a background host-cooldown clear releases the local duplicated deadline', () => {
+    const { context, imageAnalyzedSources, processedImages } = loadHarness();
+    const {
+        getImageSourceIdentity,
+        recordImageAnalysisFailure,
+        getImageAnalysisPrecheck,
+        getImageAnalysisRetryDecision,
+    } = context.__img;
+    const now = Date.now();
+    const img = makeImg({ src: 'https://cdn.example.test/host-clear.jpg' });
+    const identity = getImageSourceIdentity(img);
+    recordImageAnalysisFailure(img, identity, now, { hostCooldownUntil: now + HOST_RETRY_AFTER_MAX });
+    assert.equal(getImageAnalysisRetryDecision(img, identity, now + 1000).suppressed, true);
+    assert.match(contentSource, /request\.action === 'hostCooldownCleared'/);
+    context.hostCooldownSyncEpoch += 1;
+    const decision = getImageAnalysisRetryDecision(img, identity, now + 1000);
+    assert.equal(decision.suppressed, false, 'the old host-cooldown epoch no longer suppresses');
+    const precheck = getImageAnalysisPrecheck(img, identity, false, '');
+    assert.equal(precheck.skip, false, 'the image can be re-analyzed after background clears cooldown');
+    void imageAnalyzedSources;
+    void processedImages;
+});
+
+test('cooled candidate hosts are skipped without blocking other hosts', () => {
+    const { context } = loadHarness();
+    const { getCandidateOriginKey, isCooledCandidateUrl } = context.__img;
+    const cooled = new Set(['https://cdn.example.test']);
+    assert.equal(getCandidateOriginKey('https://cdn.example.test/a.png'), 'https://cdn.example.test');
+    assert.equal(isCooledCandidateUrl('https://cdn.example.test/b.webp', cooled), true);
+    assert.equal(isCooledCandidateUrl('https://backup.example.test/b.webp', cooled), false,
+        'a different host candidate is still tried');
+    assert.equal(isCooledCandidateUrl('https://cdn.example.test:8443/b.webp', cooled), false,
+        'a different port is a different origin');
 });
 
 test('srcset candidate selection keeps identity while partial-overlap replacement changes it', () => {

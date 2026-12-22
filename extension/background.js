@@ -360,20 +360,22 @@ const browserAPI = (() => {
 const isFirefox = typeof browser !== 'undefined';
 const isChrome = typeof chrome !== 'undefined' && !isFirefox;
 // --- 配信ホスト単位のクールダウン（429/403 等のブロック・レート制限対策） ---
-// 画像単位ではなくホスト単位で冷却し、複数タブ・複数画像からの同時再試行を抑える。
-// MV3 の Service Worker は停止し得るため、タイマーではなく永続化した時刻で判定する。
+// 画像単位ではなくホスト（origin）単位で冷却し、複数タブ・複数画像からの
+// 同時再試行を抑える。MV3 の Service Worker は停止し得るため、タイマーではなく
+// 永続化した時刻で判定する。
 const HOST_COOLDOWN_BASE_MS = 30 * 1000;
 const HOST_COOLDOWN_MAX_MS = 10 * 60 * 1000;
 const HOST_COOLDOWN_TTL_MS = 30 * 60 * 1000;
 const HOST_COOLDOWN_MAX_ENTRIES = 100;
 const HOST_COOLDOWN_STORAGE_KEY = 'aiMetaViewerHostCooldownV1';
-const HOST_COOLDOWN_PROBE_STALE_MS = 30 * 1000;
 const HOST_COOLDOWN_PROBE_WAIT_MS = 2000;
 const HOST_COOLDOWN_RETRY_AFTER_MAX_MS = 30 * 60 * 1000;
 const HOST_COOLDOWN_FUTURE_SKEW_MS = 60 * 1000;
 let hostCooldownStates = new Map();
 let hostCooldownSaveTimer = null;
 let hostCooldownNeedsSave = false;
+let hostCooldownEpoch = 0;
+let hostCooldownProbeSequence = 0;
 
 function parseRetryAfterMs(value) {
     if (value == null) return 0;
@@ -395,6 +397,9 @@ function createResponseStatusError(response, message) {
     if (response && Number.isInteger(response.status)) {
         error.status = response.status;
     }
+    if (response && typeof response.url === 'string' && response.url) {
+        error.responseUrl = response.url;
+    }
     const retryAfterMs = parseRetryAfterMs(response?.headers?.get?.('Retry-After'));
     if (retryAfterMs > 0) error.retryAfterMs = retryAfterMs;
     return error;
@@ -405,10 +410,40 @@ function getHostnameForCooldown(imageUrl) {
     try {
         const url = new URL(imageUrl);
         if (!['http:', 'https:'].includes(url.protocol)) return '';
-        return url.hostname.toLowerCase();
+        // scheme・hostname・port を区別する（origin 単位）。
+        return url.origin.toLowerCase();
     } catch (_) {
         return '';
     }
+}
+
+function createHostCooldownDeferredResult(hostGate) {
+    return {
+        success: false,
+        analysisState: 'unresolved',
+        hostCooldown: true,
+        retryAfterMs: hostGate.retryAfterMs,
+        diagnostics: {
+            category: 'acquisition',
+            phase: 'background',
+            errorType: 'network',
+            retryable: true,
+            ...(Number.isInteger(hostGate.status) ? { status: hostGate.status } : {}),
+        },
+    };
+}
+
+async function notifyTabsHostCooldownCleared(host) {
+    try {
+        if (!browserAPI?.tabs?.query || !browserAPI?.tabs?.sendMessage) return;
+        const tabs = await browserAPI.tabs.query({});
+        for (const tab of tabs || []) {
+            if (!tab || tab.id == null) continue;
+            try {
+                await browserAPI.tabs.sendMessage(tab.id, { action: 'hostCooldownCleared', host: host || '' });
+            } catch (_) { /* content script の無いタブは無視 */ }
+        }
+    } catch (_) { /* 通知失敗は解析を止めない */ }
 }
 
 function pruneHostCooldownStates(now = Date.now()) {
@@ -437,7 +472,10 @@ async function flushHostCooldownStates() {
         await browserAPI.storage.local.set({
             [HOST_COOLDOWN_STORAGE_KEY]: JSON.stringify(Array.from(hostCooldownStates.entries())),
         });
-    } catch (_) { /* 保存失敗は解析を止めない */ }
+    } catch (_) {
+        // 保存失敗分は次の変更・flush 時に再保存する。
+        hostCooldownNeedsSave = true;
+    }
 }
 
 function scheduleHostCooldownSave() {
@@ -450,9 +488,12 @@ function scheduleHostCooldownSave() {
 }
 
 async function loadHostCooldownStates() {
+    const loadEpoch = hostCooldownEpoch;
     try {
         if (!browserAPI?.storage?.local) return;
         const stored = await browserAPI.storage.local.get(HOST_COOLDOWN_STORAGE_KEY);
+        // 読み込み中に手動クリアが走った場合は、古い内容で巻き戻さない。
+        if (loadEpoch !== hostCooldownEpoch) return;
         const raw = stored ? stored[HOST_COOLDOWN_STORAGE_KEY] : undefined;
         if (typeof raw !== 'string' || !raw) return;
         const parsed = JSON.parse(raw);
@@ -475,8 +516,10 @@ async function loadHostCooldownStates() {
                 updatedAt,
                 lastStatus: Number.isInteger(value.lastStatus) ? value.lastStatus : undefined,
                 probeInFlight: 0,
+                probeId: 0,
             });
         }
+        if (loadEpoch !== hostCooldownEpoch) return;
         if (states.size > 0) hostCooldownStates = states;
     } catch (_) { /* 読み出し失敗は冷却なしで動く */ }
 }
@@ -487,16 +530,22 @@ async function waitForHostCooldownInit() {
     try { await hostCooldownInitPromise; } catch (_) { /* ignore */ }
 }
 
-function acquireHostCooldownGate(imageUrl) {
+function acquireHostCooldownGate(imageUrl, options) {
+    const opts = options || {};
+    const reserveProbe = opts.reserveProbe !== false;
     const host = getHostnameForCooldown(imageUrl);
-    if (!host) return { host: '', blocked: false, isProbe: false, retryAfterMs: 0 };
     const now = Date.now();
+    if (!host) {
+        return { host: '', blocked: false, isProbe: false, retryAfterMs: 0, startedAt: now, probeId: 0 };
+    }
     const state = hostCooldownStates.get(host);
-    if (!state) return { host, blocked: false, isProbe: false, retryAfterMs: 0 };
+    if (!state) {
+        return { host, blocked: false, isProbe: false, retryAfterMs: 0, startedAt: now, probeId: 0 };
+    }
     if (!Number.isFinite(state.updatedAt) || now - state.updatedAt >= HOST_COOLDOWN_TTL_MS) {
         hostCooldownStates.delete(host);
         scheduleHostCooldownSave();
-        return { host, blocked: false, isProbe: false, retryAfterMs: 0 };
+        return { host, blocked: false, isProbe: false, retryAfterMs: 0, startedAt: now, probeId: 0 };
     }
     if (state.cooldownUntil > now) {
         return {
@@ -505,31 +554,79 @@ function acquireHostCooldownGate(imageUrl) {
             isProbe: false,
             retryAfterMs: state.cooldownUntil - now,
             status: state.lastStatus,
+            startedAt: now,
+            probeId: 0,
         };
     }
-    if (state.probeInFlight && now - state.probeInFlight < HOST_COOLDOWN_PROBE_STALE_MS) {
+    if (state.probeInFlight) {
         return {
             host,
             blocked: true,
             isProbe: false,
             retryAfterMs: Math.max(500, HOST_COOLDOWN_PROBE_WAIT_MS),
             status: state.lastStatus,
+            startedAt: now,
+            probeId: 0,
         };
     }
+    if (!reserveProbe) {
+        return {
+            host,
+            blocked: false,
+            isProbe: false,
+            retryAfterMs: 0,
+            status: state.lastStatus,
+            startedAt: now,
+            probeId: 0,
+        };
+    }
+    hostCooldownProbeSequence += 1;
     state.probeInFlight = now;
-    return { host, blocked: false, isProbe: true, retryAfterMs: 0, status: state.lastStatus };
+    state.probeId = hostCooldownProbeSequence;
+    return {
+        host,
+        blocked: false,
+        isProbe: true,
+        retryAfterMs: 0,
+        status: state.lastStatus,
+        startedAt: now,
+        probeId: state.probeId,
+    };
 }
 
 function releaseHostCooldownProbe(hostGate) {
     if (!hostGate || !hostGate.host || !hostGate.isProbe) return;
     const state = hostCooldownStates.get(hostGate.host);
-    if (state) state.probeInFlight = 0;
+    if (!state) return;
+    if (!hostGate.probeId || state.probeId === hostGate.probeId) {
+        state.probeInFlight = 0;
+        state.probeId = 0;
+    }
+}
+
+function clearHostCooldownHost(host) {
+    if (!host) return false;
+    if (!hostCooldownStates.delete(host)) return false;
+    scheduleHostCooldownSave();
+    void notifyTabsHostCooldownCleared(host);
+    return true;
 }
 
 function recordHostCooldownResult(hostGate, result) {
     if (!hostGate || !hostGate.host || !result || typeof result !== 'object') return result;
-    const host = hostGate.host;
     const now = Date.now();
+    const host = (typeof result.finalHost === 'string' && result.finalHost)
+        ? result.finalHost
+        : hostGate.host;
+    if (host !== hostGate.host) {
+        // リダイレクト先へ冷却を付けるとき、元ホストのプローブ印は解放する。
+        const originalState = hostCooldownStates.get(hostGate.host);
+        if (originalState && hostGate.isProbe &&
+            (!hostGate.probeId || originalState.probeId === hostGate.probeId)) {
+            originalState.probeInFlight = 0;
+            originalState.probeId = 0;
+        }
+    }
     const diagnostics = Array.isArray(result.diagnostics) ? result.diagnostics[0] : result.diagnostics;
     const diag = diagnostics && typeof diagnostics === 'object' ? diagnostics : {};
     const status = Number.isInteger(result.status)
@@ -539,11 +636,25 @@ function recordHostCooldownResult(hostGate, result) {
         result.analysisState === 'resolved' ||
         result.analysisState === 'confirmed-empty';
     let state = hostCooldownStates.get(host) || null;
+    if (hostGate.isProbe && state && state.probeInFlight &&
+        state.probeId && hostGate.probeId && state.probeId !== hostGate.probeId) {
+        // 古いプローブの遅延結果は、新しいプローブの印を消さない。
+        return result;
+    }
     if (success) {
+        if (result.cached === true) {
+            // キャッシュ由来の成功では冷却状態を解除しない。
+            if (state && hostGate.isProbe && (!hostGate.probeId || state.probeId === hostGate.probeId)) {
+                state.probeInFlight = 0;
+                state.probeId = 0;
+            }
+            return result;
+        }
         if (hostGate.isProbe || !state || !state.cooldownUntil || state.cooldownUntil <= now) {
-            if (hostCooldownStates.delete(host)) scheduleHostCooldownSave();
-        } else if (state.probeInFlight) {
+            clearHostCooldownHost(host);
+        } else if (state.probeInFlight && (!hostGate.probeId || state.probeId === hostGate.probeId)) {
             state.probeInFlight = 0;
+            state.probeId = 0;
         }
         return result;
     }
@@ -552,13 +663,21 @@ function recordHostCooldownResult(hostGate, result) {
         diag.category === 'cancelled' ||
         diag.errorType === 'abort';
     if (aborted) {
-        if (state && state.probeInFlight) {
+        if (state && state.probeInFlight && (!hostGate.probeId || state.probeId === hostGate.probeId)) {
             state.probeInFlight = 0;
-            if (hostGate.isProbe) scheduleHostCooldownSave();
+            state.probeId = 0;
         }
         return result;
     }
     const statusBlocking = status === 403 || status === 429;
+    if (statusBlocking && !hostGate.isProbe && state && state.updatedAt >= (hostGate.startedAt || 0)) {
+        // 冷却開始前に並行していた要求の遅延応答。同一バーストで段階を進めない。
+        if (state.cooldownUntil > now) {
+            result.hostCooldown = true;
+            result.retryAfterMs = state.cooldownUntil - now;
+        }
+        return result;
+    }
     const networkOrTimeout = diag.errorType === 'timeout' ||
         diag.errorType === 'network' ||
         result.timedOut === true ||
@@ -566,12 +685,19 @@ function recordHostCooldownResult(hostGate, result) {
     const hostUnhealthy = statusBlocking || (Number.isInteger(status) && status >= 500) || networkOrTimeout;
     if (hostGate.isProbe && !hostUnhealthy) {
         // プローブが 4xx（404等）や恒久失敗を返したならホスト自体は応答している。
-        if (hostCooldownStates.delete(host)) scheduleHostCooldownSave();
+        clearHostCooldownHost(host);
         return result;
     }
     if (hostGate.isProbe || statusBlocking) {
         if (!state) {
-            state = { failures: 0, cooldownUntil: 0, updatedAt: now, lastStatus: undefined, probeInFlight: 0 };
+            state = {
+                failures: 0,
+                cooldownUntil: 0,
+                updatedAt: now,
+                lastStatus: undefined,
+                probeInFlight: 0,
+                probeId: 0,
+            };
         }
         state.failures = Math.min(Math.max(1, (state.failures || 0) + 1), 8);
         const supplied = Number.isFinite(result.retryAfterMs)
@@ -588,6 +714,7 @@ function recordHostCooldownResult(hostGate, result) {
         state.updatedAt = now;
         state.lastStatus = status;
         state.probeInFlight = 0;
+        state.probeId = 0;
         hostCooldownStates.set(host, state);
         pruneHostCooldownStates(now);
         scheduleHostCooldownSave();
@@ -607,16 +734,118 @@ function recordHostCooldownResult(hostGate, result) {
     if (state && state.cooldownUntil > now) {
         result.hostCooldown = true;
         result.retryAfterMs = state.cooldownUntil - now;
-    } else if (state && state.probeInFlight) {
+    } else if (state && state.probeInFlight && (!hostGate.probeId || state.probeId === hostGate.probeId)) {
         state.probeInFlight = 0;
+        state.probeId = 0;
     }
     return result;
 }
 
 async function clearHostCooldownStates() {
+    hostCooldownEpoch += 1;
     hostCooldownStates = new Map();
     hostCooldownNeedsSave = true;
+    void notifyTabsHostCooldownCleared('');
     await flushHostCooldownStates();
+}
+
+function createAcquisitionFailureResult(error, options) {
+    const opts = options || {};
+    const status = Number.isInteger(error?.status) ? error.status : undefined;
+    const errorType = status ? 'invalid-response' : inferSafeErrorType(error?.name || error?.message);
+    const retryAfterMs = Number.isFinite(error?.retryAfterMs) ? error.retryAfterMs : undefined;
+    const existingDiagnostics = Array.isArray(error?.diagnostics)
+        ? error.diagnostics[0]
+        : (error?.diagnostics && typeof error.diagnostics === 'object' ? error.diagnostics : null);
+    const category = existingDiagnostics?.category || 'acquisition';
+    const permanentCategory = ['parser', 'resource-limit', 'scanner-failure', 'representation-mismatch'].includes(category) ||
+        ['MetadataResourceLimitError', 'MetadataHeadBudgetError', 'MetadataInvalidError'].includes(error?.name);
+    const retryable = error?.name === 'AbortError' ? false : (!permanentCategory && (
+        status === 408 || status === 403 || status === 429 ||
+        (Number.isInteger(status) && status >= 500 && status <= 599) ||
+        errorType === 'timeout' || errorType === 'network' ||
+        error?.name === 'TimeoutError' || error?.name === 'NetworkError' || error?.name === 'TypeError' ||
+        (!Number.isInteger(status) && error?.name !== 'ResponseStatusError')
+    ));
+    const diagnostics = {
+        ...(existingDiagnostics || {}),
+        category,
+        phase: 'background',
+        errorType,
+        retryable,
+        ...(Number.isInteger(status) ? { status } : {}),
+        ...(retryAfterMs ? { retryAfterMs } : {}),
+    };
+    const result = { success: false, error: error?.message || 'failed', diagnostics };
+    if (error?.responseUrl) {
+        const finalHost = getHostnameForCooldown(error.responseUrl);
+        if (finalHost) result.finalHost = finalHost;
+    }
+    if (opts.debugForceFullFetch) {
+        const limited = level2LimitReason(error);
+        if (limited) result.debug = { enabled: true, carriers: [], limited };
+    }
+    return result;
+}
+
+async function readCachedImageMetadataForRequest(imageUrl, entry) {
+    if (typeof metadataCache === 'undefined' || !metadataCache || typeof metadataCache.get !== 'function') return null;
+    if (!/^https?:/i.test(String(imageUrl || ''))) return null;
+    const requestContext = typeof getAnalysisContext === 'function' ? getAnalysisContext(imageUrl) : null;
+    const debugForceFullFetch = requestContext
+        ? requestContext.debugForceFullFetch === true
+        : settings?.debugForceFullFetch === true;
+    const debugAllDetections = debugForceFullFetch || (requestContext
+        ? requestContext.debugAllDetections === true
+        : isDebugDetectionEnabled());
+    if (entry.forceStealth === true || entry.debugForceFullFetch === true || entry.debugAllDetections === true ||
+        debugForceFullFetch || debugAllDetections || requestContext?.forceStealth === true) {
+        return null;
+    }
+    let cachedMetadata = await metadataCache.get(imageUrl);
+    if (cachedMetadata === undefined) return null;
+    const skipAnimatedWebp = entry.skipAnimatedWebp === true || requestContext?.skipAnimatedWebp === true;
+    const cacheRead = resolveImageCacheRead(cachedMetadata, skipAnimatedWebp);
+    if (cacheRead.skipResult) return cacheRead.skipResult;
+    cachedMetadata = cacheRead.cachedMetadata;
+    if (cachedMetadata === undefined) return null;
+    const isSafetensorsUrl = imageUrl.toLowerCase().includes('.safetensors') || imageUrl.toLowerCase().includes('format=safetensor');
+    if (cachedMetadata.cacheEntryState === STEALTH_CANDIDATE_STATE) {
+        const candidateState = cachedMetadata.cacheEntryStealthState || undefined;
+        const candidateSignature = cachedMetadata.cacheEntryStealthSignature || undefined;
+        return {
+            success: true,
+            metadata: cachedMetadata,
+            analysisState: 'resolved',
+            stealthCandidate: true,
+            ...(candidateState ? { stealthState: candidateState } : {}),
+            ...(candidateSignature ? { stealthSignature: candidateSignature } : {}),
+            cached: true,
+        };
+    }
+    if (cachedMetadata.cacheEntryState === 'empty-confirmed' ||
+        cachedMetadata.cacheEntryState === 'unsupported-format') {
+        return { success: true, metadata: {}, cached: true };
+    }
+    if (Object.keys(cachedMetadata).length === 0) {
+        if (!isSafetensorsUrl) return null;
+        return null;
+    }
+    return { success: true, metadata: cachedMetadata, cached: true };
+}
+
+async function readCachedVideoMetadataForRequest(cacheUrl) {
+    if (typeof metadataCache === 'undefined' || !metadataCache || typeof metadataCache.get !== 'function') return null;
+    const cached = await metadataCache.get(cacheUrl);
+    if (!cached || typeof cached !== 'object') return null;
+    const state = cached.cacheEntryState;
+    if (state === 'empty-confirmed' || state === 'unsupported-format') {
+        return { success: true, analysisState: 'confirmed-empty', metadata: {}, cached: true, parserState: state };
+    }
+    if (Object.keys(cached).length > 0) {
+        return { success: true, analysisState: 'resolved', metadata: cached, cached: true };
+    }
+    return null;
 }
 
 const PNG_SCANNER_CACHE_VERSION = 'png-scanner-v6';
@@ -1959,6 +2188,20 @@ async function probePngInfo(imageUrl) {
         }
     }
 
+    let hostGate = null;
+    let hostResultRecorded = false;
+    if (!isLocalFileUrl && typeof acquireHostCooldownGate === 'function') {
+        await waitForHostCooldownInit();
+        hostGate = acquireHostCooldownGate(imageUrl);
+        if (hostGate && hostGate.blocked) {
+            return {
+                success: false,
+                hostCooldown: true,
+                retryAfterMs: hostGate.retryAfterMs,
+                ...(Number.isInteger(hostGate.status) ? { status: hostGate.status } : {}),
+            };
+        }
+    }
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), PNG_INFO_PROBE_TIMEOUT_MS);
     try {
@@ -1968,21 +2211,56 @@ async function probePngInfo(imageUrl) {
             ...(isLocalFileUrl ? {} : { headers: { Range: `bytes=0-${PNG_INFO_PROBE_BYTES - 1}` } }),
         });
         if (!response.ok && response.status !== HTTP_PARTIAL_CONTENT_STATUS) {
-            return rememberPngInfoProbe(imageUrl, { success: false, status: response.status });
+            const failureResult = {
+                success: false,
+                status: response.status,
+                diagnostics: {
+                    status: response.status,
+                    retryable: response.status === 403 || response.status === 429 ||
+                        (response.status >= 500 && response.status <= 599),
+                    retryAfterMs: typeof parseRetryAfterMs === 'function'
+                        ? parseRetryAfterMs(response.headers?.get?.('Retry-After')) : 0,
+                },
+            };
+            if (hostGate && typeof recordHostCooldownResult === 'function') {
+                recordHostCooldownResult(hostGate, failureResult);
+                hostResultRecorded = true;
+            }
+            const result = { success: false, status: response.status };
+            if (failureResult.hostCooldown === true) {
+                result.hostCooldown = true;
+                result.retryAfterMs = failureResult.retryAfterMs;
+            }
+            return rememberPngInfoProbe(imageUrl, result);
         }
         const head = await readHeadBytes(response, PNG_INFO_PROBE_BYTES);
         const info = typeof parsePngIhdrInfo === 'function' ? parsePngIhdrInfo(head) : null;
         const result = info
             ? { success: true, ...info }
             : { success: true, format: 'not-png' };
+        if (hostGate && typeof recordHostCooldownResult === 'function') {
+            recordHostCooldownResult(hostGate, result);
+            hostResultRecorded = true;
+        }
         return rememberPngInfoProbe(imageUrl, result);
     } catch (error) {
+        const errorType = error?.name === 'AbortError' ? 'timeout' : 'unknown';
+        if (hostGate && typeof recordHostCooldownResult === 'function') {
+            recordHostCooldownResult(hostGate, {
+                success: false,
+                diagnostics: { errorType, retryable: true },
+            });
+            hostResultRecorded = true;
+        }
         return rememberPngInfoProbe(imageUrl, {
             success: false,
-            errorType: error?.name === 'AbortError' ? 'timeout' : 'unknown',
+            errorType,
         });
     } finally {
         clearTimeout(timer);
+        if (hostGate && !hostResultRecorded && typeof releaseHostCooldownProbe === 'function') {
+            releaseHostCooldownProbe(hostGate);
+        }
     }
 }
 
@@ -2113,23 +2391,25 @@ function requestImageMetadata(imageUrl, { tabId = null, priority = ANALYSIS_PRIO
         let hostGate = null;
         let hostResultRecorded = false;
         try {
+            // キャッシュ済み結果は冷却中でも返す（ネットワーク不要なので冷却状態も変えない）。
+            if (typeof readCachedImageMetadataForRequest === 'function') {
+                const cachedResult = await readCachedImageMetadataForRequest(imageUrl, entry);
+                if (cachedResult) {
+                    const gatedCached = applyMetadataDisplayGate(cachedResult);
+                    if (entry.debugForceFullFetch === true && gatedCached && typeof gatedCached === 'object') {
+                        gatedCached.fullFetch = true;
+                    }
+                    return gatedCached;
+                }
+            }
+            let hostPreview = null;
             if (typeof acquireHostCooldownGate === 'function') {
                 await waitForHostCooldownInit();
-                hostGate = acquireHostCooldownGate(imageUrl);
-                if (hostGate && hostGate.blocked) {
-                    return {
-                        success: false,
-                        analysisState: 'unresolved',
-                        hostCooldown: true,
-                        retryAfterMs: hostGate.retryAfterMs,
-                        diagnostics: {
-                            category: 'acquisition',
-                            phase: 'background',
-                            errorType: 'network',
-                            retryable: true,
-                            ...(Number.isInteger(hostGate.status) ? { status: hostGate.status } : {}),
-                        },
-                    };
+                hostPreview = acquireHostCooldownGate(imageUrl, { reserveProbe: false });
+                if (hostPreview && hostPreview.blocked) {
+                    return typeof createHostCooldownDeferredResult === 'function'
+                        ? createHostCooldownDeferredResult(hostPreview)
+                        : { success: false, analysisState: 'unresolved', hostCooldown: true, retryAfterMs: hostPreview.retryAfterMs };
                 }
             }
             release = await metadataHeadGate.acquire({
@@ -2151,8 +2431,25 @@ function requestImageMetadata(imageUrl, { tabId = null, priority = ANALYSIS_PRIO
                     charge: fullFetchSizeLimit(true),
                 });
             }
+            // キュー待ちの間に冷却が始まった場合に備え、取得直前に再判定する。
+            if (typeof acquireHostCooldownGate === 'function') {
+                hostGate = acquireHostCooldownGate(imageUrl);
+                if (hostGate && hostGate.blocked) {
+                    return typeof createHostCooldownDeferredResult === 'function'
+                        ? createHostCooldownDeferredResult(hostGate)
+                        : { success: false, analysisState: 'unresolved', hostCooldown: true, retryAfterMs: hostGate.retryAfterMs };
+                }
+            }
             const rawResult = await handleFetchImageMetadata(imageUrl);
-            if (analysisTimeout.timedOut()) return analysisTimeout.result();
+            if (analysisTimeout.timedOut()) {
+                const timeoutResult = analysisTimeout.result();
+                if (hostGate && typeof recordHostCooldownResult === 'function') {
+                    recordHostCooldownResult(hostGate, timeoutResult);
+                    hostResultRecorded = true;
+                    return timeoutResult;
+                }
+                if (analysisTimeout.timedOut()) return analysisTimeout.result();
+            }
             const gatedResult = applyMetadataDisplayGate(rawResult);
             // Level 2（強制フル取得）で解析した結果は、通常の検知と区別できるよう
             // 印を付ける（バッジの色分けに使う）。Level 2 はキャッシュを使わない
@@ -2235,23 +2532,22 @@ function requestVideoMetadata(videoUrl, { tabId = null, fullFetch = false } = {}
         let hostGate = null;
         let hostResultRecorded = false;
         try {
+            if (typeof readCachedVideoMetadataForRequest === 'function') {
+                const cachedResult = await readCachedVideoMetadataForRequest(cacheUrl);
+                if (cachedResult) {
+                    if (entry.fullFetch === true && cachedResult && typeof cachedResult === 'object') {
+                        cachedResult.fullFetch = true;
+                    }
+                    return cachedResult;
+                }
+            }
             if (typeof acquireHostCooldownGate === 'function') {
                 await waitForHostCooldownInit();
-                hostGate = acquireHostCooldownGate(videoUrl);
-                if (hostGate && hostGate.blocked) {
-                    return {
-                        success: false,
-                        analysisState: 'unresolved',
-                        hostCooldown: true,
-                        retryAfterMs: hostGate.retryAfterMs,
-                        diagnostics: {
-                            category: 'acquisition',
-                            phase: 'background',
-                            errorType: 'network',
-                            retryable: true,
-                            ...(Number.isInteger(hostGate.status) ? { status: hostGate.status } : {}),
-                        },
-                    };
+                const hostPreview = acquireHostCooldownGate(videoUrl, { reserveProbe: false });
+                if (hostPreview && hostPreview.blocked) {
+                    return typeof createHostCooldownDeferredResult === 'function'
+                        ? createHostCooldownDeferredResult(hostPreview)
+                        : { success: false, analysisState: 'unresolved', hostCooldown: true, retryAfterMs: hostPreview.retryAfterMs };
                 }
             }
             release = await metadataHeadGate.acquire({
@@ -2262,10 +2558,26 @@ function requestVideoMetadata(videoUrl, { tabId = null, fullFetch = false } = {}
             });
             // 画像経路と同じく、ゲートを握る時間に上限を置く。
             analysisTimeout = createAnalysisTimeout(entry.controller, ANALYSIS_REQUEST_TIMEOUT_MS);
+            if (typeof acquireHostCooldownGate === 'function') {
+                hostGate = acquireHostCooldownGate(videoUrl);
+                if (hostGate && hostGate.blocked) {
+                    return typeof createHostCooldownDeferredResult === 'function'
+                        ? createHostCooldownDeferredResult(hostGate)
+                        : { success: false, analysisState: 'unresolved', hostCooldown: true, retryAfterMs: hostGate.retryAfterMs };
+                }
+            }
             const result = await handleFetchVideoMetadata(videoUrl, entry.signal, cacheUrl, {
                 fullFetch: entry.fullFetch === true,
             });
-            if (analysisTimeout.timedOut()) return analysisTimeout.result();
+            if (analysisTimeout.timedOut()) {
+                const timeoutResult = analysisTimeout.result();
+                if (hostGate && typeof recordHostCooldownResult === 'function') {
+                    recordHostCooldownResult(hostGate, timeoutResult);
+                    hostResultRecorded = true;
+                    return timeoutResult;
+                }
+                if (analysisTimeout.timedOut()) return analysisTimeout.result();
+            }
             // 強制フル取得で得た結果であることを、画像経路と同じ印で示す。
             if (entry.fullFetch === true && result && typeof result === 'object') {
                 result.fullFetch = true;
@@ -6479,46 +6791,17 @@ async function handleFetchImageMetadata(imageUrl) {
 
     } catch (error) {
         const status = Number.isInteger(error?.status) ? error.status : undefined;
-        const errorType = status ? 'invalid-response' : inferSafeErrorType(error?.name || error?.message);
         debugLog({
             category: 'acquisition',
             phase: 'background',
             event: 'request-failure',
-            errorType,
+            errorType: status ? 'invalid-response' : inferSafeErrorType(error?.name || error?.message),
             status,
             urlId,
         });
         if (isFileScheme) return createFileFailureResult(error);
         debugLog('[AI Meta Viewer] handleFetchImageMetadata error:', error.message);
-        const retryAfterMs = Number.isFinite(error?.retryAfterMs) ? error.retryAfterMs : undefined;
-        const existingDiagnostics = Array.isArray(error?.diagnostics)
-            ? error.diagnostics[0]
-            : (error?.diagnostics && typeof error.diagnostics === 'object' ? error.diagnostics : null);
-        const category = existingDiagnostics?.category || 'acquisition';
-        const permanentCategory = ['parser', 'resource-limit', 'scanner-failure', 'representation-mismatch'].includes(category) ||
-            ['MetadataResourceLimitError', 'MetadataHeadBudgetError', 'MetadataInvalidError'].includes(error?.name);
-        const retryable = !permanentCategory && (
-            status === 408 || status === 403 || status === 429 ||
-            (Number.isInteger(status) && status >= 500 && status <= 599) ||
-            errorType === 'timeout' || errorType === 'network' ||
-            error?.name === 'TimeoutError' || error?.name === 'NetworkError' || error?.name === 'TypeError' ||
-            (!Number.isInteger(status) && error?.name !== 'AbortError' && error?.name !== 'ResponseStatusError')
-        );
-        const diagnostics = {
-            ...(existingDiagnostics || {}),
-            category,
-            phase: 'background',
-            errorType,
-            retryable: error?.name === 'AbortError' ? false : retryable,
-            ...(Number.isInteger(status) ? { status } : {}),
-            ...(retryAfterMs ? { retryAfterMs } : {}),
-        };
-        const result = { success: false, error: error.message, diagnostics };
-        if (debugForceFullFetch) {
-            const limited = level2LimitReason(error);
-            if (limited) result.debug = { enabled: true, carriers: [], limited };
-        }
-        return result;
+        return createAcquisitionFailureResult(error, { debugForceFullFetch });
     }
 }
 
