@@ -155,6 +155,7 @@ function loadHarness({ storage, baseURI = 'https://example.test/page/' } = {}) {
         HOST_COOLDOWN_META_STORAGE_KEY: HOST_META_STORAGE_KEY,
         hostCooldownSyncEpoch: 0,
         hostCooldownGenerations: new Map(),
+        hostCooldownCache: new Map(),
         imageCandidatePermanentFailures: new WeakMap(),
         contentMetadataCache: new Map(),
         IMAGE_ANALYSIS_STATE_STORAGE_KEY: STATE_STORAGE_KEY,
@@ -246,6 +247,8 @@ function loadHarness({ storage, baseURI = 'https://example.test/page/' } = {}) {
         'getElementRetryState',
         'setElementRetryState',
         'deleteElementRetryState',
+        'updateHostCooldownCache',
+        'getHostCooldownRemaining',
         'getImageAnalysisRetryDecision',
         'recordImageAnalysisFailure',
         'getImageAnalysisFailureOptions',
@@ -646,6 +649,46 @@ test('cooled candidate hosts are skipped without blocking other hosts', () => {
         'a different host candidate is still tried');
     assert.equal(isCooledCandidateUrl('https://cdn.example.test:8443/b.webp', cooled), false,
         'a different port is a different origin');
+});
+
+test('origin-backed host cooldown stays suppressed after its time window until a clear event', () => {
+    const { context } = loadHarness();
+    const {
+        getImageSourceIdentity,
+        recordImageAnalysisFailure,
+        getImageAnalysisRetryDecision,
+        getHostCooldownRemaining,
+        handleHostCooldownClearedNotification,
+    } = context.__img;
+    const now = Date.now();
+    const img = makeImg({ src: 'https://cdn.example.test/slow.jpg' });
+    const identity = getImageSourceIdentity(img);
+    recordImageAnalysisFailure(img, identity, now, {
+        hostCooldownUntil: now + 30_000,
+        hostCooldownOrigin: 'https://cdn.example.test',
+        hostCooldownGeneration: 0,
+        hostCooldownEpoch: context.hostCooldownSyncEpoch,
+        targetKey: '',
+    });
+    assert.ok(getHostCooldownRemaining('https://cdn.example.test/other.jpg', now) > 0,
+        'host cooldown cache blocks new images while cooling');
+    assert.equal(getImageAnalysisRetryDecision(img, identity, now + 60_000).suppressed, true,
+        'the old failed element stays suppressed after the time window');
+    assert.equal(getHostCooldownRemaining('https://cdn.example.test/other.jpg', now + 30_000), 0,
+        'new image checks can probe once the host window expires');
+    assert.equal(getHostCooldownRemaining('https://cdn.example.test/other.jpg', now + 60_000), 0);
+
+    handleHostCooldownClearedNotification({
+        action: 'hostCooldownCleared',
+        host: 'https://cdn.example.test',
+        generation: 1,
+        epoch: context.hostCooldownSyncEpoch,
+    });
+    assert.equal(getHostCooldownRemaining('https://cdn.example.test/other.jpg', now + 1), 0);
+    assert.equal(getImageAnalysisRetryDecision(img, identity, now + 60_001).suppressed, false,
+        'background clear notification releases the old failed element');
+    assert.match(contentSource, /getHostCooldownRemaining\(targetUrl, Date\.now\(\)\)/);
+    assert.match(contentSource, /reason: 'host-cooldown'/);
 });
 
 test('srcset candidate selection keeps identity while partial-overlap replacement changes it', () => {
