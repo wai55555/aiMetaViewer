@@ -375,8 +375,13 @@ const HOST_COOLDOWN_RETRY_AFTER_MAX_MS = 30 * 60 * 1000;
 const HOST_COOLDOWN_FUTURE_SKEW_MS = 60 * 1000;
 const HOST_COOLDOWN_SAVE_RETRY_BASE_MS = 1000;
 const HOST_COOLDOWN_SAVE_RETRY_MAX_MS = 30000;
+// 世代マップの上限。古いホストから捨てて無制限の蓄積を防ぐ。
+const HOST_COOLDOWN_MAX_GENERATIONS = 200;
 let hostCooldownStates = new Map();
 let hostCooldownGenerations = new Map();
+// 手動解除の系列。退役（TTL失効）と区別し、解除前の遅延結果だけを捨てる。
+let hostCooldownClearCounters = new Map();
+let hostCooldownClearSeq = 0;
 let hostCooldownSaveTimer = null;
 let hostCooldownSaveRetryTimer = null;
 let hostCooldownSaveRetryDelayMs = HOST_COOLDOWN_SAVE_RETRY_BASE_MS;
@@ -453,6 +458,7 @@ async function notifyTabsHostCooldownCleared(host, options) {
             host: host || '',
             clearedAll: opts.clearedAll === true || !host,
             epoch: Number.isFinite(opts.epoch) ? opts.epoch : hostCooldownEpoch,
+            notifiedAt: Number.isFinite(opts.notifiedAt) ? opts.notifiedAt : Date.now(),
             ...(host ? { generation: hostCooldownGenerations.get(host) || 0 } : {}),
         };
         for (const tab of tabs || []) {
@@ -465,6 +471,68 @@ async function notifyTabsHostCooldownCleared(host, options) {
 }
 
 /**
+ * 世代を上限つきで記録する（参照順を更新し、古いホストから捨てる）。
+ * @param {string} host
+ * @param {number} generation
+ * @returns {number}
+ */
+function rememberHostCooldownGeneration(host, generation) {
+    if (!host) return 0;
+    const next = Math.max(hostCooldownGenerations.get(host) || 0, Number.isFinite(generation) ? Math.floor(generation) : 0);
+    hostCooldownGenerations.delete(host);
+    hostCooldownGenerations.set(host, next);
+    while (hostCooldownGenerations.size > HOST_COOLDOWN_MAX_GENERATIONS) {
+        const oldest = hostCooldownGenerations.keys().next().value;
+        if (oldest === undefined) break;
+        hostCooldownGenerations.delete(oldest);
+    }
+    return next;
+}
+
+/**
+ * 複数ホストの解除をタブへまとめて通知する（対象タブの検索は1回）。
+ * @param {Array<[string, number]>} hostGenerations
+ * @param {Object} [options]
+ */
+async function notifyTabsHostsCooldownCleared(hostGenerations, options) {
+    const opts = options || {};
+    const entries = (hostGenerations || []).filter(entry => Array.isArray(entry) && entry[0]);
+    if (entries.length === 0) return;
+    try {
+        if (!browserAPI?.tabs?.query || !browserAPI?.tabs?.sendMessage) return;
+        const tabs = await browserAPI.tabs.query({});
+        const message = {
+            action: 'hostCooldownCleared',
+            host: entries.length === 1 ? entries[0][0] : '',
+            hosts: entries.map(entry => entry[0]),
+            generations: entries.map(entry => [entry[0], entry[1]]),
+            clearedAll: opts.clearedAll === true,
+            epoch: Number.isFinite(opts.epoch) ? opts.epoch : hostCooldownEpoch,
+            notifiedAt: Number.isFinite(opts.notifiedAt) ? opts.notifiedAt : Date.now(),
+        };
+        for (const tab of tabs || []) {
+            if (!tab || tab.id == null) continue;
+            try {
+                await browserAPI.tabs.sendMessage(tab.id, message);
+            } catch (_) { /* content script の無いタブは無視 */ }
+        }
+    } catch (_) { /* 通知失敗は解析を止めない */ }
+}
+
+function retireHostCooldownHosts(hosts, options) {
+    const entries = [];
+    for (const host of hosts || []) {
+        if (!host) continue;
+        const generation = rememberHostCooldownGeneration(host, (hostCooldownGenerations.get(host) || 0) + 1);
+        entries.push([host, generation]);
+    }
+    if (entries.length > 0 && options?.notify !== false) {
+        void notifyTabsHostsCooldownCleared(entries, { epoch: hostCooldownEpoch });
+    }
+    return entries;
+}
+
+/**
  * 冷却状態を通知つきで退役させる。世代を進めるので、削除を解除通知と
  * 同じ意味で content へ伝えられる（旧失敗要素が永久抑制にならない）。
  * @param {string} host
@@ -472,11 +540,26 @@ async function notifyTabsHostCooldownCleared(host, options) {
  */
 function retireHostCooldownHost(host, options) {
     if (!host) return false;
-    hostCooldownGenerations.set(host, (hostCooldownGenerations.get(host) || 0) + 1);
-    if (options?.notify !== false) {
-        void notifyTabsHostCooldownCleared(host, { epoch: hostCooldownEpoch });
-    }
+    retireHostCooldownHosts([host], options);
     return true;
+}
+
+/**
+ * 手動解除カウンタも上限つきで保つ（参照したホストを末尾へ移す）。
+ * @param {string} host
+ * @returns {number}
+ */
+function bumpHostCooldownClearCounter(host) {
+    if (!host) return 0;
+    const next = (hostCooldownClearCounters.get(host) || 0) + 1;
+    hostCooldownClearCounters.delete(host);
+    hostCooldownClearCounters.set(host, next);
+    while (hostCooldownClearCounters.size > HOST_COOLDOWN_MAX_GENERATIONS) {
+        const oldest = hostCooldownClearCounters.keys().next().value;
+        if (oldest === undefined) break;
+        hostCooldownClearCounters.delete(oldest);
+    }
+    return next;
 }
 
 function pruneHostCooldownStates(now = Date.now()) {
@@ -487,20 +570,18 @@ function pruneHostCooldownStates(now = Date.now()) {
             retired.push(host);
         }
     }
-    if (hostCooldownStates.size <= HOST_COOLDOWN_MAX_ENTRIES) {
-        for (const host of retired) retireHostCooldownHost(host);
-        return;
-    }
-    // 冷却中・プローブ中のホストは優先して残し、待機中/期限切れの古い順から捨てる。
-    for (const [host, state] of Array.from(hostCooldownStates.entries())) {
-        if (hostCooldownStates.size <= HOST_COOLDOWN_MAX_ENTRIES) break;
-        const active = state && (state.probeInFlight || (Number.isFinite(state.cooldownUntil) && state.cooldownUntil > now));
-        if (!active) {
-            hostCooldownStates.delete(host);
-            retired.push(host);
+    if (hostCooldownStates.size > HOST_COOLDOWN_MAX_ENTRIES) {
+        // 冷却中・プローブ中のホストは優先して残し、待機中/期限切れの古い順から捨てる。
+        for (const [host, state] of Array.from(hostCooldownStates.entries())) {
+            if (hostCooldownStates.size <= HOST_COOLDOWN_MAX_ENTRIES) break;
+            const active = state && (state.probeInFlight || (Number.isFinite(state.cooldownUntil) && state.cooldownUntil > now));
+            if (!active) {
+                hostCooldownStates.delete(host);
+                retired.push(host);
+            }
         }
     }
-    for (const host of retired) retireHostCooldownHost(host);
+    if (retired.length > 0) retireHostCooldownHosts(retired);
 }
 
 async function flushHostCooldownStates() {
@@ -550,27 +631,27 @@ function scheduleHostCooldownSave() {
 }
 
 async function loadHostCooldownStates() {
-    const loadEpoch = hostCooldownEpoch;
+    // 手動クリアの有無だけで判定する。メタ復元で epoch が進むこと自体は
+    // 読み込み続行の理由であって中断理由ではない。
+    const loadClearSeq = hostCooldownClearSeq;
     try {
         if (!browserAPI?.storage?.local) return;
         const stored = await browserAPI.storage.local.get(HOST_COOLDOWN_STORAGE_KEY);
         const metaStored = await browserAPI.storage.local.get(HOST_COOLDOWN_META_STORAGE_KEY);
         // 読み込み中に手動クリアが走った場合は、古い内容で巻き戻さない。
-        if (loadEpoch !== hostCooldownEpoch) return;
+        if (loadClearSeq !== hostCooldownClearSeq) return;
         const metaRaw = metaStored ? metaStored[HOST_COOLDOWN_META_STORAGE_KEY] : undefined;
         if (typeof metaRaw === 'string' && metaRaw) {
             const meta = JSON.parse(metaRaw);
             if (meta && typeof meta === 'object') {
                 if (Number.isFinite(meta.epoch) && meta.epoch >= 0) hostCooldownEpoch = Math.max(hostCooldownEpoch, Math.floor(meta.epoch));
                 if (Array.isArray(meta.generations)) {
-                    const generations = new Map();
                     for (const entry of meta.generations) {
                         if (!Array.isArray(entry) || entry.length !== 2) continue;
                         const [host, gen] = entry;
                         if (typeof host !== 'string' || !host || !Number.isFinite(gen) || gen < 0) continue;
-                        generations.set(host, Math.floor(gen));
+                        rememberHostCooldownGeneration(host, gen);
                     }
-                    hostCooldownGenerations = generations;
                 }
             }
         }
@@ -604,10 +685,10 @@ async function loadHostCooldownStates() {
                 probeId: 0,
             });
         }
-        if (loadEpoch !== hostCooldownEpoch) return;
+        if (loadClearSeq !== hostCooldownClearSeq) return;
         if (states.size > 0) hostCooldownStates = states;
         if (retiredHosts.length > 0) {
-            for (const host of retiredHosts) retireHostCooldownHost(host);
+            retireHostCooldownHosts(retiredHosts);
             hostCooldownNeedsSave = true;
             scheduleHostCooldownSave();
         }
@@ -626,17 +707,18 @@ function acquireHostCooldownGate(imageUrl, options) {
     const host = getHostnameForCooldown(imageUrl);
     const now = Date.now();
     const hostGeneration = host ? (hostCooldownGenerations.get(host) || 0) : 0;
+    const clearCounter = host ? (hostCooldownClearCounters.get(host) || 0) : 0;
     if (!host) {
         return {
             host: '', blocked: false, isProbe: false, retryAfterMs: 0,
-            startedAt: now, probeId: 0, epoch: hostCooldownEpoch, hostGeneration: 0,
+            startedAt: now, probeId: 0, epoch: hostCooldownEpoch, hostGeneration: 0, clearCounter: 0,
         };
     }
     const state = hostCooldownStates.get(host);
     if (!state) {
         return {
             host, blocked: false, isProbe: false, retryAfterMs: 0,
-            startedAt: now, probeId: 0, epoch: hostCooldownEpoch, hostGeneration,
+            startedAt: now, probeId: 0, epoch: hostCooldownEpoch, hostGeneration, clearCounter,
         };
     }
     if (!Number.isFinite(state.updatedAt) || now - state.updatedAt >= HOST_COOLDOWN_TTL_MS) {
@@ -645,7 +727,9 @@ function acquireHostCooldownGate(imageUrl, options) {
         scheduleHostCooldownSave();
         return {
             host, blocked: false, isProbe: false, retryAfterMs: 0,
-            startedAt: now, probeId: 0, epoch: hostCooldownEpoch, hostGeneration,
+            startedAt: now, probeId: 0, epoch: hostCooldownEpoch,
+            hostGeneration: hostCooldownGenerations.get(host) || 0,
+            clearCounter,
         };
     }
     if (state.cooldownUntil > now) {
@@ -659,6 +743,7 @@ function acquireHostCooldownGate(imageUrl, options) {
             probeId: 0,
             epoch: hostCooldownEpoch,
             hostGeneration,
+            clearCounter,
         };
     }
     if (state.probeInFlight &&
@@ -673,6 +758,7 @@ function acquireHostCooldownGate(imageUrl, options) {
             probeId: 0,
             epoch: hostCooldownEpoch,
             hostGeneration,
+            clearCounter,
         };
     }
     if (!reserveProbe) {
@@ -686,6 +772,7 @@ function acquireHostCooldownGate(imageUrl, options) {
             probeId: 0,
             epoch: hostCooldownEpoch,
             hostGeneration,
+            clearCounter,
         };
     }
     hostCooldownProbeSequence += 1;
@@ -701,6 +788,7 @@ function acquireHostCooldownGate(imageUrl, options) {
         probeId: state.probeId,
         epoch: hostCooldownEpoch,
         hostGeneration,
+        clearCounter,
     };
 }
 
@@ -744,7 +832,9 @@ function clearHostCooldownHost(host, options) {
     if (!host) return false;
     const previousState = hostCooldownStates.get(host);
     hostCooldownStates.delete(host);
-    hostCooldownGenerations.set(host, (hostCooldownGenerations.get(host) || 0) + 1);
+    rememberHostCooldownGeneration(host, (hostCooldownGenerations.get(host) || 0) + 1);
+    bumpHostCooldownClearCounter(host);
+    hostCooldownClearSeq += 1;
     scheduleHostCooldownSave();
     if (opts.notify !== false) {
         void notifyTabsHostCooldownCleared(host, { epoch: hostCooldownEpoch });
@@ -766,8 +856,15 @@ function recordHostCooldownResult(hostGate, result) {
     if (Number.isFinite(hostGate.epoch) && hostGate.epoch !== hostCooldownEpoch) {
         return result;
     }
-    const currentGateGeneration = hostCooldownGenerations.get(hostGate.host) || 0;
-    if (Number.isFinite(hostGate.hostGeneration) && hostGate.hostGeneration < currentGateGeneration) {
+    const finalHostForClear = (typeof result.finalHost === 'string' && result.finalHost)
+        ? result.finalHost
+        : hostGate.host;
+    const currentClearCounter = hostCooldownClearCounters.get(hostGate.host) || 0;
+    const finalClearCounter = hostCooldownClearCounters.get(finalHostForClear) || 0;
+    if (Number.isFinite(hostGate.clearCounter) &&
+        (hostGate.clearCounter < currentClearCounter || hostGate.clearCounter < finalClearCounter)) {
+        // 手動解除より前に開始した要求の遅延結果だけを捨てる。
+        // 退役（TTL失効）で世代が進んだだけなら、並行要求の失敗は記録する。
         return result;
     }
     const finalHost = (typeof result.finalHost === 'string' && result.finalHost)
@@ -913,6 +1010,13 @@ function recordHostCooldownResult(hostGate, result) {
 
 async function clearHostCooldownStates() {
     hostCooldownEpoch += 1;
+    hostCooldownClearSeq += 1;
+    for (const host of Array.from(hostCooldownClearCounters.keys())) {
+        bumpHostCooldownClearCounter(host);
+    }
+    for (const host of Array.from(hostCooldownStates.keys())) {
+        bumpHostCooldownClearCounter(host);
+    }
     hostCooldownStates = new Map();
     hostCooldownNeedsSave = true;
     void notifyTabsHostCooldownCleared('', { clearedAll: true, epoch: hostCooldownEpoch });

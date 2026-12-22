@@ -449,6 +449,8 @@ const IMAGE_ANALYSIS_RETRY_TRANSIENT_RETENTION_MS = 2 * 60 * 1000;
 const IMAGE_ANALYSIS_RETRY_RETENTION_MS = 10 * 60 * 1000;
 const IMAGE_ANALYSIS_RETRY_PERMANENT_RETENTION_MS = 6 * 60 * 60 * 1000;
 const IMAGE_ANALYSIS_HOST_COOLDOWN_RETRY_AFTER_MAX_MS = 30 * 60 * 1000;
+const IMAGE_ANALYSIS_HOST_COOLDOWN_TTL_MS = 60 * 60 * 1000;
+const HOST_COOLDOWN_MAX_ENTRIES = 100;
 // 解除通知を取りこぼしても旧失敗要素が永久抑制にならないよう、冷却期限から
 // この猶予を過ぎたら自然契機の再評価へ戻す（画像単位タイマーは使わない）。
 const IMAGE_ANALYSIS_HOST_COOLDOWN_STALE_GRACE_MS = 10 * 60 * 1000;
@@ -457,6 +459,9 @@ const HOST_COOLDOWN_STORAGE_KEY = 'aiMetaViewerHostCooldownV1';
 let hostCooldownSyncEpoch = 0;
 let hostCooldownGenerations = new Map();
 let hostCooldownCache = new Map();
+let hostCooldownClearSeq = 0;
+// 解除通知を受けたホストと世代。hydrate が古い保存値を復活させないために使う。
+let hostCooldownClearedHosts = new Map();
 let imageCandidatePermanentFailures = new WeakMap();
 // 同じタブのリロード・戻るで content script が入れ替わっても、解析済み・
 // 失敗抑制の状態を引き継ぐための軽量な永続化。ページから参照できない
@@ -657,14 +662,24 @@ function parseLoadedHostCooldownStates(raw, now = Date.now()) {
         if (!Array.isArray(parsed)) return result;
         for (const entry of parsed) {
             if (!Array.isArray(entry) || entry.length !== 2) continue;
-            const [host, value] = entry;
-            if (typeof host !== 'string' || !host || !value || typeof value !== 'object') continue;
+            const [rawHost, value] = entry;
+            if (typeof rawHost !== 'string' || !rawHost || !value || typeof value !== 'object') continue;
+            let host = '';
+            try {
+                const parsedHost = new URL(rawHost);
+                if (!['http:', 'https:'].includes(parsedHost.protocol)) continue;
+                host = parsedHost.origin.toLowerCase();
+            } catch (_) {
+                continue;
+            }
             const cooldownUntil = Number(value.cooldownUntil);
             const updatedAt = Number(value.updatedAt);
             if (!Number.isFinite(cooldownUntil) || cooldownUntil <= now) continue;
             if (cooldownUntil > now + IMAGE_ANALYSIS_HOST_COOLDOWN_RETRY_AFTER_MAX_MS + IMAGE_ANALYSIS_STATE_FUTURE_SKEW_MS) continue;
             if (!Number.isFinite(updatedAt) || updatedAt > now + IMAGE_ANALYSIS_STATE_FUTURE_SKEW_MS) continue;
-            result.push([host.toLowerCase(), cooldownUntil]);
+            if (now - updatedAt >= IMAGE_ANALYSIS_HOST_COOLDOWN_TTL_MS) continue;
+            result.push([host, cooldownUntil]);
+            if (result.length >= HOST_COOLDOWN_MAX_ENTRIES) break;
         }
     } catch (_) { /* malformed host cooldown state is ignored */ }
     return result;
@@ -673,9 +688,12 @@ function parseLoadedHostCooldownStates(raw, now = Date.now()) {
 async function hydrateImageAnalysisPersistentStates() {
     const area = getImageAnalysisStorageArea();
     if (!area) return imageAnalysisPersistentStates;
+    const loadClearSeq = hostCooldownClearSeq;
     const items = await storageGetAsync(area, IMAGE_ANALYSIS_STATE_STORAGE_KEY);
     const metaItems = await storageGetAsync(area, HOST_COOLDOWN_META_STORAGE_KEY);
+    if (loadClearSeq !== hostCooldownClearSeq) return imageAnalysisPersistentStates;
     const meta = parseHostCooldownMeta(metaItems ? metaItems[HOST_COOLDOWN_META_STORAGE_KEY] : undefined);
+    const storedHostGenerations = new Map(meta.generations);
     hostCooldownSyncEpoch = Math.max(hostCooldownSyncEpoch, meta.epoch);
     for (const [host, generation] of meta.generations) {
         hostCooldownGenerations.set(host, Math.max(hostCooldownGenerations.get(host) || 0, generation));
@@ -684,16 +702,24 @@ async function hydrateImageAnalysisPersistentStates() {
     const hostStates = parseLoadedHostCooldownStates(
         hostItems ? hostItems[HOST_COOLDOWN_STORAGE_KEY] : undefined,
     );
-    for (const [host, cooldownUntil] of hostStates) {
-        const existing = hostCooldownCache.get(host);
-        const generation = hostCooldownGenerations.get(host) || 0;
-        hostCooldownCache.set(host, {
-            retryAt: existing && existing.epoch === hostCooldownSyncEpoch && existing.generation === generation
-                ? Math.max(existing.retryAt, cooldownUntil)
-                : cooldownUntil,
-            generation,
-            epoch: hostCooldownSyncEpoch,
-        });
+    if (loadClearSeq === hostCooldownClearSeq) {
+        for (const [host, cooldownUntil] of hostStates) {
+            const currentGeneration = hostCooldownGenerations.get(host) || 0;
+            const storedGeneration = storedHostGenerations.get(host) || 0;
+            // 解除通知で世代が進んだ後に、保存遅延中の古い冷却を復活させない。
+            if (storedGeneration < currentGeneration) continue;
+            const clearedGeneration = hostCooldownClearedHosts.get(host);
+            if (Number.isFinite(clearedGeneration) && storedGeneration <= clearedGeneration) continue;
+            const existing = hostCooldownCache.get(host);
+            hostCooldownCache.set(host, {
+                retryAt: existing && existing.epoch === hostCooldownSyncEpoch && existing.generation === currentGeneration
+                    ? Math.max(existing.retryAt, cooldownUntil)
+                    : cooldownUntil,
+                generation: currentGeneration,
+                epoch: hostCooldownSyncEpoch,
+                updatedAt: Date.now(),
+            });
+        }
     }
     const raw = items ? items[IMAGE_ANALYSIS_STATE_STORAGE_KEY] : undefined;
     const loaded = parseLoadedImageAnalysisState(raw);
@@ -1297,7 +1323,9 @@ function isSameImageIdentity(recorded, current) {
  */
 function getCandidateOriginKey(url) {
     try {
-        return new URL(url, document.baseURI).origin.toLowerCase();
+        const parsed = new URL(url, document.baseURI);
+        if (!['http:', 'https:'].includes(parsed.protocol)) return '';
+        return parsed.origin.toLowerCase();
     } catch (_) {
         return '';
     }
@@ -1321,8 +1349,16 @@ function getImageAnalysisTargetKey(img) {
 
 function updateHostCooldownCache(options, now = Date.now()) {
     if (!options || !Number.isFinite(options.hostCooldownUntil) || options.hostCooldownUntil <= now) return;
-    const origin = typeof options.hostCooldownOrigin === 'string' ? options.hostCooldownOrigin : '';
-    if (!origin) return;
+    const rawOrigin = typeof options.hostCooldownOrigin === 'string' ? options.hostCooldownOrigin : '';
+    if (!rawOrigin) return;
+    let origin = '';
+    try {
+        const parsed = new URL(rawOrigin);
+        if (!['http:', 'https:'].includes(parsed.protocol)) return;
+        origin = parsed.origin.toLowerCase();
+    } catch (_) {
+        return;
+    }
     const generation = Number.isFinite(options.hostCooldownGeneration)
         ? Math.max(0, Math.floor(options.hostCooldownGeneration)) : 0;
     const epoch = Number.isFinite(options.hostCooldownEpoch)
@@ -1333,6 +1369,7 @@ function updateHostCooldownCache(options, now = Date.now()) {
         retryAt: sameGeneration ? Math.max(existing.retryAt, options.hostCooldownUntil) : options.hostCooldownUntil,
         generation,
         epoch,
+        updatedAt: now,
     });
 }
 
@@ -1358,6 +1395,7 @@ function getHostCooldownStateForUrl(url, now = Date.now()) {
     }
     return {
         origin,
+        retryAt: entry.retryAt,
         retryAfterMs: entry.retryAt - now,
         generation: entry.generation,
         epoch: entry.epoch,
@@ -1382,6 +1420,41 @@ function getHostCooldownRemaining(targetUrl, now = Date.now()) {
  * @param {number} [now]
  * @returns {boolean}
  */
+/**
+ * 候補ループ後、冷却で試せなかった候補が残っているか。
+ * 残っている場合は confirmed-empty で確定・永続化しない。
+ * @param {Array<Object|null>} failureResponses
+ * @returns {boolean}
+ */
+function hasCooledCandidateFailure(failureResponses) {
+    if (!Array.isArray(failureResponses)) return false;
+    return failureResponses.some(failure => failure &&
+        (failure.hostCooldown === true || failure.deferred === true));
+}
+
+/**
+ * 候補ループ後の最終結果を決める。冷却で未試行の候補が残る場合は、
+ * 別候補が空確定していても空確定にしない。
+ * @param {Object} input
+ * @returns {{outcome: string, failureResponse: Object|null}}
+ */
+function resolveImageAnalysisOutcome(input) {
+    const state = input || {};
+    const failures = Array.isArray(state.candidateFailureResponses) ? state.candidateFailureResponses : [];
+    let outcome = state.analysisOutcome;
+    let failureResponse = state.failureResponse || null;
+    if (outcome !== 'resolved' && failureResponse && state.sawConfirmedEmpty !== true) {
+        return { outcome: 'failure', failureResponse };
+    }
+    if (outcome !== 'resolved' && state.sawConfirmedEmpty === true && hasCooledCandidateFailure(failures)) {
+        const cooledFailure = failures.find(failure => failure &&
+            (failure.hostCooldown === true || failure.deferred === true));
+        return { outcome: 'failure', failureResponse: cooledFailure || failureResponse };
+    }
+    if (outcome !== 'resolved' && outcome !== 'confirmed-empty') outcome = 'confirmed-empty';
+    return { outcome, failureResponse };
+}
+
 function hasUsableHostCooldownCandidate(targetUrl, debugAllDetections = false, now = Date.now()) {
     if (debugAllDetections) return true; // debug の強制取得は入口ゲートを迂回する
     const urls = Array.isArray(targetUrl) ? targetUrl : [targetUrl];
@@ -1413,6 +1486,7 @@ function getCooledCandidateDecision(url, cooledOrigins, now = Date.now()) {
             analysisState: 'unresolved',
             hostCooldown: true,
             retryAfterMs: state.retryAfterMs,
+            hostCooldownUntil: state.retryAt,
             hostCooldownOrigin: state.origin || origin,
             hostCooldownGeneration: state.generation,
             hostCooldownEpoch: state.epoch,
@@ -1432,6 +1506,7 @@ function getCooledCandidateDecision(url, cooledOrigins, now = Date.now()) {
 function noteCandidateHostCooldown(options, cooledOrigins, originFallback = '', now = Date.now()) {
     if (!options || options.skipRecording === true) return;
     const origin = options.hostCooldownOrigin || originFallback || '';
+    if (!getCandidateOriginKey(origin)) return;
     if (origin && cooledOrigins) cooledOrigins.add(origin);
     if (!(options.hostCooldownUntil > now)) return;
     updateHostCooldownCache({ ...options, hostCooldownOrigin: origin }, now);
@@ -1916,7 +1991,10 @@ function getImageAnalysisFailureOptions(failureResponse, now = Date.now()) {
             Math.max(1000, retryAfterMs || 30000),
             IMAGE_ANALYSIS_HOST_COOLDOWN_RETRY_AFTER_MAX_MS,
         );
-        options.hostCooldownUntil = now + wait;
+        const absoluteUntil = Number.isFinite(failureResponse.hostCooldownUntil)
+            ? Math.min(failureResponse.hostCooldownUntil, now + IMAGE_ANALYSIS_HOST_COOLDOWN_RETRY_AFTER_MAX_MS)
+            : 0;
+        options.hostCooldownUntil = absoluteUntil > now ? absoluteUntil : now + wait;
         options.hostCooldownOrigin = origin;
         options.hostCooldownGeneration = generation;
         options.hostCooldownEpoch = epoch;
@@ -1987,6 +2065,17 @@ function aggregateImageCandidateFailureOptions(failures, now = Date.now()) {
     return result;
 }
 
+/**
+ * precheck を実行するか。キャッシュ結果の表示と debug の強制取得は
+ * 失敗抑制より優先して解析へ進める。
+ * @param {boolean} hasCachedCandidate
+ * @param {boolean} debugAllDetections
+ * @returns {boolean}
+ */
+function shouldRunImageAnalysisPrecheck(hasCachedCandidate, debugAllDetections = false) {
+    return !hasCachedCandidate && !debugAllDetections;
+}
+
 function hasCachedImageTargetResult(targetUrl, debugAllDetections = false) {
     if (debugAllDetections) return false;
     const urls = Array.isArray(targetUrl) ? targetUrl : [targetUrl];
@@ -2037,21 +2126,56 @@ function recordImageAnalysisSuccess(identity, state, targetKey) {
  */
 function handleHostCooldownClearedNotification(request) {
     if (!request || typeof request !== 'object') return false;
+    hostCooldownClearSeq += 1;
+    const notifiedAt = Number.isFinite(request.notifiedAt) ? request.notifiedAt : 0;
+    const isFreshEnough = updatedAt => !notifiedAt || !Number.isFinite(updatedAt) || updatedAt <= notifiedAt;
     if (Number.isFinite(request.epoch)) {
         hostCooldownSyncEpoch = Math.max(hostCooldownSyncEpoch, Math.floor(request.epoch));
     }
-    const host = typeof request.host === 'string' ? request.host.toLowerCase() : '';
-    const clearedAll = request.clearedAll === true || !host;
+    const host = typeof request.host === 'string' && request.host
+        ? getCandidateOriginKey(request.host)
+        : '';
+    const clearedAll = request.clearedAll === true || (!host && !Array.isArray(request.hosts));
+    const hosts = new Set();
+    if (host) hosts.add(host);
+    if (Array.isArray(request.hosts)) {
+        for (const item of request.hosts) {
+            const origin = typeof item === 'string' ? getCandidateOriginKey(item) : '';
+            if (origin) hosts.add(origin);
+        }
+    }
+    const generations = new Map();
     if (host && Number.isFinite(request.generation)) {
+        generations.set(host, Math.floor(request.generation));
+    }
+    if (Array.isArray(request.generations)) {
+        for (const entry of request.generations) {
+            if (!Array.isArray(entry) || entry.length !== 2) continue;
+            const origin = typeof entry[0] === 'string' ? getCandidateOriginKey(entry[0]) : '';
+            if (!origin || !Number.isFinite(entry[1])) continue;
+            generations.set(origin, Math.max(generations.get(origin) || 0, Math.floor(entry[1])));
+        }
+    }
+    for (const [origin, generation] of generations) {
         hostCooldownGenerations.set(
-            host,
-            Math.max(hostCooldownGenerations.get(host) || 0, Math.floor(request.generation)),
+            origin,
+            Math.max(hostCooldownGenerations.get(origin) || 0, generation),
         );
     }
     if (clearedAll) {
-        hostCooldownCache.clear();
-    } else if (host) {
-        hostCooldownCache.delete(host);
+        for (const [origin, entry] of Array.from(hostCooldownCache.entries())) {
+            if (!entry || isFreshEnough(entry.updatedAt)) hostCooldownCache.delete(origin);
+        }
+        for (const [origin, generation] of generations) {
+            hostCooldownClearedHosts.set(origin, generation);
+        }
+    } else {
+        for (const origin of hosts) {
+            const entry = hostCooldownCache.get(origin);
+            if (entry && !isFreshEnough(entry.updatedAt)) continue;
+            hostCooldownCache.delete(origin);
+            hostCooldownClearedHosts.set(origin, generations.get(origin) || (hostCooldownGenerations.get(origin) || 0));
+        }
     }
     let changed = false;
     for (const value of imageAnalysisPersistentStates.values()) {
@@ -2061,8 +2185,9 @@ function handleHostCooldownClearedNotification(request) {
         const staleByEpoch = value.hostCooldownEpoch !== hostCooldownSyncEpoch;
         const staleByGeneration = Number.isFinite(value.hostCooldownGeneration) &&
             value.hostCooldownGeneration < currentGeneration;
-        const matchesHost = clearedAll || (host && origin === host);
-        if (matchesHost || staleByEpoch || staleByGeneration) {
+        const matchesHost = clearedAll || hosts.has(origin);
+        if ((matchesHost || staleByEpoch || staleByGeneration) &&
+            (staleByEpoch || staleByGeneration || isFreshEnough(value.updatedAt))) {
             value.hostCooldownUntil = 0;
             value.hostCooldownOrigin = '';
             value.hostCooldownGeneration = currentGeneration;
@@ -2076,6 +2201,8 @@ function handleHostCooldownClearedNotification(request) {
 
 function clearAllImageAnalysisFailures() {
     hostCooldownSyncEpoch += 1;
+    hostCooldownClearSeq += 1;
+    hostCooldownClearedHosts.clear();
     imageAnalysisRetryStates = new WeakMap();
     imageCandidatePermanentFailures = new WeakMap();
     hostCooldownCache.clear();
@@ -2414,9 +2541,9 @@ async function checkImageMetadata(img, requestOptions = {}) {
 
     // 候補キャッシュがあれば、失敗抑制中でもキャッシュ結果を表示するため precheck を迂回する。
     const hasCachedCandidate = hasCachedImageTargetResult(targetUrl, debugAllDetections);
-    const precheck = hasCachedCandidate
-        ? { skip: false, reason: '', wasResolvedBefore: false }
-        : getImageAnalysisPrecheck(img, sourceIdentity, debugAllDetections, analysisTargetKey);
+    const precheck = shouldRunImageAnalysisPrecheck(hasCachedCandidate, debugAllDetections)
+        ? getImageAnalysisPrecheck(img, sourceIdentity, debugAllDetections, analysisTargetKey)
+        : { skip: false, reason: '', wasResolvedBefore: false };
     if (precheck.skip) {
         if (precheck.reason === 'persisted-empty') {
             // 同じタブで content script が入れ替わっても、確定済みの結果は再解析しない。
@@ -2704,16 +2831,19 @@ async function checkImageMetadata(img, requestOptions = {}) {
             return;
         }
 
-        if (analysisOutcome !== 'resolved' && failureResponse && !sawConfirmedEmpty) {
-            analysisOutcome = 'failure';
-            if (failureResponse.transient !== true) {
+        const resolvedOutcome = resolveImageAnalysisOutcome({
+            analysisOutcome,
+            failureResponse,
+            sawConfirmedEmpty,
+            candidateFailureResponses,
+        });
+        analysisOutcome = resolvedOutcome.outcome;
+        failureResponse = resolvedOutcome.failureResponse;
+        if (analysisOutcome === 'failure') {
+            if (failureResponse && failureResponse.transient !== true) {
                 logContentAnalysisFailure(failureResponse);
             }
             return;
-        }
-
-        if (analysisOutcome !== 'resolved' && analysisOutcome !== 'confirmed-empty') {
-            analysisOutcome = 'confirmed-empty';
         }
 
         // 取り消し後に到着した応答を結果として確定させない。

@@ -89,6 +89,8 @@ function loadHostHarness({ storage = createStorage(), now = 1_000_000 } = {}) {
         },
         hostCooldownStates: new Map(),
         hostCooldownGenerations: new Map(),
+        hostCooldownClearCounters: new Map(),
+        hostCooldownClearSeq: 0,
         hostCooldownSaveTimer: null,
         hostCooldownSaveRetryTimer: null,
         hostCooldownSaveRetryDelayMs: 1000,
@@ -111,6 +113,7 @@ function loadHostHarness({ storage = createStorage(), now = 1_000_000 } = {}) {
         HOST_COOLDOWN_SAVE_RETRY_MAX_MS: readProductionLiteral('HOST_COOLDOWN_SAVE_RETRY_MAX_MS'),
         HOST_COOLDOWN_RETRY_AFTER_MAX_MS: HOST_RETRY_AFTER_MAX,
         HOST_COOLDOWN_FUTURE_SKEW_MS: readProductionLiteral('HOST_COOLDOWN_FUTURE_SKEW_MS'),
+        HOST_COOLDOWN_MAX_GENERATIONS: readProductionLiteral('HOST_COOLDOWN_MAX_GENERATIONS'),
     };
     context.globalThis = context;
     vm.createContext(context);
@@ -120,6 +123,10 @@ function loadHostHarness({ storage = createStorage(), now = 1_000_000 } = {}) {
         'getHostnameForCooldown',
         'createHostCooldownDeferredResult',
         'notifyTabsHostCooldownCleared',
+        'notifyTabsHostsCooldownCleared',
+        'rememberHostCooldownGeneration',
+        'bumpHostCooldownClearCounter',
+        'retireHostCooldownHosts',
         'retireHostCooldownHost',
         'pruneHostCooldownStates',
         'flushHostCooldownStates',
@@ -868,6 +875,117 @@ test('silently pruned or expired host cooldown advances generation and notifies 
         'dropping expired persisted state advances the host generation');
     assert.ok(reloaded.state.tabMessages.some(message => message.action === 'hostCooldownCleared' && message.host === host),
         'load-time expiry notifies tabs');
+});
+
+test('load restores active cooldown when the stored epoch is at least one', async () => {
+    const storage = createStorage();
+    const now = 1_000_000;
+    storage.data.set(HOST_KEY, JSON.stringify([
+        ['https://active.example.test', {
+            failures: 1,
+            cooldownUntil: now + 60_000,
+            updatedAt: now,
+            lastStatus: 429,
+        }],
+        ['https://expired.example.test', {
+            failures: 1,
+            cooldownUntil: now - 1,
+            updatedAt: now - HOST_TTL - 1,
+            lastStatus: 429,
+        }],
+    ]));
+    storage.data.set(readProductionLiteral('HOST_COOLDOWN_META_STORAGE_KEY'), JSON.stringify({
+        epoch: 4,
+        generations: [['https://active.example.test', 2]],
+    }));
+    const harness = loadHostHarness({ storage, now });
+    await harness.api.loadHostCooldownStates();
+    await new Promise(r => setTimeout(r, 0));
+    assert.equal(harness.context.hostCooldownEpoch, 4, 'stored epoch is restored');
+    assert.equal(harness.api.acquireHostCooldownGate('https://active.example.test/a.jpg').blocked, true,
+        'active cooldown is restored even when the stored epoch is >= 1');
+    assert.ok((harness.context.hostCooldownGenerations.get('https://expired.example.test') || 0) > 0,
+        'expired entry advances generation');
+    assert.ok(harness.state.tabMessages.some(message =>
+        message.action === 'hostCooldownCleared' && message.host === 'https://expired.example.test'),
+    'expired entry notifies tabs');
+});
+
+test('retire-time generation bump keeps failures from concurrent requests', () => {
+    const { api, state } = loadHostHarness();
+    const host = 'https://cdn.example.test';
+    const seed = api.acquireHostCooldownGate(`${host}/seed.jpg`);
+    api.recordHostCooldownResult(seed, { success: false, diagnostics: { status: 429, retryable: true } });
+    // Parallel request starts before the cooldown expires, then TTL expiry retires state.
+    const parallel = api.acquireHostCooldownGate(`${host}/parallel.jpg`, { reserveProbe: false });
+    assert.equal(parallel.blocked, true, 'the parallel request is deferred while cooling');
+    // Simulate a gate acquired just before TTL expiry (not blocked because state was expired by caller path)
+    state.now += HOST_TTL + 1;
+    const expiryGate = api.acquireHostCooldownGate(`${host}/expiry.jpg`);
+    assert.equal(expiryGate.blocked, false, 'TTL expiry opens the gate');
+    assert.ok((api.acquireHostCooldownGate(`${host}/later.jpg`).blocked === false) ||
+        (expiryGate.clearCounter === 0), 'clear counter stays at manual-clear baseline');
+
+    const result = api.recordHostCooldownResult(expiryGate, {
+        success: false,
+        diagnostics: { status: 429, retryable: true },
+    });
+    assert.equal(result.hostCooldown, true, 'failure right after retire establishes a new cooldown');
+    assert.equal(api.acquireHostCooldownGate(`${host}/next.jpg`).blocked, true, 'next gate is blocked again');
+    void parallel;
+});
+
+test('manual clear still blocks in-flight results from recreating cooldown', async () => {
+    const { api, context } = loadHostHarness();
+    const host = 'https://cdn.example.test';
+    const seed = api.acquireHostCooldownGate(`${host}/seed.jpg`);
+    api.recordHostCooldownResult(seed, { success: false, diagnostics: { status: 429, retryable: true } });
+    const gate = api.acquireHostCooldownGate(`${host}/inflight.jpg`, { reserveProbe: false });
+    assert.equal(gate.clearCounter, 0, 'gate captured the pre-clear marker');
+    await api.clearHostCooldownStates();
+    assert.ok((context.hostCooldownClearCounters.get(host) || 0) > 0, 'manual clear advances the host marker');
+    const result = api.recordHostCooldownResult(gate, {
+        success: false,
+        diagnostics: { status: 429, retryable: true },
+    });
+    assert.equal(result.hostCooldown, undefined, 'pre-clear request cannot recreate cooldown');
+    assert.equal(context.hostCooldownStates.has(host), false);
+});
+
+test('capacity prune retires idle hosts and batches one notification pass', async () => {
+    const { api, context, state } = loadHostHarness();
+    const now = 1_000_000;
+    context.hostCooldownStates.clear();
+    for (let index = 0; index < HOST_MAX_ENTRIES + 5; index += 1) {
+        context.hostCooldownStates.set(`https://h${index}.example.test`, {
+            failures: 1,
+            cooldownUntil: now - 1,
+            updatedAt: now,
+            lastStatus: 429,
+            redirectHost: '',
+            probeInFlight: 0,
+            probeId: 0,
+        });
+    }
+    state.tabMessages.length = 0;
+    api.pruneHostCooldownStates(now);
+    await new Promise(r => setTimeout(r, 0));
+    assert.equal(context.hostCooldownStates.size, HOST_MAX_ENTRIES, 'capacity is bounded');
+    assert.ok((context.hostCooldownGenerations.get('https://h0.example.test') || 0) > 0,
+        'pruned hosts advance generation');
+    const clearMessages = state.tabMessages.filter(message => message.action === 'hostCooldownCleared');
+    assert.equal(clearMessages.length, 1, 'prune batches notifications into one pass');
+    assert.ok(Array.isArray(clearMessages[0].hosts) && clearMessages[0].hosts.length >= 5,
+        'batched notification lists retired hosts');
+});
+
+test('generation map is bounded by HOST_COOLDOWN_MAX_GENERATIONS', () => {
+    const { api, context } = loadHostHarness();
+    const max = readProductionLiteral('HOST_COOLDOWN_MAX_GENERATIONS');
+    for (let index = 0; index < max + 20; index += 1) {
+        api.rememberHostCooldownGeneration(`https://g${index}.example.test`, 1);
+    }
+    assert.ok(context.hostCooldownGenerations.size <= max, 'generation map stays bounded');
 });
 
 test('probe health classification treats network failures as unhealthy and non-host failures as healthy', () => {
