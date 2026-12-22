@@ -687,3 +687,15 @@ test('a free-text EXIF comment alone stays hidden', () => {
     assert.deepEqual(Object.keys(gated.metadata), []);
     assert.equal(gated.analysisState, 'confirmed-empty');
 });
+
+test('display gate marks downgraded results so candidate search continues', () => {
+    const gate = loadBackgroundGate();
+    const gated = gate.applyMetadataDisplayGate({
+        success: true,
+        analysisState: 'resolved',
+        parserState: 'resolved',
+        metadata: { Software: 'some editor' },
+    });
+    assert.equal(gated.analysisState, 'confirmed-empty');
+    assert.equal(gated.displaySuppressed, true, 'the production gate emits the suppression marker');
+});

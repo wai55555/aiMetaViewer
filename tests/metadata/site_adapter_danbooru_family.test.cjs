@@ -249,6 +249,8 @@ test('content.js routes adapter-reported video originals into the video path', (
     // 候補列もアダプターから取り、動画側が順に試す。
     assert.match(contentSource, /function getAdapterVideoCandidates\(element\)/);
     assert.match(contentSource, /const list = adapter\.videoCandidates\(element\);/);
+    assert.ok(contentSource.includes("document.querySelectorAll('img')).some(img => isVideoLinkedThumbnail(img))"));
+    assert.ok(uiSource.includes("querySelectorAll?.('video, img')"));
     assert.match(uiSource, /function videoAnalysisCandidates\(element, url\)/);
     assert.match(uiSource, /for \(const \[candidateIndex, candidate\] of candidates\.entries\(\)\)/);
     // 存在するが空（confirmed-empty）のときは次の候補へ進まない。

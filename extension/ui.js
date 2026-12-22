@@ -3552,6 +3552,7 @@ function showHostCooldownNotice(host, retryAfterMs) {
         notice.style.cssText = 'position:fixed;right:16px;bottom:16px;z-index:2147483646;padding:8px 12px;border-radius:6px;background:#7a3e00;color:#fff;font-size:12px;box-shadow:0 2px 8px rgba(0,0,0,.35);';
         document.body.appendChild(notice);
     }
+    notice.dataset.host = host;
     const seconds = Math.max(1, Math.ceil(retryAfterMs / 1000));
     notice.textContent = `AI Meta Viewer: ${host} is temporarily rate limited (retry in ${seconds}s)`;
     if (notice._aiMetaViewerTimer) clearTimeout(notice._aiMetaViewerTimer);
@@ -3560,10 +3561,11 @@ function showHostCooldownNotice(host, retryAfterMs) {
     }, retryAfterMs + 1000);
 }
 
-function hideHostCooldownNotice() {
+function hideHostCooldownNotice(host) {
     if (typeof document === 'undefined') return;
     const notice = document.getElementById('ai-meta-host-cooldown-notice');
     if (!notice) return;
+    if (host && notice.dataset.host && notice.dataset.host !== host) return;
     if (notice._aiMetaViewerTimer) clearTimeout(notice._aiMetaViewerTimer);
     if (notice.parentNode) notice.parentNode.removeChild(notice);
 }
@@ -4433,7 +4435,7 @@ function collectVideoElements(rootNode, output = new Set()) {
         if (parentVideo) output.add(parentVideo);
     }
     if (rootNode.tagName === 'IMG' && isVideoLinkedThumbnail(rootNode)) output.add(rootNode);
-    rootNode.querySelectorAll?.('video, a[href] img').forEach(element => {
+    rootNode.querySelectorAll?.('video, img').forEach(element => {
         if (element.tagName === 'VIDEO' || isVideoLinkedThumbnail(element)) output.add(element);
     });
     return output;

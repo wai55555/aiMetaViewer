@@ -141,6 +141,7 @@ function loadHostHarness({ storage = createStorage(), now = 1_000_000 } = {}) {
         'notifyTabsHostCooldownCleared',
         'notifyTabsHostsCooldownCleared',
         'getHostPacingState',
+        'buildImageMetadataSuccessResult',
         'pruneHostPacingStates',
         'decayHostPacingPenalty',
         'getHostPacingIntervalMs',
@@ -1071,6 +1072,47 @@ test('pacing releases slots on fetch errors and records 429 from paced fetch', a
     context.setTimeout = realSetTimeout;
 });
 
+test('image response shapes preserve empty and unsupported-format kinds', async () => {
+    const { api, context } = loadHostHarness();
+    const empty = api.buildImageMetadataSuccessResult({}, 'empty-confirmed');
+    assert.equal(empty.analysisState, 'confirmed-empty');
+    assert.equal(empty.parserState, 'empty-confirmed');
+    const unsupported = api.buildImageMetadataSuccessResult({}, 'unsupported-format');
+    assert.equal(unsupported.analysisState, 'confirmed-empty');
+    assert.equal(unsupported.parserState, 'unsupported-format');
+    const resolved = api.buildImageMetadataSuccessResult({ prompt: 'x' }, 'resolved');
+    assert.equal(resolved.metadata.prompt, 'x');
+    assert.equal(resolved.parserState, 'resolved');
+
+    context.metadataCache = { get: async () => ({ cacheEntryState: 'unsupported-format' }) };
+    context.resolveImageCacheRead = cachedMetadata => ({ cachedMetadata, skipResult: null });
+    context.settings = {};
+    context.STEALTH_CANDIDATE_STATE = 'stealth-candidate';
+    context.isDebugDetectionEnabled = () => false;
+    context.getAnalysisContext = () => null;
+    const cached = await api.readCachedImageMetadataForRequest('https://cdn.example.test/a.png', {});
+    assert.equal(cached.analysisState, 'confirmed-empty');
+    assert.equal(cached.parserState, 'unsupported-format', 'cached unsupported-format survives the return path');
+});
+
+test('pacing prune keeps origins with future nextAllowedAt or penalty', () => {
+    const { api, context } = loadHostHarness();
+    const host = 'https://cdn.example.test';
+    const state = api.getHostPacingState(host);
+    state.nextAllowedAt = 1_000_000 + 60_000;
+    state.updatedAt = 0;
+    api.pruneHostPacingStates(1_000_000);
+    assert.equal(context.hostPacingStates.has(host), true, 'an origin still waiting for pacing is retained');
+    state.nextAllowedAt = 0;
+    state.penaltyLevel = 2;
+    api.pruneHostPacingStates(2_000_000);
+    assert.equal(context.hostPacingStates.has(host), true, 'an origin under penalty is retained');
+    state.penaltyLevel = 0;
+    state.updatedAt = 0;
+    api.pruneHostPacingStates(3_000_000);
+    assert.equal(context.hostPacingStates.has(host), false, 'idle expired origins are pruned');
+});
+
 test('same-origin pacing spaces requests and penalizes 429 without delaying other origins', async () => {
     const { api, context, state } = loadHostHarness();
     const starts = [];
@@ -1175,6 +1217,14 @@ test('pacing wait abort does not extend cooldown or count as a timeout', async (
     state.now = before + 100;
     context.hostPacingStates.set(host, { nextAllowedAt: state.now + 60_000, inflight: 0, penaltyLevel: 0, lastPenaltyAt: 0 });
     let fetchCalls = 0;
+    const alarmCreated = [];
+    context.chrome = {
+        runtime: {},
+        alarms: {
+            create: (name, info) => { alarmCreated.push({ name, info }); return Promise.resolve(); },
+            clear: () => Promise.resolve(),
+        },
+    };
     context.fetch = async () => { fetchCalls += 1; throw new Error('must not fetch'); };
     context.setTimeout = (fn, ms) => {
         if (ms === 10000) Promise.resolve().then(fn);
@@ -1187,6 +1237,26 @@ test('pacing wait abort does not extend cooldown or count as a timeout', async (
     assert.equal(after.cooldownUntil, before, 'the cooldown deadline is unchanged');
     assert.equal(after.probeInFlight, 0, 'the probe marker is released');
     assert.equal(after.lastStatus, 429, 'the last status is not replaced by timeout');
+    const rescheduled = alarmCreated.find(entry => entry.name === context.HOST_COOLDOWN_ALARM_PREFIX + host);
+    assert.ok(rescheduled, 'a pacing-wait abort reschedules the alarm');
+    assert.ok(rescheduled.info.when >= state.now, 'the rescheduled alarm waits for the pacing release');
+});
+
+test('network exception probes also count toward the failure limit', async () => {
+    const { api, context, state } = loadHostHarness();
+    const host = 'https://cdn.example.test';
+    const gate = api.acquireHostCooldownGate(`${host}/a.jpg`);
+    api.recordHostCooldownResult(gate, { success: false, diagnostics: { status: 429, retryable: true } });
+    context.fetch = async () => { throw new TypeError('connection reset'); };
+    const limit = context.HOST_COOLDOWN_PROBE_FAILURE_LIMIT;
+    for (let i = 0; i < limit; i += 1) {
+        const current = context.hostCooldownStates.get(host);
+        if (!current) break;
+        state.now = current.cooldownUntil + 100;
+        await api.handleHostCooldownAlarm({ name: context.HOST_COOLDOWN_ALARM_PREFIX + host });
+    }
+    assert.equal(context.hostCooldownStates.has(host), false,
+        'repeated network probe failures release the host at the same limit');
 });
 
 test('successful alarm probe clears cooldown and notifies tabs', async () => {
@@ -1237,10 +1307,11 @@ test('host pacing state map is bounded', () => {
 
 test('pacing enforces per-origin in-flight concurrency and releases slots', async () => {
     const { api, context } = loadHostHarness();
-    context.Date = Date;
-    context.setTimeout = setTimeout;
-    context.clearTimeout = clearTimeout;
-    context.HOST_PACING_DEFAULT_INTERVAL_MS = 20;
+    // 間隔を 0 にして、上限だけが3本目を止めることを確かめる。
+    context.HOST_PACING_DEFAULT_INTERVAL_MS = 0;
+    const timers = [];
+    context.setTimeout = (fn, ms) => { timers.push({ fn, ms }); return timers.length; };
+    context.clearTimeout = () => {};
     const host = 'https://cdn.example.test';
     const resolvers = [];
     let calls = 0;
@@ -1253,17 +1324,63 @@ test('pacing enforces per-origin in-flight concurrency and releases slots', asyn
         api.pacedFetch(`${host}/b.jpg`, {}),
         api.pacedFetch(`${host}/c.jpg`, {}),
     ];
-    const waitFor = async (predicate) => {
-        for (let i = 0; i < 100 && !predicate(); i += 1) await new Promise(r => setTimeout(r, 10));
-    };
-    await waitFor(() => calls >= 2);
-    assert.equal(calls, 2, 'the third request waits for an in-flight slot');
+    for (let i = 0; i < 6; i += 1) await Promise.resolve();
+    assert.equal(calls, 2, 'with zero spacing the in-flight cap alone stops the third request');
+    assert.ok(timers.length > 0, 'the waiting request registers a pacing wait');
     resolvers.shift()();
-    await new Promise(r => setTimeout(r, 30));
+    while (timers.length > 0) timers.shift().fn();
+    for (let i = 0; i < 6; i += 1) await Promise.resolve();
     assert.equal(calls, 3, 'releasing a slot admits the waiting request');
     while (resolvers.length > 0) resolvers.shift()();
     await Promise.all(pending);
     assert.equal(context.hostPacingStates.get(host).inflight, 0, 'all slots are released');
+});
+
+test('probeFailures and probeUrl persist across reload and continue the limit', async () => {
+    const storage = createStorage();
+    const { api, context, state } = loadHostHarness({ storage });
+    const host = 'https://cdn.example.test';
+    const probeUrl = `${host}/a.jpg`;
+    const gate = api.acquireHostCooldownGate(probeUrl);
+    api.recordHostCooldownResult(gate, { success: false, diagnostics: { status: 429, retryable: true } });
+    context.fetch = async () => ({ ok: false, status: 403, headers: { get: () => null }, body: { cancel: async () => {} } });
+    state.now = context.hostCooldownStates.get(host).cooldownUntil + 100;
+    await api.handleHostCooldownAlarm({ name: context.HOST_COOLDOWN_ALARM_PREFIX + host });
+    assert.equal(context.hostCooldownStates.get(host).probeFailures, 1);
+    await api.flushHostCooldownStates();
+
+    const reloaded = loadHostHarness({ storage, now: state.now + 1000 });
+    reloaded.context.fetch = context.fetch;
+    await reloaded.api.loadHostCooldownStates();
+    const restored = reloaded.context.hostCooldownStates.get(host);
+    assert.ok(restored, 'cooldown state is restored');
+    assert.equal(restored.probeUrl, probeUrl, 'probeUrl survives reload');
+    assert.equal(restored.probeFailures, 1, 'probeFailures survives reload');
+    reloaded.state.now = restored.cooldownUntil + 100;
+    await reloaded.api.handleHostCooldownAlarm({ name: reloaded.context.HOST_COOLDOWN_ALARM_PREFIX + host });
+    assert.equal(reloaded.context.hostCooldownStates.get(host).probeFailures, 2,
+        'failure counting continues after reload');
+});
+
+test('started notification snapshots generation and timestamp before tab delivery', async () => {
+    const { api, context, state } = loadHostHarness();
+    let resolveQuery;
+    const originalQuery = context.browserAPI.tabs.query;
+    context.browserAPI.tabs.query = () => new Promise(resolve => { resolveQuery = () => resolve([{ id: 1 }]); });
+    const host = 'https://cdn.example.test';
+    const startedAt = state.now;
+    const gate = api.acquireHostCooldownGate(`${host}/a.jpg`);
+    api.recordHostCooldownResult(gate, { success: false, diagnostics: { status: 429, retryable: true } });
+    // Mutate state while tabs.query is pending: the message must keep the event snapshot.
+    context.hostCooldownGenerations.set(host, 77);
+    state.now += 9999;
+    resolveQuery();
+    await new Promise(r => setTimeout(r, 0));
+    context.browserAPI.tabs.query = originalQuery;
+    const message = state.tabMessages.find(entry => entry.action === 'hostCooldownStarted');
+    assert.ok(message);
+    assert.equal(message.generation, 0, 'generation is fixed at event time');
+    assert.equal(message.startedAt, startedAt, 'startedAt is fixed at event time');
 });
 
 test('probe health classification treats network failures as unhealthy and non-host failures as healthy', () => {

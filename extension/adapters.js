@@ -173,7 +173,7 @@ const DANBOORU_VIDEO_TAGS = /(?:^|\s)(?:video|animated)(?:\s|$)/;
 // /180x180/<shortId>.jpg のようにディレクトリを持たない。どちらも原本は
 // /original/<prefix><id>.<ext> になる。
 const DANBOORU_THUMB_PATTERN =
-    /\/\/([^/]+)\/(?:180x180|inline-preview|preview|sample)\/(?:([0-9a-f]{2})\/([0-9a-f]{2})\/)?(?:sample-)?([A-Za-z0-9_-]+)\.[a-z0-9]+/i;
+    /\/\/([^/]+)\/(?:180x180|inline-preview|preview|sample)\/(?:([0-9a-f]{2})\/([0-9a-f]{2})\/(?:sample-)?([0-9a-f]{32})|([A-Za-z0-9]{12}))\.[a-z0-9]+/i;
 
 /**
  * サムネイル URL から原本の候補を作る。
@@ -186,7 +186,7 @@ function danbooruOriginalCandidates(src, extensions = DANBOORU_ORIGINAL_EXTENSIO
     const host = match[1];
     const dirA = match[2];
     const dirB = match[3];
-    const fileId = match[4];
+    const fileId = match[4] || match[5];
     const directoryPrefix = dirA && dirB ? `${dirA}/${dirB}/` : '';
     return extensions.map(ext => `https://${host}/original/${directoryPrefix}${fileId}.${ext}`);
 }

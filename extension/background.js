@@ -521,7 +521,11 @@ async function notifyTabsHostCooldownCleared(host, options) {
             clearedAll: opts.clearedAll === true || !host,
             epoch: Number.isFinite(opts.epoch) ? opts.epoch : hostCooldownEpoch,
             notifiedAt: Number.isFinite(opts.notifiedAt) ? opts.notifiedAt : Date.now(),
-            ...(host ? { generation: hostCooldownGenerations.get(host) || 0 } : {}),
+            ...(host ? {
+                generation: Number.isFinite(opts.generation)
+                    ? Math.max(0, Math.floor(opts.generation))
+                    : (hostCooldownGenerations.get(host) || 0),
+            } : {}),
         };
         for (const tab of tabs || []) {
             if (!tab || tab.id == null) continue;
@@ -590,7 +594,10 @@ function retireHostCooldownHosts(hosts, options) {
     }
     for (const [host] of entries) clearHostCooldownAlarm(host);
     if (entries.length > 0 && options?.notify !== false) {
-        void notifyTabsHostsCooldownCleared(entries, { epoch: hostCooldownEpoch });
+        void notifyTabsHostsCooldownCleared(entries, {
+            epoch: hostCooldownEpoch,
+            notifiedAt: options?.notifiedAt || Date.now(),
+        });
     }
     return entries;
 }
@@ -779,8 +786,17 @@ async function waitForHostCooldownInit() {
  * @returns {Object}
  */
 function pruneHostPacingStates(now = Date.now()) {
+    const isActive = state => Boolean(state) && (
+        (state.inflight || 0) > 0 ||
+        (Number(state.nextAllowedAt) || 0) > now ||
+        (Number(state.penaltyLevel) || 0) > 0
+    );
     for (const [origin, state] of Array.from(hostPacingStates.entries())) {
-        if (!state || (state.inflight || 0) === 0 && now - (state.updatedAt || 0) >= HOST_PACING_STATE_TTL_MS) {
+        if (!state) {
+            hostPacingStates.delete(origin);
+            continue;
+        }
+        if (!isActive(state) && now - (state.updatedAt || 0) >= HOST_PACING_STATE_TTL_MS) {
             hostPacingStates.delete(origin);
         }
     }
@@ -788,7 +804,7 @@ function pruneHostPacingStates(now = Date.now()) {
         let oldestOrigin = '';
         let oldestAt = Infinity;
         for (const [origin, state] of hostPacingStates.entries()) {
-            if (!state || (state.inflight || 0) > 0) continue;
+            if (!state || isActive(state)) continue;
             const at = Number(state.updatedAt) || 0;
             if (at < oldestAt) {
                 oldestAt = at;
@@ -990,17 +1006,22 @@ async function notifyTabsHostCooldownStarted(host, state, options) {
     const opts = options || {};
     try {
         if (!browserAPI?.tabs?.query || !browserAPI?.tabs?.sendMessage) return;
+        const startedAt = Number.isFinite(opts.startedAt) ? opts.startedAt : Date.now();
+        const generation = Number.isFinite(opts.generation)
+            ? Math.max(0, Math.floor(opts.generation))
+            : (hostCooldownGenerations.get(host) || 0);
+        const epoch = Number.isFinite(opts.epoch) ? opts.epoch : hostCooldownEpoch;
+        const retryAfterMs = Math.max(0, (Number(state.cooldownUntil) || 0) - startedAt);
         const tabs = await browserAPI.tabs.query({});
-        const retryAfterMs = Math.max(0, (Number(state.cooldownUntil) || 0) - Date.now());
         const message = {
             action: 'hostCooldownStarted',
             host,
             retryAfterMs,
             cooldownUntil: state.cooldownUntil,
             status: Number.isInteger(state.lastStatus) ? state.lastStatus : undefined,
-            generation: hostCooldownGenerations.get(host) || 0,
-            epoch: Number.isFinite(opts.epoch) ? opts.epoch : hostCooldownEpoch,
-            startedAt: Date.now(),
+            generation,
+            epoch,
+            startedAt,
         };
         for (const tab of tabs || []) {
             if (!tab || tab.id == null) continue;
@@ -1083,9 +1104,16 @@ async function probeHostCooldownAfterAlarm(host) {
             clearTimeout(timer);
             return false;
         }
+        const previousProbeFailures = hostCooldownStates.get(host)?.probeFailures || 0;
+        const nextProbeFailures = previousProbeFailures + 1;
+        if (nextProbeFailures >= HOST_COOLDOWN_PROBE_FAILURE_LIMIT) {
+            clearHostCooldownHost(host);
+            return true;
+        }
         result = {
             success: false,
             timedOut: error?.name === 'AbortError',
+            probeFailures: nextProbeFailures,
             diagnostics: {
                 category: 'acquisition',
                 errorType: error?.name === 'AbortError' ? 'timeout' : 'network',
@@ -1271,7 +1299,11 @@ function clearHostCooldownHost(host, options) {
     hostCooldownClearSeq += 1;
     scheduleHostCooldownSave();
     if (opts.notify !== false) {
-        void notifyTabsHostCooldownCleared(host, { epoch: hostCooldownEpoch });
+        void notifyTabsHostCooldownCleared(host, {
+            epoch: hostCooldownEpoch,
+            generation: hostCooldownGenerations.get(host) || 0,
+            notifiedAt: opts.notifiedAt || Date.now(),
+        });
     }
     const redirectHost = previousState && typeof previousState.redirectHost === 'string'
         ? previousState.redirectHost : '';
@@ -1418,8 +1450,19 @@ function recordHostCooldownResult(hostGate, result) {
         scheduleHostCooldownSave();
         scheduleHostCooldownAlarm(primaryHost, cooldownUntil + 50);
         if (host !== primaryHost) scheduleHostCooldownAlarm(host, cooldownUntil + 50);
-        void notifyTabsHostCooldownStarted(primaryHost, updatedState);
-        if (host !== primaryHost) void notifyTabsHostCooldownStarted(host, updatedState);
+        const startedAt = now;
+        void notifyTabsHostCooldownStarted(primaryHost, updatedState, {
+            startedAt,
+            generation: hostCooldownGenerations.get(primaryHost) || 0,
+            epoch: hostCooldownEpoch,
+        });
+        if (host !== primaryHost) {
+            void notifyTabsHostCooldownStarted(host, updatedState, {
+                startedAt,
+                generation: hostCooldownGenerations.get(host) || 0,
+                epoch: hostCooldownEpoch,
+            });
+        }
         result.hostCooldown = true;
         result.retryAfterMs = delay;
         result.hostCooldownOrigin = primaryHost;
@@ -1465,7 +1508,11 @@ async function clearHostCooldownStates() {
     for (const host of Array.from(hostCooldownStates.keys())) clearHostCooldownAlarm(host);
     hostCooldownStates = new Map();
     hostCooldownNeedsSave = true;
-    void notifyTabsHostCooldownCleared('', { clearedAll: true, epoch: hostCooldownEpoch });
+    void notifyTabsHostCooldownCleared('', {
+        clearedAll: true,
+        epoch: hostCooldownEpoch,
+        notifiedAt: Date.now(),
+    });
     await flushHostCooldownStates();
 }
 
@@ -1545,7 +1592,13 @@ async function readCachedImageMetadataForRequest(imageUrl, entry) {
     }
     if (cachedMetadata.cacheEntryState === 'empty-confirmed' ||
         cachedMetadata.cacheEntryState === 'unsupported-format') {
-        return { success: true, metadata: {}, cached: true };
+        return {
+            success: true,
+            metadata: {},
+            analysisState: 'confirmed-empty',
+            cached: true,
+            parserState: cachedMetadata.cacheEntryState,
+        };
     }
     if (Object.keys(cachedMetadata).length === 0) {
         if (!isSafetensorsUrl) return null;
@@ -2970,7 +3023,7 @@ async function probePngInfo(imageUrl) {
                 releaseHostCooldownProbe(hostGate);
                 hostResultRecorded = true;
             }
-            return rememberPngInfoProbe(imageUrl, { success: false, pacingWait: true });
+            return { success: false, pacingWait: true };
         }
         const errorType = error?.name === 'AbortError' ? 'timeout' : 'unknown';
         if (hostGate && typeof recordHostCooldownResult === 'function') {
@@ -3485,6 +3538,32 @@ function hasDisplayableMetadata(metadata) {
  * @param {Object} result - handleFetchImageMetadata の戻り値
  * @returns {Object} - 表示ゲート適用後の結果
  */
+/**
+ * 画像取得の最終応答を組み立てる。空結果と未対応形式は種別を content へ残し、
+ * 候補打ち切りの判断材料にする。
+ * @param {Object} metadata
+ * @param {string|undefined} metadataState
+ * @returns {Object}
+ */
+function buildImageMetadataSuccessResult(metadata, metadataState) {
+    const result = {
+        success: true,
+        metadata,
+        ...(metadata?.metadataPartial === true ? { metadataPartial: true } : {}),
+        ...(metadata?.__debugDetection ? { debug: metadata.__debugDetection } : {}),
+    };
+    if (metadataState === 'empty-confirmed' || metadataState === 'unsupported-format') {
+        return {
+            ...result,
+            metadata: {},
+            analysisState: 'confirmed-empty',
+            parserState: metadataState,
+        };
+    }
+    if (metadataState) result.parserState = metadataState;
+    return result;
+}
+
 function applyMetadataDisplayGate(result) {
     if (!result || typeof result !== 'object') return result;
     if (result.success !== true) return result;
@@ -4989,6 +5068,7 @@ async function handleFetchVideoMetadata(videoUrl, signal, cacheUrl, options = {}
             if (offset + length <= body.bytes.length) return body.bytes.subarray(offset, offset + length);
             return null;
         } catch (error) {
+            if (error?.pacingWait === true) throw error;
             if (timedOut && !signal?.aborted) {
                 const timeoutError = new Error('Video metadata request timed out.');
                 timeoutError.name = 'TimeoutError';
@@ -5144,6 +5224,14 @@ async function handleFetchVideoMetadata(videoUrl, signal, cacheUrl, options = {}
                         rangeIdentityUnavailable ? 'range-representation-unverified' : 'metadata-not-complete',
         });
     } catch (error) {
+        if (error?.pacingWait === true) {
+            return {
+                success: false,
+                analysisState: 'cancelled',
+                pacingWait: true,
+                diagnostics: { category: 'cancelled', phase: 'background', errorType: 'abort', retryable: true },
+            };
+        }
         if (error?.name === 'TimeoutError' && !signal?.aborted) {
             debugLog({ category: 'acquisition', phase: 'background', errorType: 'timeout', urlId, retryable: true });
             return {
@@ -7525,14 +7613,17 @@ async function handleFetchImageMetadata(imageUrl) {
                 });
             }
         }
-        return {
-            success: true,
-            metadata,
-            ...(metadata.metadataPartial === true ? { metadataPartial: true } : {}),
-            ...(metadata.__debugDetection ? { debug: metadata.__debugDetection } : {}),
-        };
+        return buildImageMetadataSuccessResult(metadata, metadataState);
 
     } catch (error) {
+        if (error?.pacingWait === true) {
+            return {
+                success: false,
+                analysisState: 'cancelled',
+                pacingWait: true,
+                diagnostics: { category: 'cancelled', phase: 'background', errorType: 'abort', retryable: true },
+            };
+        }
         const status = Number.isInteger(error?.status) ? error.status : undefined;
         debugLog({
             category: 'acquisition',

@@ -626,7 +626,7 @@ test('a moved video that is still connected keeps its video state', () => {
         nodeType: 1,
         tagName: 'DIV',
         isConnected: true,
-        querySelectorAll: selector => (selector === 'video, a[href] img' ? [moved, gone] : []),
+        querySelectorAll: selector => (selector === 'video, img' ? [moved, gone] : []),
     };
 
     harness.context.__video.cleanupRemovedVideoNode(moved);

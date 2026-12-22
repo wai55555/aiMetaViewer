@@ -1193,6 +1193,43 @@ test('stale hostCooldownStarted after a clear is discarded, new starts apply', (
     });
     assert.equal(fresh, true, 'a new start after the clear applies');
     assert.ok(getHostCooldownStateForUrl('https://cdn.example.test/a.jpg', now + 200));
+
+    // Older epoch is rejected.
+    assert.equal(handleHostCooldownStartedNotification({
+        action: 'hostCooldownStarted',
+        host: 'https://cdn.example.test',
+        cooldownUntil: now + 60_000,
+        retryAfterMs: 60_000,
+        generation: 99,
+        epoch: 2,
+        startedAt: now + 500,
+    }), false, 'older epoch starts are discarded');
+
+    // clearedAll timestamp is consulted even without epoch advancement.
+    handleHostCooldownClearedNotification({
+        action: 'hostCooldownCleared',
+        clearedAll: true,
+        epoch: 3,
+        notifiedAt: now + 1000,
+    });
+    assert.equal(handleHostCooldownStartedNotification({
+        action: 'hostCooldownStarted',
+        host: 'https://other.example.test',
+        cooldownUntil: now + 60_000,
+        retryAfterMs: 60_000,
+        generation: 0,
+        epoch: 3,
+        startedAt: now + 900,
+    }), false, 'clearedAll timestamp rejects starts older than the clear');
+    assert.equal(handleHostCooldownStartedNotification({
+        action: 'hostCooldownStarted',
+        host: 'https://other.example.test',
+        cooldownUntil: now + 60_000,
+        retryAfterMs: 60_000,
+        generation: 0,
+        epoch: 3,
+        startedAt: now + 1000,
+    }), true, 'a start in the same millisecond after clear is accepted');
 });
 
 test('cooldown clear re-observes elements by failed origin and viewport, not by enqueue-all', () => {
@@ -1225,11 +1262,23 @@ test('cooldown clear re-observes elements by failed origin and viewport, not by 
     };
     context.videoSelectedSources = new Map();
     context.videoSelectedSources.set(video, 'https://cooled.example.test/v.mp4');
+    context.window = {
+        SiteAdapters: [{
+            match: () => true,
+            resolve: () => { throw new Error('resolve must not run during requeue matching'); },
+            videoCandidates: () => { throw new Error('videoCandidates must not run during requeue matching'); },
+        }],
+    };
     context.pendingVideoAnalyses = new Map();
     context.runningVideoAnalyses = new Set();
+    const running = makeImg({ src: 'https://cooled.example.test/busy.jpg' });
+    running.isConnected = true;
+    const disconnected = makeImg({ src: 'https://cooled.example.test/off.jpg' });
+    disconnected.isConnected = false;
+    context.viewportAnalysisQueue.running.set(running, {});
     context.document = {
         baseURI: 'https://display.example.test/',
-        querySelectorAll: () => [matching, unrelated, video, processed],
+        querySelectorAll: () => [matching, unrelated, video, processed, running, disconnected],
     };
     const count = reobserveCooledElementsAfterClear(new Set([cooledOrigin]), false);
     assert.equal(count, 2, 'the failed-origin image and the cooled video are re-observed');

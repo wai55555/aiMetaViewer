@@ -2161,8 +2161,10 @@ function handleHostCooldownStartedNotification(request) {
     const requestGeneration = Number.isFinite(request.generation) ? Math.floor(request.generation) : 0;
     if (requestEpoch < hostCooldownSyncEpoch) return false;
     if (requestGeneration < (hostCooldownGenerations.get(host) || 0)) return false;
-    const clearedAt = hostCooldownClearedAt.get(host) || 0;
-    if (Number.isFinite(request.startedAt) && clearedAt > 0 && request.startedAt <= clearedAt) return false;
+    const hostClearedAt = hostCooldownClearedAt.get(host) || 0;
+    const globalClearedAt = hostCooldownClearedAt.get('') || 0;
+    const clearedAt = Math.max(hostClearedAt, globalClearedAt);
+    if (Number.isFinite(request.startedAt) && clearedAt > 0 && request.startedAt < clearedAt) return false;
     hostCooldownStartedHosts.set(host, {
         cooldownUntil: Number.isFinite(request.cooldownUntil) ? request.cooldownUntil : 0,
         retryAfterMs: Number.isFinite(request.retryAfterMs) ? request.retryAfterMs : 0,
@@ -2197,19 +2199,21 @@ function handleHostCooldownStartedNotification(request) {
  * @param {string} host
  * @param {number} retryAfterMs
  */
-function hideHostCooldownNotice() {
-    const hide = () => {
-        try {
-            if (typeof window.hideHostCooldownNotice === 'function') window.hideHostCooldownNotice();
-        } catch (_) { /* ignore */ }
-    };
+function hideHostCooldownNotice(host) {
+    // UI がまだ読み込まれていないなら通知も無い。ここで遅延注入はしない。
     try {
-        if (typeof ensureLazyUiModule === 'function') {
-            ensureLazyUiModule().then(hide).catch(() => {});
-            return;
+        if (typeof window !== 'undefined' && typeof window.hideHostCooldownNotice === 'function') {
+            window.hideHostCooldownNotice(host || '');
         }
     } catch (_) { /* ignore */ }
-    hide();
+}
+
+function hideAllHostCooldownNotices() {
+    try {
+        if (typeof window !== 'undefined' && typeof window.hideHostCooldownNotice === 'function') {
+            window.hideHostCooldownNotice();
+        }
+    } catch (_) { /* ignore */ }
 }
 
 function showHostCooldownNotice(host, retryAfterMs) {
@@ -2271,6 +2275,11 @@ function handleHostCooldownClearedNotification(request) {
     }
     const clearTime = Number.isFinite(request.notifiedAt) ? request.notifiedAt : Date.now();
     for (const origin of hosts) hostCooldownClearedAt.set(origin, clearTime);
+    while (hostCooldownClearedAt.size > 200) {
+        const oldest = hostCooldownClearedAt.keys().next().value;
+        if (oldest === undefined) break;
+        hostCooldownClearedAt.delete(oldest);
+    }
     if (clearedAll) {
         hostCooldownStartedHosts.clear();
         hostCooldownClearedAt.set('', clearTime);
@@ -2313,7 +2322,8 @@ function handleHostCooldownClearedNotification(request) {
     if (clearedAll || hosts.size > 0) {
         try {
             reobserveCooledElementsAfterClear(hosts, clearedAll);
-            hideHostCooldownNotice();
+            if (clearedAll) hideAllHostCooldownNotices();
+            else for (const origin of hosts) hideHostCooldownNotice(origin);
         } catch (_) { /* 再投入できなくても他へ影響させない */ }
     }
     return changed;
@@ -2347,25 +2357,14 @@ function elementMatchesClearedHosts(element, hosts) {
 function collectElementCandidateOrigins(element) {
     const origins = new Set();
     const add = value => {
-        if (typeof value === 'string') {
-            const origin = getCandidateOriginKey(value);
-            if (origin) origins.add(origin);
-            return;
-        }
-        if (Array.isArray(value)) {
-            for (const item of value) add(item);
-        }
+        if (typeof value !== 'string' || !value) return;
+        const origin = getCandidateOriginKey(value);
+        if (origin) origins.add(origin);
     };
     add(element?.currentSrc || element?.src || '');
-    if (typeof window !== 'undefined' && Array.isArray(window.SiteAdapters)) {
-        for (const adapter of window.SiteAdapters) {
-            try {
-                if (typeof adapter?.match !== 'function' || adapter.match() !== true) continue;
-                if (typeof adapter.videoCandidates === 'function') add(adapter.videoCandidates(element));
-                if (element?.tagName === 'IMG' && typeof adapter.resolve === 'function') add(adapter.resolve(element));
-            } catch (_) { /* アダプター失敗は照合を止めない */ }
-        }
-    }
+    // 解決済みキャッシュだけを見る。ここでアダプターを呼ぶと、無関係な要素まで
+    // API 照会などの副作用を起こすため、未解決要素は自然契機に任せる。
+    add(videoSelectedSources.get(element) || '');
     return origins;
 }
 
@@ -2385,7 +2384,11 @@ function reobserveCooledElementsAfterClear(hosts, clearedAll) {
         if (viewportAnalysisQueue.running?.has?.(element) || viewportAnalysisQueue.pending?.has?.(element)) continue;
         if (runningVideoAnalyses.has(element) || pendingVideoAnalyses.has(element)) continue;
         if (!clearedAll && !elementMatchesClearedHosts(element, hosts)) continue;
-        const isVideo = element.tagName === 'VIDEO' || videoSelectedSources.has(element);
+        // 解決済みキャッシュを優先し、未選択のポスターだけアダプター判定を使う。
+        // ここへ来る要素は既に解除対象と一致したものに限られる。
+        const isVideo = element.tagName === 'VIDEO' ||
+            videoSelectedSources.has(element) ||
+            (element.tagName === 'IMG' && typeof isVideoLinkedThumbnail === 'function' && isVideoLinkedThumbnail(element));
         const observer = isVideo ? videoMetadataIntersectionObserver : viewportAnalysisQueue.observer;
         if (!observer || typeof observer.unobserve !== 'function' || typeof observer.observe !== 'function') continue;
         try {
@@ -2592,6 +2595,7 @@ async function checkImageMetadata(img, requestOptions = {}) {
 
     if (isVideoLinkedThumbnail(img)) {
         // 動画リンクのサムネイルは動画URL側を解析し、画像bytesとの二重表示を避ける。
+        videoCandidateSeam.request(img);
         if (processedImages.get(img)?.badge?._mediaType === 'image') removeBadge(img);
         processedImages.delete(img);
         return;
@@ -4186,7 +4190,7 @@ function getVideoLinkedAnchor(img) {
  * @returns {string[]}
  */
 function getAdapterVideoCandidates(element) {
-    if (!element || !Array.isArray(window.SiteAdapters)) return [];
+    if (!element || typeof window === 'undefined' || !Array.isArray(window.SiteAdapters)) return [];
     for (const adapter of window.SiteAdapters) {
         if (!adapter || typeof adapter.match !== 'function') continue;
         try {
@@ -4284,7 +4288,8 @@ const VIDEO_OBSERVATION_RETRY_DELAY_MS = 1000;
 function hasVideoCandidate() {
     if (!document.querySelector) return false;
     if (document.querySelector('video')) return true;
-    return Array.from(document.querySelectorAll('a[href] img')).some(img => isVideoLinkedThumbnail(img));
+    // アンカー外の動画ポスターもアダプターが動画候補を返すなら対象にする。
+    return Array.from(document.querySelectorAll('img')).some(img => isVideoLinkedThumbnail(img));
 }
 
 /**
