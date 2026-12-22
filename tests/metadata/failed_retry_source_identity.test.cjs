@@ -221,6 +221,8 @@ function loadHarness({ storage, baseURI = 'https://example.test/page/' } = {}) {
         'getSafeUrlId',
         'getCurrentImageSource',
         'shouldSkipUnresolvedAdapterThumbnail',
+        'isImageLinkHref',
+        'isThumbnailHrefForAdapters',
         'resolveImageAnalysisTarget',
         'parseSrcsetCandidates',
         'getSrcsetCandidateKey',
@@ -1366,7 +1368,7 @@ test('unresolved thumbnails skip analysis only after the parent-link fallback', 
     const { resolveImageAnalysisTarget } = context.__img;
     const adapter = {
         match: () => true,
-        isThumbnailUrl: src => /\/180x180\//.test(src),
+        isThumbnailUrl: src => /\/(?:180x180|sample)\//.test(src),
         resolve: () => null,
     };
     context.SiteAdapters = [adapter];
@@ -1397,6 +1399,67 @@ test('unresolved thumbnails skip analysis only after the parent-link fallback', 
 
     const debug = resolveImageAnalysisTarget(makeImg(null), 'https://cdn.example.test/180x180/a.jpg', true);
     assert.equal(debug.skip, false, 'debug mode bypasses the thumbnail skip');
+
+    // 自己リンク・縮小版リンクはフォールバック採用せず除外する。
+    for (const href of [
+        'https://cdn.example.test/180x180/a.jpg',
+        'https://cdn.example.test/sample/a.jpg',
+    ]) {
+        const rejected = resolveImageAnalysisTarget(makeImg(href), 'https://cdn.example.test/180x180/a.jpg', false);
+        assert.equal(rejected.skip, true, `${href} must not become the analysis target`);
+        assert.equal(rejected.skipReason, 'thumbnail-unresolved');
+        assert.equal(rejected.isLinkedImage, false);
+    }
+
+    // フラグメント付きの原本リンクやクエリ付きは依然として採用する。
+    for (const href of [
+        'https://cdn.example.test/original/a.jpg#frag',
+        'https://cdn.example.test/original/a.jpg?size=large',
+        'https://cdn.example.test/original/a.jpg?x=1#frag',
+    ]) {
+        const accepted = resolveImageAnalysisTarget(makeImg(href), 'https://cdn.example.test/180x180/a.jpg', false);
+        assert.equal(accepted.skip, false, `${href} is an original link`);
+        assert.equal(accepted.isLinkedImage, true);
+        assert.ok(accepted.targetUrl.endsWith('#frag') || accepted.targetUrl.includes('?'),
+            'the href is kept as-is');
+    }
+
+    // 非 http スキームの画像拡張子終端は採用しない。
+    for (const href of ['javascript:alert(1)//a.jpg', 'data:image/png;base64,AAAA#a.jpg']) {
+        const rejected = resolveImageAnalysisTarget(makeImg(href), 'https://cdn.example.test/180x180/a.jpg', false);
+        assert.equal(rejected.isLinkedImage, false, `${href} must not be adopted as a link`);
+    }
+});
+
+
+test('resolveImageAnalysisTarget reports adapter pending and excluded skips', () => {
+    const { context, state } = loadHarness();
+    const { resolveImageAnalysisTarget } = context.__img;
+    const img = { currentSrc: 'https://example.test/a.jpg', src: 'https://example.test/a.jpg', closest: () => null };
+
+    context.SiteAdapters = [{ match: () => true, isAnalysisPending: () => true }];
+    const pending = resolveImageAnalysisTarget(img, img.src, false);
+    assert.equal(pending.skip, true);
+    assert.equal(pending.skipReason, 'adapter-pending');
+    assert.equal(state.analyzingCleared.includes(img), true, 'pending shows the analyzing badge');
+
+    context.SiteAdapters = [{ match: () => true, isAnalysisExcluded: () => true }];
+    const excluded = resolveImageAnalysisTarget(img, img.src, false);
+    assert.equal(excluded.skip, true);
+    assert.equal(excluded.skipReason, 'site-excluded');
+
+    context.SiteAdapters = [{
+        match: () => true,
+        ignoreSizeLimits: true,
+        skipAnimatedWebp: true,
+        continueOnConfirmedEmpty: false,
+        resolve: () => 'https://example.test/original.jpg',
+    }];
+    const flags = resolveImageAnalysisTarget(img, img.src, false);
+    assert.equal(flags.adapterIgnoresSizeLimits, true);
+    assert.equal(flags.adapterSkipsAnimatedWebp, true);
+    assert.equal(flags.adapterStopsOnConfirmedEmpty, true);
+    assert.equal(flags.targetUrl, 'https://example.test/original.jpg');
 });
 
 test('srcset candidate selection keeps identity while partial-overlap replacement changes it', () => {
@@ -2265,4 +2328,51 @@ test('host-specific clear notification keeps other host copies and ignores stale
     const options = getImageAnalysisFailureOptions(staleResponse, now);
     assert.equal(options.skipRecording, true, 'a stale generation deferred response is not re-recorded');
     assert.equal(options.hostCooldownUntil, 0);
+});
+
+
+test('queued elements that will skip analysis do not consume the start interval', () => {
+    // drain() の実装を取り出し、取得へ進まない要素が間隔を消費しないことを固定する。
+    const start = contentSource.indexOf('    drain() {');
+    assert.ok(start > 0, 'drain() is present');
+    let depth = 0;
+    let end = -1;
+    for (let index = contentSource.indexOf('{', start); index < contentSource.length; index += 1) {
+        if (contentSource[index] === '{') depth += 1;
+        else if (contentSource[index] === '}') {
+            depth -= 1;
+            if (depth === 0) { end = index + 1; break; }
+        }
+    }
+    const drainSource = contentSource.slice(start, end).replace('    drain() {', 'function drain() {');
+    const events = [];
+    const queue = {
+        pacingTimer: null,
+        lastStartAt: 1000,
+        running: new Map(),
+        pending: new Map([[{ id: 'skip' }, { sequence: 1 }], [{ id: 'real' }, { sequence: 2 }]]),
+        selectNext() { return { img: Array.from(this.pending.keys())[0], entry: {} }; },
+        takeNext() {
+            const img = Array.from(this.pending.keys())[0];
+            this.pending.delete(img);
+            return { img, entry: {} };
+        },
+        start(img) { events.push(img.id); },
+    };
+    const context = {
+        console, Array, Map, Date: { now: () => 1001 },
+        MAX_INFLIGHT_VIEWPORT_ANALYSES: 2,
+        siteRequestIntervalMs: () => 300,
+        willSkipImageAnalysisBeforeFetch: img => img.id === 'skip',
+        setTimeout: (fn, ms) => { context.__timer = { fn, ms }; return 1; },
+        clearTimeout: () => {},
+    };
+    vm.createContext(context);
+    vm.runInContext(`${drainSource}\nthis.drain = drain;`, context);
+    context.drain.call(queue);
+
+    assert.deepEqual(events, ['skip'], 'the skipping element starts without pacing');
+    assert.equal(queue.lastStartAt, 1000, 'the last start time is unchanged by a skipping element');
+    assert.equal(context.__timer.ms, 299, 'only the next fetching element waits for the interval');
+    assert.equal(queue.pending.size, 1, 'the fetching element stays queued while waiting');
 });

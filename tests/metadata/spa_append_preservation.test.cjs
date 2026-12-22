@@ -618,9 +618,13 @@ function loadVideoMoveHarness() {
     return { context, state };
 }
 
-test('video metadata source falls back to a relative source element URL', () => {
+test('video metadata source uses the first source element when currentSrc and src are empty', () => {
     const harness = loadSpaHarness();
-    const source = { src: 'https://example.test/media/clip.webm', getAttribute: name => (name === 'src' ? 'media/clip.webm' : null) };
+    // 実 DOM と同じく IDL プロパティ（src）は解決済みで、属性は相対のまま。
+    const source = {
+        src: 'https://example.test/media/clip.webm',
+        getAttribute: name => (name === 'src' ? 'media/clip.webm' : null),
+    };
     const video = {
         tagName: 'VIDEO',
         isConnected: true,
@@ -630,7 +634,14 @@ test('video metadata source falls back to a relative source element URL', () => 
     };
     const resolved = harness.context.__spa.getVideoMetadataSource(video);
     assert.equal(resolved, 'https://example.test/media/clip.webm',
-        'the first source is resolved against the document base when currentSrc/src are empty');
+        'the first source element is used when currentSrc and src are empty');
+
+    // currentSrc がある場合はそちらを優先する。
+    const withCurrentSrc = harness.context.__spa.getVideoMetadataSource({
+        ...video,
+        currentSrc: 'https://example.test/media/current.mp4',
+    });
+    assert.equal(withCurrentSrc, 'https://example.test/media/current.mp4');
 });
 
 test('a moved video that is still connected keeps its video state', () => {

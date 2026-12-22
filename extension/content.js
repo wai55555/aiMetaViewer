@@ -1131,7 +1131,8 @@ function shouldSkipUnresolvedAdapterThumbnail(adapter, src, resolvedUrl) {
  *   adapterSkipsAnimatedWebp:boolean, adapterStopsOnConfirmedEmpty:boolean,
  *   skip:boolean, skipReason:string}}
  */
-function resolveImageAnalysisTarget(img, src, debugAllDetections) {
+function resolveImageAnalysisTarget(img, src, debugAllDetections, options) {
+    const silent = options && options.silent === true;
     const result = {
         targetUrl: src,
         isLinkedImage: false,
@@ -1141,12 +1142,15 @@ function resolveImageAnalysisTarget(img, src, debugAllDetections) {
         skip: false,
         skipReason: '',
     };
+    const log = silent ? () => {} : (message, payload) => debugLog(message, payload);
     let thumbnailUnresolved = false;
+    const matchedAdapters = [];
     if (typeof window !== 'undefined' && Array.isArray(window.SiteAdapters)) {
         for (const adapter of window.SiteAdapters) {
             if (typeof adapter?.match !== 'function' || adapter.match() !== true) continue;
+            matchedAdapters.push(adapter);
             if (adapter.isAnalysisPending?.(img) === true) {
-                ensurePendingAnalyzingBadge(img);
+                if (!silent) ensurePendingAnalyzingBadge(img);
                 return { ...result, skip: true, skipReason: 'adapter-pending' };
             }
             if (adapter.isAnalysisExcluded?.(img)) {
@@ -1159,7 +1163,7 @@ function resolveImageAnalysisTarget(img, src, debugAllDetections) {
             if (resolvedUrl) {
                 result.targetUrl = resolvedUrl;
                 result.isLinkedImage = true;
-                debugLog('[AI Meta Viewer] Adapter resolved URL:', {
+                log('[AI Meta Viewer] Adapter resolved URL:', {
                     originalSrc: src.substring(0, 80),
                     resolvedUrl: Array.isArray(resolvedUrl)
                         ? resolvedUrl.map(u => u.substring(0, 80))
@@ -1174,11 +1178,13 @@ function resolveImageAnalysisTarget(img, src, debugAllDetections) {
     }
 
     // 汎用フォールバックはアダプターより後。親リンクから原本が取れる要素は
-    // 未解決サムネイルに見えても解析を続ける。
+    // 未解決サムネイルに見えても解析を続ける。ただし親リンク先自体が
+    // サムネイル／縮小版（自己リンクを含む）なら原本ではないので採用しない。
     if (!result.isLinkedImage) {
-        const parentLink = img.closest('a');
+        const parentLink = typeof img.closest === 'function' ? img.closest('a') : null;
         const href = parentLink?.href;
-        if (href && /\.(png|jpg|jpeg|webp|avif|gif)$/i.test(href.split('?')[0])) {
+        if (isImageLinkHref(href) &&
+            !(thumbnailUnresolved && isThumbnailHrefForAdapters(href, matchedAdapters))) {
             result.targetUrl = href;
             result.isLinkedImage = true;
         }
@@ -1188,6 +1194,59 @@ function resolveImageAnalysisTarget(img, src, debugAllDetections) {
         return { ...result, skip: true, skipReason: 'thumbnail-unresolved' };
     }
     return result;
+}
+
+/**
+ * 親リンクの href が解析対象にできる画像直リンクか。
+ * スキームと pathname の拡張子で判定する（クエリ・フラグメントの有無に依らない）。
+ * @param {string} href
+ * @returns {boolean}
+ */
+function isImageLinkHref(href) {
+    if (typeof href !== 'string' || !href) return false;
+    let url;
+    try {
+        url = new URL(href, typeof document !== 'undefined' && document.baseURI ? document.baseURI : undefined);
+    } catch (_) {
+        return false;
+    }
+    if (!['http:', 'https:', 'file:'].includes(url.protocol)) return false;
+    return /\.(png|jpg|jpeg|webp|avif|gif)$/i.test(url.pathname);
+}
+
+/**
+ * リンク先 URL がアダプターのサムネイル判定に一致するか。
+ * @param {string} href
+ * @param {Object[]} adapters
+ * @returns {boolean}
+ */
+function isThumbnailHrefForAdapters(href, adapters) {
+    if (!Array.isArray(adapters) || adapters.length === 0) return false;
+    for (const adapter of adapters) {
+        if (!adapter || typeof adapter.isThumbnailUrl !== 'function') continue;
+        try {
+            if (adapter.isThumbnailUrl(href) === true) return true;
+        } catch (_) {
+            // 判定できないアダプターは無視する。
+        }
+    }
+    return false;
+}
+
+/**
+ * 解析を始める前に、取得へ進まないと分かっている要素か（ペーシング枠を消費させない）。
+ * @param {HTMLImageElement} img
+ * @returns {boolean}
+ */
+function willSkipImageAnalysisBeforeFetch(img) {
+    const src = typeof getCurrentImageSource === 'function'
+        ? getCurrentImageSource(img)
+        : (img?.currentSrc || img?.src || '');
+    if (!src) return true;
+    const debugAllDetections = settings.debugAllDetections === true || settings.debugForceFullFetch === true;
+    if (debugAllDetections) return false;
+    const resolution = resolveImageAnalysisTarget(img, src, debugAllDetections, { silent: true });
+    return resolution.skip === true;
 }
 
 /**
@@ -3881,7 +3940,12 @@ const viewportAnalysisQueue = {
         if (this.pacingTimer !== null) return;
         const interval = siteRequestIntervalMs();
         while (this.running.size < MAX_INFLIGHT_VIEWPORT_ANALYSES && this.pending.size > 0) {
-            if (interval > 0) {
+            const candidate = this.selectNext();
+            if (!candidate) return;
+            // 取得へ進まないと分かっている要素は開始間隔を消費させない。
+            const willSkip = interval > 0 && typeof willSkipImageAnalysisBeforeFetch === 'function'
+                && willSkipImageAnalysisBeforeFetch(candidate.img);
+            if (interval > 0 && !willSkip) {
                 const wait = this.lastStartAt + interval - Date.now();
                 if (wait > 0) {
                     this.pacingTimer = setTimeout(() => {
@@ -3904,6 +3968,17 @@ const viewportAnalysisQueue = {
      * @returns {{img: HTMLImageElement, entry: Object}|null}
      */
     takeNext() {
+        const best = this.selectNext();
+        if (!best) return null;
+        this.pending.delete(best.img);
+        return best;
+    },
+
+    /**
+     * 次に開始する待機エントリを、待機列から取り出さずに選ぶ。
+     * @returns {{img: HTMLImageElement, entry: Object}|null}
+     */
+    selectNext() {
         let bestImg = null;
         let bestEntry = null;
         for (const [img, entry] of this.pending.entries()) {
@@ -3925,7 +4000,6 @@ const viewportAnalysisQueue = {
             }
         }
         if (!bestImg) return null;
-        this.pending.delete(bestImg);
         return { img: bestImg, entry: bestEntry };
     },
 
@@ -4291,7 +4365,13 @@ function getVideoMetadataSource(element) {
     }
     let value = '';
     if (element.tagName === 'VIDEO') {
-        value = element.currentSrc || element.src || element.querySelector('source[src]')?.src || '';
+        // <source src> は属性値（相対 URL のことがある）を優先し、無ければ
+        // 解決済みの IDL プロパティへ落とす。後段で document.baseURI で解決する。
+        const sourceElement = element.querySelector('source[src]');
+        const sourceValue = sourceElement
+            ? (sourceElement.getAttribute?.('src') || sourceElement.src || '')
+            : '';
+        value = element.currentSrc || element.src || sourceValue || '';
     } else if (element.tagName === 'IMG') {
         value = getVideoLinkedAnchor(element)?.href || '';
     }
@@ -4666,6 +4746,9 @@ function observeImages() {
         }
 
         const observer = new MutationObserver(observerCallback);
+        // 親リンクの href 差し替えは監視対象に含めない（ページ全体のリンク属性を
+        // 監視するコストに見合わないため）。リンク先の変化は src 変更や
+        // 再スキャンの自然契機で拾う。
         observer.observe(document.body, {
             childList: true,
             subtree: true,

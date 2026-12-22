@@ -386,11 +386,14 @@ test('checkImageMetadata does not request unresolved thumbnail bytes through the
     vm2.runInContext([
         'checkImageMetadata',
         'shouldSkipUnresolvedAdapterThumbnail',
+        'isImageLinkHref',
+        'isThumbnailHrefForAdapters',
         'resolveImageAnalysisTarget',
     ].map(name => sliceFunctionFrom(contentSource, name)).join('\n'), context);
 
-    const makeElement = ({ src, href = null }) => ({
-        tagName: 'IMG', currentSrc: src, src, isConnected: true,
+    const makeElement = ({ src, href = null, tagName = 'IMG' }) => ({
+        tagName,
+        currentSrc: src, src, isConnected: true,
         naturalWidth: 1000, naturalHeight: 1000, width: 1000, height: 1000,
         getAttribute: name => (name === 'src' ? src : null),
         closest: selector => (selector === 'a' ? (href ? { href } : null) : null),
@@ -426,4 +429,21 @@ test('checkImageMetadata does not request unresolved thumbnail bytes through the
     await context.checkImageMetadata(makeElement({ src: fullThumb }), { guard: { abandoned: true } });
     assert.deepEqual(sent, [`https://cdn.donmai.us/original/1c/46/${MD5}.jpg`],
         'a resolved thumbnail fetches the derived original candidate');
+
+    // 自己リンク（サムネイル自身への直リンク）でもプレビューを取得しない。
+    sent.length = 0;
+    context.processedImages.clear();
+    await context.checkImageMetadata(
+        makeElement({ src: shortThumb, href: shortThumb }),
+        { guard: { abandoned: true } }
+    );
+    assert.deepEqual(sent, [], 'a self-linked thumbnail does not fetch preview bytes');
+
+    // デバッグ設定では未解決サムネイルの除外を迂回し、プレビューへ到達する。
+    sent.length = 0;
+    context.processedImages.clear();
+    context.settings.debugAllDetections = true;
+    await context.checkImageMetadata(makeElement({ src: shortThumb }), { guard: { abandoned: true } });
+    assert.deepEqual(sent, [shortThumb],
+        'debug settings bypass the unresolved-thumbnail skip through the real call site');
 });
