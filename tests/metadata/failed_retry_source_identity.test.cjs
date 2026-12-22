@@ -64,7 +64,9 @@ const RETRY_TRANSIENT_RETENTION = readProductionLiteral('IMAGE_ANALYSIS_RETRY_TR
 const RETRY_RETENTION = readProductionLiteral('IMAGE_ANALYSIS_RETRY_RETENTION_MS');
 const RETRY_PERMANENT_RETENTION = readProductionLiteral('IMAGE_ANALYSIS_RETRY_PERMANENT_RETENTION_MS');
 const HOST_RETRY_AFTER_MAX = readProductionLiteral('IMAGE_ANALYSIS_HOST_COOLDOWN_RETRY_AFTER_MAX_MS');
+const HOST_STALE_GRACE = readProductionLiteral('IMAGE_ANALYSIS_HOST_COOLDOWN_STALE_GRACE_MS');
 const HOST_META_STORAGE_KEY = readProductionLiteral('HOST_COOLDOWN_META_STORAGE_KEY');
+const HOST_STORAGE_KEY = readProductionLiteral('HOST_COOLDOWN_STORAGE_KEY');
 const STATE_STORAGE_KEY = readProductionLiteral('IMAGE_ANALYSIS_STATE_STORAGE_KEY');
 const STATE_MAX_ENTRIES = readProductionLiteral('IMAGE_ANALYSIS_STATE_MAX_ENTRIES');
 const STATE_ENTRY_MAX_BYTES = readProductionLiteral('IMAGE_ANALYSIS_STATE_ENTRY_MAX_BYTES');
@@ -152,7 +154,9 @@ function loadHarness({ storage, baseURI = 'https://example.test/page/' } = {}) {
         IMAGE_ANALYSIS_RETRY_RETENTION_MS: RETRY_RETENTION,
         IMAGE_ANALYSIS_RETRY_PERMANENT_RETENTION_MS: RETRY_PERMANENT_RETENTION,
         IMAGE_ANALYSIS_HOST_COOLDOWN_RETRY_AFTER_MAX_MS: HOST_RETRY_AFTER_MAX,
+        IMAGE_ANALYSIS_HOST_COOLDOWN_STALE_GRACE_MS: HOST_STALE_GRACE,
         HOST_COOLDOWN_META_STORAGE_KEY: HOST_META_STORAGE_KEY,
+        HOST_COOLDOWN_STORAGE_KEY: HOST_STORAGE_KEY,
         hostCooldownSyncEpoch: 0,
         hostCooldownGenerations: new Map(),
         hostCooldownCache: new Map(),
@@ -248,7 +252,12 @@ function loadHarness({ storage, baseURI = 'https://example.test/page/' } = {}) {
         'setElementRetryState',
         'deleteElementRetryState',
         'updateHostCooldownCache',
+        'parseLoadedHostCooldownStates',
+        'getHostCooldownStateForUrl',
         'getHostCooldownRemaining',
+        'hasUsableHostCooldownCandidate',
+        'getCooledCandidateDecision',
+        'noteCandidateHostCooldown',
         'getImageAnalysisRetryDecision',
         'recordImageAnalysisFailure',
         'getImageAnalysisFailureOptions',
@@ -687,8 +696,164 @@ test('origin-backed host cooldown stays suppressed after its time window until a
     assert.equal(getHostCooldownRemaining('https://cdn.example.test/other.jpg', now + 1), 0);
     assert.equal(getImageAnalysisRetryDecision(img, identity, now + 60_001).suppressed, false,
         'background clear notification releases the old failed element');
-    assert.match(contentSource, /getHostCooldownRemaining\(targetUrl, Date\.now\(\)\)/);
+
+    // Even without a clear notification, the element recovers after deadline + bounded grace.
+    const noNotifyImg = makeImg({ src: 'https://cdn.example.test/no-notify.jpg' });
+    const noNotifyId = getImageSourceIdentity(noNotifyImg);
+    recordImageAnalysisFailure(noNotifyImg, noNotifyId, now, {
+        hostCooldownUntil: now + 30_000,
+        hostCooldownOrigin: 'https://cdn.example.test',
+        hostCooldownGeneration: context.hostCooldownGenerations.get('https://cdn.example.test') || 0,
+        hostCooldownEpoch: context.hostCooldownSyncEpoch,
+        targetKey: '',
+    });
+    assert.equal(getImageAnalysisRetryDecision(noNotifyImg, noNotifyId, now + 30_000).suppressed, true,
+        'deadline alone does not release the suppressed element');
+    assert.equal(
+        getImageAnalysisRetryDecision(noNotifyImg, noNotifyId, now + 30_000 + HOST_STALE_GRACE - 1).suppressed,
+        true,
+        'the bounded grace still suppresses right before release');
+    assert.equal(
+        getImageAnalysisRetryDecision(noNotifyImg, noNotifyId, now + 30_000 + HOST_STALE_GRACE).suppressed,
+        false,
+        'deadline plus bounded grace restores a natural-trigger attempt');
+    assert.equal(getImageAnalysisRetryDecision(noNotifyImg, noNotifyId, now + 30_000 + HOST_STALE_GRACE).failures, 0);
+    assert.match(contentSource, /hasUsableHostCooldownCandidate\(targetUrl, debugAllDetections, Date\.now\(\)\)/);
     assert.match(contentSource, /reason: 'host-cooldown'/);
+});
+
+test('host cooldown hydration restores active background cooldown for new content scripts', async () => {
+    const storage = createExtensionStorage();
+    const now = Date.now();
+    storage.data.set(HOST_STORAGE_KEY, JSON.stringify([['https://cdn.example.test', {
+        failures: 1,
+        cooldownUntil: now + 45_000,
+        updatedAt: now,
+        lastStatus: 429,
+    }]]));
+    const harness = loadHarness({ storage });
+    const { hydrateImageAnalysisPersistentStates, getHostCooldownStateForUrl, hasUsableHostCooldownCandidate } = harness.context.__img;
+    await hydrateImageAnalysisPersistentStates();
+    const state = getHostCooldownStateForUrl('https://cdn.example.test/new.jpg', now + 1000);
+    assert.ok(state && state.retryAfterMs > 0, 'active persisted host cooldown is restored into the cache');
+    assert.equal(hasUsableHostCooldownCandidate('https://cdn.example.test/new.jpg', false, now + 1000), false,
+        'a new image on the restored cooling host is skipped before sending');
+    assert.equal(hasUsableHostCooldownCandidate(
+        ['https://cdn.example.test/new.jpg', 'https://healthy.example.test/ok.jpg'], false, now + 1000), true,
+        'an array with a healthy candidate is allowed');
+});
+
+test('host cooldown entry gate is candidate-aware and keeps healthy alternates', () => {
+    const { context } = loadHarness();
+    const {
+        updateHostCooldownCache,
+        hasUsableHostCooldownCandidate,
+        getCooledCandidateDecision,
+        getHostCooldownStateForUrl,
+        noteCandidateHostCooldown,
+    } = context.__img;
+    const now = Date.now();
+    updateHostCooldownCache({
+        hostCooldownUntil: now + 60_000,
+        hostCooldownOrigin: 'https://cooled.example.test',
+        hostCooldownGeneration: 0,
+        hostCooldownEpoch: context.hostCooldownSyncEpoch,
+    }, now);
+    const candidates = ['https://cooled.example.test/a.png', 'https://healthy.example.test/a.jpg'];
+    assert.equal(hasUsableHostCooldownCandidate(candidates, false, now), true,
+        'a cooled first candidate does not block a healthy second candidate at the entry gate');
+    const cooled = getCooledCandidateDecision(candidates[0], new Set(), now);
+    assert.equal(cooled.skip, true, 'the cooled candidate itself is skipped');
+    assert.equal(cooled.failure.hostCooldown, true);
+    assert.equal(cooled.failure.hostCooldownOrigin, 'https://cooled.example.test');
+    const healthy = getCooledCandidateDecision(candidates[1], new Set(), now);
+    assert.equal(healthy.skip, false, 'the healthy candidate is not skipped');
+
+    // An empty cached first candidate must not bypass the gate for a cooled second candidate.
+    context.contentMetadataCache.set('https://empty-cache.example.test/a.jpg', {});
+    assert.equal(hasUsableHostCooldownCandidate(
+        ['https://empty-cache.example.test/a.jpg', 'https://cooled.example.test/b.jpg'], false, now), true);
+    assert.equal(getCooledCandidateDecision('https://cooled.example.test/b.jpg', new Set(), now).skip, true,
+        'a cooled candidate is skipped regardless of another candidate cache presence');
+
+    // Debug mode bypasses the content-side entry gate; background still protects the host.
+    assert.equal(hasUsableHostCooldownCandidate('https://cooled.example.test/a.png', true, now), true,
+        'debug forced fetch bypasses the entry gate');
+    assert.match(contentSource, /hasUsableHostCooldownCandidate\(targetUrl, debugAllDetections, Date\.now\(\)\)/);
+    assert.match(contentSource, /debugAllDetections\s*\? \{ skip: false, origin: candidateOrigin, failure: null \}/);
+
+    // A cooled origin answered during an analysis is remembered even when another candidate resolves.
+    const options = {
+        hostCooldownUntil: now + 30_000,
+        hostCooldownOrigin: 'https://other-cooled.example.test',
+        hostCooldownGeneration: 0,
+        hostCooldownEpoch: context.hostCooldownSyncEpoch,
+    };
+    noteCandidateHostCooldown(options, new Set(), '', now);
+    assert.ok(getHostCooldownStateForUrl('https://other-cooled.example.test/x.jpg', now + 1000),
+        'deferred candidate cooldown is cached even if a later candidate resolves');
+});
+
+test('host clear notification clears only the matching host cache entry', () => {
+    const { context } = loadHarness();
+    const { updateHostCooldownCache, getHostCooldownStateForUrl, handleHostCooldownClearedNotification } = context.__img;
+    const now = Date.now();
+    updateHostCooldownCache({
+        hostCooldownUntil: now + 60_000,
+        hostCooldownOrigin: 'https://a.example.test',
+        hostCooldownGeneration: 0,
+        hostCooldownEpoch: context.hostCooldownSyncEpoch,
+    }, now);
+    updateHostCooldownCache({
+        hostCooldownUntil: now + 60_000,
+        hostCooldownOrigin: 'https://b.example.test',
+        hostCooldownGeneration: 0,
+        hostCooldownEpoch: context.hostCooldownSyncEpoch,
+    }, now);
+    handleHostCooldownClearedNotification({
+        action: 'hostCooldownCleared',
+        host: 'https://a.example.test',
+        generation: 0,
+        epoch: context.hostCooldownSyncEpoch,
+    });
+    assert.equal(getHostCooldownStateForUrl('https://a.example.test/x.jpg', now + 1000), null,
+        'matching host cache is cleared before its deadline');
+    assert.ok(getHostCooldownStateForUrl('https://b.example.test/x.jpg', now + 1000),
+        'other host cache survives the host-specific clear');
+    handleHostCooldownClearedNotification({
+        action: 'hostCooldownCleared',
+        host: '',
+        clearedAll: true,
+        epoch: context.hostCooldownSyncEpoch + 1,
+    });
+    assert.equal(getHostCooldownStateForUrl('https://b.example.test/x.jpg', now + 1000), null,
+        'clear-all clears remaining host caches');
+    assert.match(contentSource, /if \(clearedAll\) \{\s*hostCooldownCache\.clear\(\);/);
+    assert.match(contentSource, /\} else if \(host\) \{\s*hostCooldownCache\.delete\(host\);/);
+});
+
+test('precheck stays bypassed by cached candidates and runs before the candidate loop', () => {
+    const { context } = loadHarness();
+    const { getImageSourceIdentity, recordImageAnalysisFailure, getImageAnalysisPrecheck, hasCachedImageTargetResult } = context.__img;
+    const img = makeImg({ src: 'https://cdn.example.test/cached-precheck.jpg' });
+    const identity = getImageSourceIdentity(img);
+    const now = Date.now();
+    recordImageAnalysisFailure(img, identity, now, { hostCooldownUntil: now + 60_000, targetKey: '' });
+    assert.equal(getImageAnalysisPrecheck(img, identity, false, '').skip, true, 'suppressed without a cached result');
+    context.contentMetadataCache.set('https://cdn.example.test/cached-precheck.jpg', { width: 1 });
+    assert.equal(hasCachedImageTargetResult('https://cdn.example.test/cached-precheck.jpg', false), true);
+    const precheckIndex = contentSource.indexOf('getImageAnalysisPrecheck(img, sourceIdentity, debugAllDetections, analysisTargetKey)');
+    const hasCachedIndex = contentSource.indexOf('const hasCachedCandidate = hasCachedImageTargetResult');
+    const gateIndex = contentSource.indexOf('hasUsableHostCooldownCandidate(targetUrl, debugAllDetections', precheckIndex);
+    const loopIndex = contentSource.indexOf('for (const [candidateIndex, url] of urlsToTry.entries())');
+    const sendIndex = contentSource.indexOf('sendMessageToBrave(message)', loopIndex);
+    assert.ok(hasCachedIndex > 0 && hasCachedIndex < precheckIndex, 'cached candidate is checked before precheck');
+    assert.ok(precheckIndex < gateIndex && gateIndex < loopIndex && loopIndex < sendIndex,
+        'precheck and host gate run before the candidate loop and any send');
+    assert.match(contentSource, /const precheck = hasCachedCandidate\s*\? \{ skip: false/);
+    const cooledLoopIndex = contentSource.indexOf('const cooledDecision = debugAllDetections');
+    assert.ok(cooledLoopIndex > loopIndex && cooledLoopIndex < sendIndex,
+        'the candidate-level host cooldown check runs inside the loop before sending');
 });
 
 test('srcset candidate selection keeps identity while partial-overlap replacement changes it', () => {

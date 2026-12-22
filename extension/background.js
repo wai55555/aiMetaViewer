@@ -464,19 +464,43 @@ async function notifyTabsHostCooldownCleared(host, options) {
     } catch (_) { /* 通知失敗は解析を止めない */ }
 }
 
+/**
+ * 冷却状態を通知つきで退役させる。世代を進めるので、削除を解除通知と
+ * 同じ意味で content へ伝えられる（旧失敗要素が永久抑制にならない）。
+ * @param {string} host
+ * @param {Object} [options]
+ */
+function retireHostCooldownHost(host, options) {
+    if (!host) return false;
+    hostCooldownGenerations.set(host, (hostCooldownGenerations.get(host) || 0) + 1);
+    if (options?.notify !== false) {
+        void notifyTabsHostCooldownCleared(host, { epoch: hostCooldownEpoch });
+    }
+    return true;
+}
+
 function pruneHostCooldownStates(now = Date.now()) {
+    const retired = [];
     for (const [host, state] of Array.from(hostCooldownStates.entries())) {
         if (!state || !Number.isFinite(state.updatedAt) || now - state.updatedAt >= HOST_COOLDOWN_TTL_MS) {
             hostCooldownStates.delete(host);
+            retired.push(host);
         }
     }
-    if (hostCooldownStates.size <= HOST_COOLDOWN_MAX_ENTRIES) return;
+    if (hostCooldownStates.size <= HOST_COOLDOWN_MAX_ENTRIES) {
+        for (const host of retired) retireHostCooldownHost(host);
+        return;
+    }
     // 冷却中・プローブ中のホストは優先して残し、待機中/期限切れの古い順から捨てる。
     for (const [host, state] of Array.from(hostCooldownStates.entries())) {
         if (hostCooldownStates.size <= HOST_COOLDOWN_MAX_ENTRIES) break;
         const active = state && (state.probeInFlight || (Number.isFinite(state.cooldownUntil) && state.cooldownUntil > now));
-        if (!active) hostCooldownStates.delete(host);
+        if (!active) {
+            hostCooldownStates.delete(host);
+            retired.push(host);
+        }
     }
+    for (const host of retired) retireHostCooldownHost(host);
 }
 
 async function flushHostCooldownStates() {
@@ -556,6 +580,7 @@ async function loadHostCooldownStates() {
         if (!Array.isArray(parsed)) return;
         const now = Date.now();
         const states = new Map();
+        const retiredHosts = [];
         for (const entry of parsed) {
             if (!Array.isArray(entry) || entry.length !== 2) continue;
             const [host, value] = entry;
@@ -564,7 +589,10 @@ async function loadHostCooldownStates() {
             const cooldownUntil = Number(value.cooldownUntil);
             if (!Number.isFinite(updatedAt) || !Number.isFinite(cooldownUntil)) continue;
             if (updatedAt > now + HOST_COOLDOWN_FUTURE_SKEW_MS) continue;
-            if (now - updatedAt >= HOST_COOLDOWN_TTL_MS) continue;
+            if (now - updatedAt >= HOST_COOLDOWN_TTL_MS) {
+                retiredHosts.push(host);
+                continue;
+            }
             if (cooldownUntil > now + HOST_COOLDOWN_RETRY_AFTER_MAX_MS + HOST_COOLDOWN_FUTURE_SKEW_MS) continue;
             states.set(host, {
                 failures: Number.isFinite(value.failures) ? Math.min(Math.max(0, Math.floor(value.failures)), 8) : 0,
@@ -578,6 +606,11 @@ async function loadHostCooldownStates() {
         }
         if (loadEpoch !== hostCooldownEpoch) return;
         if (states.size > 0) hostCooldownStates = states;
+        if (retiredHosts.length > 0) {
+            for (const host of retiredHosts) retireHostCooldownHost(host);
+            hostCooldownNeedsSave = true;
+            scheduleHostCooldownSave();
+        }
     } catch (_) { /* 読み出し失敗は冷却なしで動く */ }
 }
 
@@ -608,6 +641,7 @@ function acquireHostCooldownGate(imageUrl, options) {
     }
     if (!Number.isFinite(state.updatedAt) || now - state.updatedAt >= HOST_COOLDOWN_TTL_MS) {
         hostCooldownStates.delete(host);
+        retireHostCooldownHost(host);
         scheduleHostCooldownSave();
         return {
             host, blocked: false, isProbe: false, retryAfterMs: 0,

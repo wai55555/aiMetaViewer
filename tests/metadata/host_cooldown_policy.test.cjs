@@ -120,6 +120,7 @@ function loadHostHarness({ storage = createStorage(), now = 1_000_000 } = {}) {
         'getHostnameForCooldown',
         'createHostCooldownDeferredResult',
         'notifyTabsHostCooldownCleared',
+        'retireHostCooldownHost',
         'pruneHostCooldownStates',
         'flushHostCooldownStates',
         'scheduleHostCooldownSave',
@@ -341,7 +342,7 @@ test('content no longer owns per-image retry timers', () => {
 test('failure diagnostics and debug reasons are wired for host cooldown decisions', () => {
     assert.match(backgroundSource, /const retryable = error\?\.name === 'AbortError' \? false : \(!permanentCategory/);
     assert.match(backgroundSource, /if \(e\.status === 403 \|\| e\.status === 429\) throw e;/);
-    assert.match(contentSource, /if \(response && \(response\.hostCooldown === true \|\| response\.deferred === true\)\) \{[\s\S]{0,120}cooledCandidateOrigins\.add\(candidateOrigin\);/);
+    assert.match(contentSource, /if \(response && \(response\.hostCooldown === true \|\| response\.deferred === true\)\) \{[\s\S]{0,200}noteCandidateHostCooldown\(candidateOptions, cooledCandidateOrigins, candidateOrigin/);
     assert.match(contentSource, /if \(isCooledCandidateUrl\(url, cooledCandidateOrigins\)\) continue;/);
     assert.match(contentSource, /'retry-suppressed', 'persisted-empty', 'host-cooldown', 'permanent-failure'/);
     assert.match(backgroundSource, /'retry-suppressed', 'persisted-empty', 'host-cooldown', 'permanent-failure'/);
@@ -815,6 +816,58 @@ test('cached success preserves cooldown state and TTL/backoff bounds behave', ()
     const afterTtl = api.acquireHostCooldownGate(`${host}/fresh.jpg`);
     assert.equal(afterTtl.blocked, false);
     assert.equal(context.hostCooldownStates.has(host), false, 'TTL expiry prunes stale state');
+});
+
+test('silently pruned or expired host cooldown advances generation and notifies tabs', async () => {
+    const { api, state, context } = loadHostHarness();
+    const host = 'https://cdn.example.test';
+    const gate = api.acquireHostCooldownGate(`${host}/a.jpg`);
+    api.recordHostCooldownResult(gate, { success: false, diagnostics: { status: 429, retryable: true } });
+    const beforeGeneration = context.hostCooldownGenerations.get(host) || 0;
+
+    state.now += HOST_TTL + 1;
+    api.pruneHostCooldownStates(state.now);
+    await new Promise(r => setTimeout(r, 0));
+    assert.equal(context.hostCooldownStates.has(host), false, 'TTL prune removes the state');
+    assert.ok((context.hostCooldownGenerations.get(host) || 0) > beforeGeneration,
+        'TTL prune advances the host generation so old failed elements are released');
+    assert.ok(state.tabMessages.some(message => message.action === 'hostCooldownCleared' && message.host === host),
+        'TTL prune notifies tabs');
+
+    const second = loadHostHarness({ storage: createStorage() });
+    const host2 = 'https://cdn.example.test';
+    const gate2 = second.api.acquireHostCooldownGate(`${host2}/b.jpg`);
+    second.api.recordHostCooldownResult(gate2, { success: false, diagnostics: { status: 403, retryable: true } });
+    const genBefore = second.context.hostCooldownGenerations.get(host2) || 0;
+    second.state.now += readProductionLiteral('HOST_COOLDOWN_TTL_MS') + 1;
+    const after = second.api.acquireHostCooldownGate(`${host2}/c.jpg`);
+    await new Promise(r => setTimeout(r, 0));
+    assert.equal(after.blocked, false, 'gate expiry probes through');
+    assert.ok((second.context.hostCooldownGenerations.get(host2) || 0) > genBefore,
+        'gate-time expiry advances generation and notifies');
+    assert.ok(second.state.tabMessages.some(message => message.action === 'hostCooldownCleared' && message.host === host2));
+
+    // A reload that drops TTL-expired persisted state also notifies tabs.
+    const storage = createStorage();
+    const oldNow = state.now;
+    storage.data.set(HOST_KEY, JSON.stringify([[host, {
+        failures: 1,
+        cooldownUntil: oldNow - 1,
+        updatedAt: oldNow - HOST_TTL - 1,
+        lastStatus: 429,
+    }]]));
+    storage.data.set(readProductionLiteral('HOST_COOLDOWN_META_STORAGE_KEY'), JSON.stringify({
+        epoch: 0,
+        generations: [[host, 3]],
+    }));
+    const reloaded = loadHostHarness({ storage, now: oldNow });
+    await reloaded.api.loadHostCooldownStates();
+    await new Promise(r => setTimeout(r, 0));
+    assert.equal(reloaded.context.hostCooldownStates.has(host), false, 'expired persisted state is dropped on load');
+    assert.ok((reloaded.context.hostCooldownGenerations.get(host) || 0) > 3,
+        'dropping expired persisted state advances the host generation');
+    assert.ok(reloaded.state.tabMessages.some(message => message.action === 'hostCooldownCleared' && message.host === host),
+        'load-time expiry notifies tabs');
 });
 
 test('probe health classification treats network failures as unhealthy and non-host failures as healthy', () => {
