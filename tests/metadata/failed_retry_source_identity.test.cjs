@@ -1300,8 +1300,8 @@ test('candidate stops only on existence-confirmed empty and cached empty matches
     const { shouldStopCandidateSearchAfterResponse, shouldStopCachedCandidateSearch } = context.__img;
     assert.equal(shouldStopCandidateSearchAfterResponse('confirmed-empty', {}, true), true);
     assert.equal(shouldStopCandidateSearchAfterResponse('confirmed-empty', { parserState: 'empty-confirmed' }, true), true);
-    assert.equal(shouldStopCandidateSearchAfterResponse('confirmed-empty', { displaySuppressed: true }, true), false,
-        'display-gate downgrade still tries later candidates');
+    assert.equal(shouldStopCandidateSearchAfterResponse('confirmed-empty', { displaySuppressed: true }, true), true,
+        'a display-gated empty is still existence-confirmed for an adapter that declares a stop');
     assert.equal(shouldStopCandidateSearchAfterResponse('confirmed-empty', { parserState: 'unsupported-format' }, true), false,
         'unsupported-format still tries later candidates');
     assert.equal(shouldStopCandidateSearchAfterResponse('confirmed-empty', {}, false), false);

@@ -1623,7 +1623,9 @@ function shouldStopCachedCandidateSearch(cachedMetadata, adapterStopsOnConfirmed
 function shouldStopCandidateSearchAfterResponse(responseState, response, adapterStopsOnConfirmedEmpty) {
     if (adapterStopsOnConfirmedEmpty !== true || responseState !== 'confirmed-empty') return false;
     if (!response || typeof response !== 'object') return true;
-    if (response.displaySuppressed === true) return false;
+    // 表示ゲートで降格した空結果も「ファイルは存在し、表示できるメタデータが無い」
+    // 確定結果。アダプターが候補打ち切りを宣言しているなら、同じ画像の別拡張子を
+    // 取り直さない（未対応形式だけは別候補を試す）。
     if (response.parserState === 'unsupported-format') return false;
     return true;
 }

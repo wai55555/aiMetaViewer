@@ -309,6 +309,7 @@ test('checkImageMetadata does not request unresolved thumbnail bytes through the
         throw new Error(`${name} is not closed`);
     }
     const sent = [];
+    let responses = [];
     const context = {
         console, Map, Set, WeakMap, WeakSet, Object, Array, String, Number, Boolean, JSON, RegExp, Error, Date, Math, Promise, URL,
         document: { baseURI: 'https://aibooru.online/' },
@@ -355,7 +356,9 @@ test('checkImageMetadata does not request unresolved thumbnail bytes through the
         clearTimeout: () => {},
         sendMessageToBrave: async message => {
             sent.push(message.imageUrl);
-            return { success: false, diagnostics: { category: 'x', retryable: false, phase: 'content' } };
+            return responses.length > 0
+                ? responses.shift()
+                : { success: false, diagnostics: { category: 'x', retryable: false, phase: 'content' } };
         },
         logContentAnalysisFailure: () => {},
         isTransientExtensionContextError: () => false,
@@ -363,7 +366,6 @@ test('checkImageMetadata does not request unresolved thumbnail bytes through the
         getImageAnalysisFailureOptions: () => ({}),
         aggregateImageCandidateFailureOptions: () => ({}),
         resolveImageAnalysisOutcome: () => ({ outcome: 'failed', response: { success: false, diagnostics: { category: 'x' } } }),
-        shouldStopCandidateSearchAfterResponse: () => true,
         noteCandidateHostCooldown: () => {},
         markImageCandidatePermanentlyFailed: () => {},
         applyMetadataResultToBadge: () => {},
@@ -386,10 +388,20 @@ test('checkImageMetadata does not request unresolved thumbnail bytes through the
     vm2.runInContext([
         'checkImageMetadata',
         'shouldSkipUnresolvedAdapterThumbnail',
+        'shouldStopCandidateSearchAfterResponse',
         'isImageLinkHref',
         'isThumbnailHrefForAdapters',
         'resolveImageAnalysisTarget',
     ].map(name => sliceFunctionFrom(contentSource, name)).join('\n'), context);
+    context.classifyMetadataResponse = response => {
+        if (response?.analysisState === 'confirmed-empty') {
+            return response?.success === true && !(response.metadata && Object.keys(response.metadata).length > 0)
+                ? 'confirmed-empty'
+                : 'failure';
+        }
+        if (response?.analysisState === 'resolved') return 'resolved';
+        return 'failure';
+    };
 
     const makeElement = ({ src, href = null, tagName = 'IMG' }) => ({
         tagName,
@@ -438,6 +450,40 @@ test('checkImageMetadata does not request unresolved thumbnail bytes through the
         { guard: { abandoned: true } }
     );
     assert.deepEqual(sent, [], 'a self-linked thumbnail does not fetch preview bytes');
+
+    // 表示ゲートで空になった候補は、打ち切りを宣言したアダプターでは
+    // 同じ画像の別拡張子を取りに行かない。
+    sent.length = 0;
+    context.processedImages.clear();
+    context.settings.debugAllDetections = false;
+    const candidateThumb = makeElement({
+        src: `https://cdn.aibooru.download/180x180/aa/bb/${MD5}.jpg`,
+    });
+    responses = [
+        { success: false, diagnostics: { category: 'x', retryable: false, phase: 'content' } },
+        {
+            success: true,
+            analysisState: 'confirmed-empty',
+            displaySuppressed: true,
+            parserState: 'empty-confirmed',
+            metadata: {},
+        },
+    ];
+    await context.checkImageMetadata(candidateThumb, { guard: { abandoned: false } });
+    assert.equal(sent.length, 2, 'a display-gated empty stops the candidate search');
+
+    // 未対応形式だけは残りの候補（別形式）を試す。
+    sent.length = 0;
+    context.processedImages.clear();
+    context.contentMetadataCache.clear();
+    responses = [{
+        success: true,
+        analysisState: 'confirmed-empty',
+        parserState: 'unsupported-format',
+        metadata: {},
+    }];
+    await context.checkImageMetadata(candidateThumb, { guard: { abandoned: false } });
+    assert.equal(sent.length, 3, 'an unsupported format still tries the remaining candidates');
 
     // デバッグ設定では未解決サムネイルの除外を迂回し、プレビューへ到達する。
     sent.length = 0;
