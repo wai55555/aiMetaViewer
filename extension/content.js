@@ -1105,6 +1105,23 @@ function getCurrentImageSource(img) {
 }
 
 /**
+ * サムネイル URL なのに原本候補が得られなかった要素を画像解析から外すか。
+ * @param {Object} adapter
+ * @param {string} src
+ * @param {*} resolvedUrl
+ * @returns {boolean}
+ */
+function shouldSkipUnresolvedAdapterThumbnail(adapter, src, resolvedUrl) {
+    if (resolvedUrl) return false;
+    if (!adapter || typeof adapter.isThumbnailUrl !== 'function') return false;
+    try {
+        return adapter.isThumbnailUrl(src) === true;
+    } catch (_) {
+        return false;
+    }
+}
+
+/**
  * srcset 属性を解析して候補 URL の配列を返す。
  * カンマを含む URL を候補境界と誤認しないよう、URL トークンと記述子を
  * 順に読み進める。
@@ -2635,6 +2652,8 @@ async function checkImageMetadata(img, requestOptions = {}) {
     let adapterSkipsAnimatedWebp = false;
     // 存在が確認できた候補で打ち切るか（アダプターの宣言）。
     let adapterStopsOnConfirmedEmpty = false;
+    // サムネイル URL なのに原本候補を作れなかった場合の安全網。
+    let adapterThumbnailUnresolved = false;
 
     // アダプターを使ってオリジナル画像を探索（対象ホストでのみ adapters.js が読み込まれる）
     if (Array.isArray(window.SiteAdapters)) {
@@ -2669,8 +2688,21 @@ async function checkImageMetadata(img, requestOptions = {}) {
                     });
                     break; // 最初に見つかったものを採用
                 }
+                if (shouldSkipUnresolvedAdapterThumbnail(adapter, src, resolvedUrl)) {
+                    adapterThumbnailUnresolved = true;
+                }
             }
         }
+    }
+
+    if (!isLinkedImage && adapterThumbnailUnresolved) {
+        // サムネイルには原本メタデータが無い。原本を解決できないまま
+        // サムネイル自体を取得しても空確定を増やすだけなので解析しない。
+        logImageDiagnostic('analysis-skip', img, { reason: 'site-excluded' });
+        debugLog('[AI Meta Viewer] Unresolved thumbnail skipped instead of analyzing preview bytes:', {
+            src: src.substring(0, 80)
+        });
+        return;
     }
 
     // 汎用アダプター（全サイト共通）は常駐側のフォールバックとして維持する。

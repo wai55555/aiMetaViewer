@@ -1339,6 +1339,8 @@ window.SiteAdapters = [
             const fromDom = danbooruFileUrlFromDom(img);
             return Boolean(fromDom && DANBOORU_VIDEO_FILE.test(fromDom));
         },
+        // 原本を解決できなかったサムネイルを、画像本体として解析しないための判定。
+        isThumbnailUrl: (src) => /\/\/([^/]+)\/(?:180x180|inline-preview|preview|sample|samples|thumbnails?)\//i.test(String(src || '')),
         // 存在が確認できた候補で打ち切る（存在しない拡張子を次々に試さない）。
         continueOnConfirmedEmpty: false,
         // 動画経路から参照される原本（投稿ページの <video>、一覧のポスター）。
@@ -1361,6 +1363,8 @@ window.SiteAdapters = [
         ignoreSizeLimits: true,
         // 一覧をスクロールしただけで原本へ連続アクセスしないよう、解析の開始間隔を空ける。
         requestIntervalMs: 300,
+        // 原本を解決できなかったサムネイルを、画像本体として解析しないための判定。
+        isThumbnailUrl: (src) => GELBOORU_THUMB_PATTERN.test(String(src || '')),
         // 存在が確認できた候補で打ち切る（存在しない拡張子を次々に試さない）。
         continueOnConfirmedEmpty: false,
         // 動画投稿は動画経路へ回し、画像経路には流さない。

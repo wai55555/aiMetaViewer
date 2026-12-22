@@ -218,6 +218,7 @@ function loadHarness({ storage, baseURI = 'https://example.test/page/' } = {}) {
     const functions = [
         'getSafeUrlId',
         'getCurrentImageSource',
+        'shouldSkipUnresolvedAdapterThumbnail',
         'parseSrcsetCandidates',
         'getSrcsetCandidateKey',
         'getPictureElement',
@@ -1341,6 +1342,20 @@ test('cooldown clear handler re-observes matching elements through the viewport 
     assert.deepEqual(observed, [img], 'the handler re-enters the natural viewport path');
     assert.equal(state.enqueued.length, 0, 'the handler does not bypass the queue with direct enqueues');
     assert.equal(processedImages.has(img), false);
+});
+
+test('unresolved thumbnail URLs are skipped instead of analyzed as images', () => {
+    const { context } = loadHarness();
+    const { shouldSkipUnresolvedAdapterThumbnail } = context.__img;
+    const adapter = { isThumbnailUrl: src => /\/180x180\//.test(src) };
+    assert.equal(shouldSkipUnresolvedAdapterThumbnail(
+        adapter, 'https://cdn.example.test/180x180/a.jpg', null), true);
+    assert.equal(shouldSkipUnresolvedAdapterThumbnail(
+        adapter, 'https://cdn.example.test/180x180/a.jpg', ['https://cdn.example.test/original/a.jpg']), false);
+    assert.equal(shouldSkipUnresolvedAdapterThumbnail(
+        adapter, 'https://cdn.example.test/original/a.jpg', null), false);
+    assert.equal(shouldSkipUnresolvedAdapterThumbnail(null, 'https://cdn.example.test/180x180/a.jpg', null), false);
+    assert.match(contentSource, /shouldSkipUnresolvedAdapterThumbnail\(adapter, src, resolvedUrl\)/);
 });
 
 test('srcset candidate selection keeps identity while partial-overlap replacement changes it', () => {

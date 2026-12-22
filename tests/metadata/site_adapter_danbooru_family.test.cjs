@@ -139,6 +139,9 @@ test('the adapter only matches its own hosts and opts out of the size gate', () 
     assert.ok(onSite);
     assert.equal(onSite.ignoreSizeLimits, true, 'thumbnails are the entry point');
     assert.equal(onSite.continueOnConfirmedEmpty, false, 'stops at the first existing candidate');
+    assert.equal(onSite.isThumbnailUrl(`https://cdn.example-cdn.test/180x180/1c/46/${MD5}.jpg`), true);
+    assert.equal(onSite.isThumbnailUrl('https://cdn.aibooru.download/180x180/0vkbcHRLYsj8.jpg'), true);
+    assert.equal(onSite.isThumbnailUrl(`https://cdn.example-cdn.test/original/1c/46/${MD5}.jpg`), false);
 
     for (const host of ['example.test', 'aibooru.online.evil.test', 'notaibooru.online']) {
         assert.equal(findAdapter(loadAdapters(host)), null, `${host} must not match`);
