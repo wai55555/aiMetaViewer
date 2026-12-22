@@ -620,7 +620,7 @@ function loadVideoMoveHarness() {
 
 test('video metadata source falls back to a relative source element URL', () => {
     const harness = loadSpaHarness();
-    const source = { src: 'media/clip.webm', getAttribute: name => (name === 'src' ? 'media/clip.webm' : null) };
+    const source = { src: 'https://example.test/media/clip.webm', getAttribute: name => (name === 'src' ? 'media/clip.webm' : null) };
     const video = {
         tagName: 'VIDEO',
         isConnected: true,

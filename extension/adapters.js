@@ -164,6 +164,8 @@ function civitaiApiOrigin() {
 // （/180x180/ → /original/<xx>/<yy>/<md5>.<ext>）。
 const DANBOORU_HOSTS = /(^|\.)(?:aibooru\.online|danbooru\.donmai\.us|safebooru\.donmai\.us|danbooru\.org)$/i;
 const DANBOORU_ORIGINAL_EXTENSIONS = Object.freeze(['jpg', 'png', 'webp']);
+// サムネイルを配信する CDN ホスト（対象サイト本体と配信ドメイン）。
+const DANBOORU_MEDIA_HOSTS = /(^|\.)(?:aibooru\.online|aibooru\.download|donmai\.us|danbooru\.org)$/i;
 // 動画投稿の原本候補。mp4 が大半で、webm も少数ある（一覧サムネイルからは区別できない）。
 const DANBOORU_VIDEO_EXTENSIONS = Object.freeze(['mp4', 'webm']);
 const DANBOORU_VIDEO_FILE = /\.(?:mp4|m4v|mov|webm|mkv)$/i;
@@ -1340,7 +1342,16 @@ window.SiteAdapters = [
             return Boolean(fromDom && DANBOORU_VIDEO_FILE.test(fromDom));
         },
         // 原本を解決できなかったサムネイルを、画像本体として解析しないための判定。
-        isThumbnailUrl: (src) => /\/\/([^/]+)\/(?:180x180|inline-preview|preview|sample|samples|thumbnails?)\//i.test(String(src || '')),
+        // 解析対象ホストのサムネイルパスだけに限定し、外部埋め込みの原本まで止めない。
+        isThumbnailUrl: (src) => {
+            try {
+                const url = new URL(String(src || ''));
+                if (!DANBOORU_MEDIA_HOSTS.test(url.hostname)) return false;
+                return /\/(?:180x180|inline-preview|preview|sample|samples|thumbnails?)\//i.test(url.pathname);
+            } catch (_) {
+                return false;
+            }
+        },
         // 存在が確認できた候補で打ち切る（存在しない拡張子を次々に試さない）。
         continueOnConfirmedEmpty: false,
         // 動画経路から参照される原本（投稿ページの <video>、一覧のポスター）。
@@ -1364,7 +1375,16 @@ window.SiteAdapters = [
         // 一覧をスクロールしただけで原本へ連続アクセスしないよう、解析の開始間隔を空ける。
         requestIntervalMs: 300,
         // 原本を解決できなかったサムネイルを、画像本体として解析しないための判定。
-        isThumbnailUrl: (src) => GELBOORU_THUMB_PATTERN.test(String(src || '')),
+        // サイトのサムネイル形状（末尾パターン）に一致する URL だけを対象にする。
+        isThumbnailUrl: (src) => {
+            try {
+                const url = new URL(String(src || ''));
+                if (!GELBOORU_HOSTS.test(url.hostname)) return false;
+                return /\/(?:thumbnails|samples)\/(?:.+\/)?(?:thumbnail_|sample_)?[0-9a-z]+\.[a-z0-9]+$/i.test(url.pathname);
+            } catch (_) {
+                return false;
+            }
+        },
         // 存在が確認できた候補で打ち切る（存在しない拡張子を次々に試さない）。
         continueOnConfirmedEmpty: false,
         // 動画投稿は動画経路へ回し、画像経路には流さない。

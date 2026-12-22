@@ -92,18 +92,18 @@ test('the list thumbnail resolves to original candidates on the same CDN', () =>
     const adapter = findAdapter(loadAdapters('aibooru.online'));
     assert.ok(adapter, 'a Danbooru-family adapter must match');
 
-    const thumb = `https://cdn.example-cdn.test/180x180/1c/46/${MD5}.jpg`;
+    const thumb = `https://cdn.donmai.us/180x180/1c/46/${MD5}.jpg`;
     const candidates = adapter.resolve(imageStub({ src: thumb }));
     assert.deepEqual([...candidates], [
-        `https://cdn.example-cdn.test/original/1c/46/${MD5}.jpg`,
-        `https://cdn.example-cdn.test/original/1c/46/${MD5}.png`,
-        `https://cdn.example-cdn.test/original/1c/46/${MD5}.webp`,
+        `https://cdn.donmai.us/original/1c/46/${MD5}.jpg`,
+        `https://cdn.donmai.us/original/1c/46/${MD5}.png`,
+        `https://cdn.donmai.us/original/1c/46/${MD5}.webp`,
     ]);
 });
 
 test('a post page resolves from the container attribute without any derivation', () => {
     const adapter = findAdapter(loadAdapters('aibooru.online'));
-    const original = `https://cdn.example-cdn.test/original/33/9a/339ad0b21aaf1c8d2cdd9c2ed3ca24e7.jpg`;
+    const original = `https://cdn.donmai.us/original/33/9a/339ad0b21aaf1c8d2cdd9c2ed3ca24e7.jpg`;
     const resolved = adapter.resolve(imageStub({
         src: `https://cdn.example-cdn.test/sample/33/9a/sample-339ad0b21aaf1c8d2cdd9c2ed3ca24e7.jpg`,
         fileUrl: original,
@@ -114,19 +114,19 @@ test('a post page resolves from the container attribute without any derivation',
 test('the sample and preview paths are understood as thumbnails', () => {
     const adapter = findAdapter(loadAdapters('aibooru.online'));
     for (const src of [
-        `https://cdn.example-cdn.test/sample/1c/46/sample-${MD5}.jpg`,
-        `https://cdn.example-cdn.test/inline-preview/1c/46/${MD5}.jpg`,
+        `https://cdn.donmai.us/sample/1c/46/sample-${MD5}.jpg`,
+        `https://cdn.donmai.us/inline-preview/1c/46/${MD5}.jpg`,
     ]) {
         const candidates = adapter.resolve(imageStub({ src }));
         assert.ok(Array.isArray(candidates), `${src} must resolve`);
-        assert.equal(candidates[0], `https://cdn.example-cdn.test/original/1c/46/${MD5}.jpg`);
+        assert.equal(candidates[0], `https://cdn.donmai.us/original/1c/46/${MD5}.jpg`);
     }
 });
 
 test('unrelated image URLs stay unresolved', () => {
     const adapter = findAdapter(loadAdapters('aibooru.online'));
     for (const src of [
-        'https://cdn.example-cdn.test/180x180/zz/yy/not-a-hash.jpg',
+        'https://cdn.donmai.us/180x180/zz/yy/not-a-hash.jpg',
         'https://example.test/photo.png',
         '',
     ]) {
@@ -139,9 +139,11 @@ test('the adapter only matches its own hosts and opts out of the size gate', () 
     assert.ok(onSite);
     assert.equal(onSite.ignoreSizeLimits, true, 'thumbnails are the entry point');
     assert.equal(onSite.continueOnConfirmedEmpty, false, 'stops at the first existing candidate');
-    assert.equal(onSite.isThumbnailUrl(`https://cdn.example-cdn.test/180x180/1c/46/${MD5}.jpg`), true);
+    assert.equal(onSite.isThumbnailUrl(`https://cdn.donmai.us/180x180/1c/46/${MD5}.jpg`), true);
     assert.equal(onSite.isThumbnailUrl('https://cdn.aibooru.download/180x180/0vkbcHRLYsj8.jpg'), true);
-    assert.equal(onSite.isThumbnailUrl(`https://cdn.example-cdn.test/original/1c/46/${MD5}.jpg`), false);
+    assert.equal(onSite.isThumbnailUrl(`https://cdn.donmai.us/original/1c/46/${MD5}.jpg`), false);
+    assert.equal(onSite.isThumbnailUrl('https://example.test/180x180/a.jpg'), false);
+    assert.equal(onSite.isThumbnailUrl('https://cdn.donmai.us/other/a.jpg'), false);
 
     for (const host of ['example.test', 'aibooru.online.evil.test', 'notaibooru.online']) {
         assert.equal(findAdapter(loadAdapters(host)), null, `${host} must not match`);
@@ -149,8 +151,7 @@ test('the adapter only matches its own hosts and opts out of the size gate', () 
 });
 
 test('content.js honours ignoreSizeLimits for adapter-resolved thumbnails', () => {
-    assert.match(contentSource, /const adapterIgnoresSizeLimits = false;|let adapterIgnoresSizeLimits = false;/);
-    assert.match(contentSource, /if \(adapter\.ignoreSizeLimits === true\) adapterIgnoresSizeLimits = true;/);
+    assert.match(contentSource, /adapterIgnoresSizeLimits: false[\s\S]*if \(adapter\.ignoreSizeLimits === true\) result\.adapterIgnoresSizeLimits = true;/);
     assert.match(contentSource, /!adapterIgnoresSizeLimits && isLinkedImage &&/);
     assert.match(contentSource, /!adapterIgnoresSizeLimits && !isLinkedImage && pixelCount/);
 });
@@ -178,16 +179,16 @@ test('the adapter paces automatic analysis of gallery thumbnails', () => {
 test('video posts on list pages resolve to the mp4 original from the poster', () => {
     const adapter = findAdapter(loadAdapters('aibooru.online'));
     // dir は md5 の先頭 2 文字ずつ（1c/46）。
-    const poster = `https://cdn.example-cdn.test/180x180/1c/46/${MD5}.jpg`;
+    const poster = `https://cdn.donmai.us/180x180/1c/46/${MD5}.jpg`;
     const videoPost = imageStub({ src: poster, tags: '1girl animated highres video solo' });
 
     assert.deepEqual([...adapter.videoCandidates(videoPost)], [
-        `https://cdn.example-cdn.test/original/1c/46/${MD5}.mp4`,
-        `https://cdn.example-cdn.test/original/1c/46/${MD5}.webm`,
+        `https://cdn.donmai.us/original/1c/46/${MD5}.mp4`,
+        `https://cdn.donmai.us/original/1c/46/${MD5}.webm`,
     ], 'the poster cannot tell mp4 from webm, so both are offered in order');
     assert.equal(
         adapter.videoOriginal(videoPost),
-        `https://cdn.example-cdn.test/original/1c/46/${MD5}.mp4`
+        `https://cdn.donmai.us/original/1c/46/${MD5}.mp4`
     );
     // 一覧のポスターはタグ推定なので画像解析は止めない（gif / zip を巻き込まない）。
     assert.equal(adapter.isAnalysisExcluded(videoPost), false);
@@ -202,19 +203,19 @@ test('video posts on list pages resolve to the mp4 original from the poster', ()
 
 test('video posts on post pages use the container file-url', () => {
     const adapter = findAdapter(loadAdapters('aibooru.online'));
-    const mp4 = `https://cdn.example-cdn.test/original/1c/46/${MD5}.mp4`;
+    const mp4 = `https://cdn.donmai.us/original/1c/46/${MD5}.mp4`;
     const video = imageStub({ src: mp4, fileUrl: mp4, tags: 'animated video' });
     assert.deepEqual([...adapter.videoCandidates(video)], [mp4], 'the container URL is exact');
     assert.equal(adapter.videoOriginal(video), mp4);
     assert.equal(adapter.isAnalysisExcluded(video), true);
 
     // webm の投稿ページは webm だけを返す（余計な 404 を出さない）。
-    const webm = `https://cdn.example-cdn.test/original/1c/46/${MD5}.webm`;
+    const webm = `https://cdn.donmai.us/original/1c/46/${MD5}.webm`;
     const webmVideo = imageStub({ src: webm, fileUrl: webm, tags: 'animated video' });
     assert.deepEqual([...adapter.videoCandidates(webmVideo)], [webm]);
 
     // 画像の data-file-url は動画経路に流さない。
-    const png = `https://cdn.example-cdn.test/original/1c/46/${MD5}.png`;
+    const png = `https://cdn.donmai.us/original/1c/46/${MD5}.png`;
     const image = imageStub({ src: png, fileUrl: png });
     assert.equal(adapter.videoOriginal(image), '');
     assert.equal(adapter.isAnalysisExcluded(image), false);
@@ -288,4 +289,141 @@ test('danbooru.org is handled by the Danbooru-family adapter', () => {
     const conditional = manifest.content_scripts.find(entry => entry.js.includes('adapters.js'));
     assert.ok(conditional.matches.includes('*://danbooru.org/*'));
     assert.ok(conditional.matches.includes('*://*.danbooru.org/*'));
+});
+
+test('checkImageMetadata does not request unresolved thumbnail bytes through the real adapter', async () => {
+    const vm2 = vm;
+    function sliceFunctionFrom(source, name) {
+        const start = source.indexOf(`function ${name}(`);
+        assert.ok(start > 0, `${name} is present`);
+        const asyncPrefix = source.slice(Math.max(0, start - 6), start) === 'async ' ? start - 6 : start;
+        let depth = 0;
+        const bodyStart = source.indexOf(') {', start);
+        for (let index = source.indexOf('{', bodyStart); index < source.length; index += 1) {
+            if (source[index] === '{') depth += 1;
+            else if (source[index] === '}') {
+                depth -= 1;
+                if (depth === 0) return source.slice(asyncPrefix, index + 1);
+            }
+        }
+        throw new Error(`${name} is not closed`);
+    }
+    const sent = [];
+    const context = {
+        console, Map, Set, WeakMap, WeakSet, Object, Array, String, Number, Boolean, JSON, RegExp, Error, Date, Math, Promise, URL,
+        document: { baseURI: 'https://aibooru.online/' },
+        window: { location: { hostname: 'aibooru.online' }, SiteAdapters: [] },
+        settings: { minPixelCount: 0, minImageSize: 0, showAnalyzingBadge: false, debugAllDetections: false },
+        processedImages: new Map(),
+        cancelledAnalyses: new Map(),
+        imageAnalyzedSources: new Map(),
+        imageAnalysisRunIds: new Map(),
+        imageAnalyzingBadgeStates: new Map(),
+        contentMetadataCache: new Map(),
+        activeAnalysisUrls: new Map(),
+        activeImageRequests: new Set(),
+        isExtensionContextValid: () => true,
+        debugLog: () => {},
+        logImageDiagnostic: () => {},
+        waitForImageAnalysisPersistentStates: async () => {},
+        isVideoLinkedThumbnail: () => false,
+        videoCandidateSeam: { request: () => {} },
+        removeBadge: () => {},
+        clearImageAnalyzingBadge: () => {},
+        getImageSourceIdentity: () => 'id',
+        getImageAnalysisTargetKey: () => 'k',
+        isSameImageIdentity: () => true,
+        hasCachedImageTargetResult: () => false,
+        shouldRunImageAnalysisPrecheck: () => false,
+        getImageAnalysisPrecheck: () => ({ skip: false }),
+        hasUsableHostCooldownCandidate: () => true,
+        beginImageAnalysisRun: () => 1,
+        shouldShowAnalyzingBadge: () => false,
+        createAnalyzingBadgeStateForRun: () => ({}),
+        takePendingAnalyzingBadge: () => null,
+        classifyMetadataResponse: () => ({ state: 'failed', category: 'x' }),
+        getSafeUrlId: () => '',
+        getCandidateFailureKey: () => 'k',
+        isImageCandidatePermanentlyFailed: () => false,
+        isCooledCandidateUrl: () => false,
+        getCooledCandidateDecision: () => ({ skip: false }),
+        getCandidateOriginKey: () => 'o',
+        getElementRetryState: () => null,
+        getCurrentImageSource: img => img.currentSrc || img.src,
+        ensurePendingAnalyzingBadge: () => {},
+        setTimeout: () => 1,
+        clearTimeout: () => {},
+        sendMessageToBrave: async message => {
+            sent.push(message.imageUrl);
+            return { success: false, diagnostics: { category: 'x', retryable: false, phase: 'content' } };
+        },
+        logContentAnalysisFailure: () => {},
+        isTransientExtensionContextError: () => false,
+        isCurrentImageAnalysisRun: () => true,
+        getImageAnalysisFailureOptions: () => ({}),
+        aggregateImageCandidateFailureOptions: () => ({}),
+        resolveImageAnalysisOutcome: () => ({ outcome: 'failed', response: { success: false, diagnostics: { category: 'x' } } }),
+        shouldStopCandidateSearchAfterResponse: () => true,
+        noteCandidateHostCooldown: () => {},
+        markImageCandidatePermanentlyFailed: () => {},
+        applyMetadataResultToBadge: () => {},
+        addBadgeToImage: () => {},
+        clearImageAnalysisFailure: () => {},
+        recordImageAnalysisFailure: () => {},
+        recordImageAnalysisSuccess: () => {},
+        clearImageAnalyzingBadge: () => {},
+        removeBadge: () => {},
+        cancelActiveAnalysis: () => {},
+        hasSourceChanged: () => false,
+        showHostCooldownNotice: () => {},
+        hideHostCooldownNotice: () => {},
+        clearImageCandidateFailures: () => {},
+        imageCandidatePermanentFailures: new WeakMap(),
+    };
+    context.globalThis = context;
+    vm2.createContext(context);
+    vm2.runInContext(adaptersSource, context, { filename: 'adapters.js' });
+    vm2.runInContext([
+        'checkImageMetadata',
+        'shouldSkipUnresolvedAdapterThumbnail',
+        'resolveImageAnalysisTarget',
+    ].map(name => sliceFunctionFrom(contentSource, name)).join('\n'), context);
+
+    const makeElement = ({ src, href = null }) => ({
+        tagName: 'IMG', currentSrc: src, src, isConnected: true,
+        naturalWidth: 1000, naturalHeight: 1000, width: 1000, height: 1000,
+        getAttribute: name => (name === 'src' ? src : null),
+        closest: selector => (selector === 'a' ? (href ? { href } : null) : null),
+    });
+    const shortThumb = 'https://cdn.aibooru.download/180x180/not-a-valid-id.jpg';
+
+    const settle = () => Promise.race([new Promise(resolve => setImmediate(resolve)), Promise.resolve()]);
+    await context.checkImageMetadata(makeElement({ src: shortThumb }), { guard: { abandoned: true } });
+    await settle();
+    assert.deepEqual(sent, [], 'an unresolved short-id thumbnail never fetches its preview bytes');
+
+    context.processedImages.clear();
+    sent.length = 0;
+    await context.checkImageMetadata(
+        makeElement({ src: shortThumb, href: 'https://cdn.aibooru.download/original/0vkbcHRLYsj8.jpg' }),
+        { guard: { abandoned: true } }
+    );
+    await settle();
+    assert.deepEqual(sent, ['https://cdn.aibooru.download/original/0vkbcHRLYsj8.jpg'],
+        'a parent link to the original still proceeds through the fallback');
+
+    sent.length = 0;
+    context.processedImages.clear();
+    await context.checkImageMetadata(
+        makeElement({ src: 'https://cdn.aibooru.download/original/0vkbcHRLYsj8.jpg' }),
+        { guard: { abandoned: true } }
+    );
+    assert.ok(sent.length === 1, 'a non-thumbnail original proceeds to analysis');
+
+    sent.length = 0;
+    context.processedImages.clear();
+    const fullThumb = 'https://cdn.donmai.us/180x180/1c/46/' + MD5 + '.jpg';
+    await context.checkImageMetadata(makeElement({ src: fullThumb }), { guard: { abandoned: true } });
+    assert.deepEqual(sent, [`https://cdn.donmai.us/original/1c/46/${MD5}.jpg`],
+        'a resolved thumbnail fetches the derived original candidate');
 });

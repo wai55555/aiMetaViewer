@@ -1122,6 +1122,75 @@ function shouldSkipUnresolvedAdapterThumbnail(adapter, src, resolvedUrl) {
 }
 
 /**
+ * 画像の解析対象 URL を決める。アダプター解決、親リンクの汎用フォールバック、
+ * 未解決サムネイルの除外を 1 か所にまとめ、判定順序を固定する。
+ * @param {HTMLImageElement} img
+ * @param {string} src
+ * @param {boolean} debugAllDetections
+ * @returns {{targetUrl:string|string[], isLinkedImage:boolean, adapterIgnoresSizeLimits:boolean,
+ *   adapterSkipsAnimatedWebp:boolean, adapterStopsOnConfirmedEmpty:boolean,
+ *   skip:boolean, skipReason:string}}
+ */
+function resolveImageAnalysisTarget(img, src, debugAllDetections) {
+    const result = {
+        targetUrl: src,
+        isLinkedImage: false,
+        adapterIgnoresSizeLimits: false,
+        adapterSkipsAnimatedWebp: false,
+        adapterStopsOnConfirmedEmpty: false,
+        skip: false,
+        skipReason: '',
+    };
+    let thumbnailUnresolved = false;
+    if (typeof window !== 'undefined' && Array.isArray(window.SiteAdapters)) {
+        for (const adapter of window.SiteAdapters) {
+            if (typeof adapter?.match !== 'function' || adapter.match() !== true) continue;
+            if (adapter.isAnalysisPending?.(img) === true) {
+                ensurePendingAnalyzingBadge(img);
+                return { ...result, skip: true, skipReason: 'adapter-pending' };
+            }
+            if (adapter.isAnalysisExcluded?.(img)) {
+                return { ...result, skip: true, skipReason: 'site-excluded' };
+            }
+            if (adapter.ignoreSizeLimits === true) result.adapterIgnoresSizeLimits = true;
+            if (adapter.skipAnimatedWebp === true) result.adapterSkipsAnimatedWebp = true;
+            if (adapter.continueOnConfirmedEmpty === false) result.adapterStopsOnConfirmedEmpty = true;
+            const resolvedUrl = adapter.resolve(img);
+            if (resolvedUrl) {
+                result.targetUrl = resolvedUrl;
+                result.isLinkedImage = true;
+                debugLog('[AI Meta Viewer] Adapter resolved URL:', {
+                    originalSrc: src.substring(0, 80),
+                    resolvedUrl: Array.isArray(resolvedUrl)
+                        ? resolvedUrl.map(u => u.substring(0, 80))
+                        : resolvedUrl.substring(0, 80),
+                });
+                break;
+            }
+            if (!debugAllDetections && shouldSkipUnresolvedAdapterThumbnail(adapter, src, resolvedUrl)) {
+                thumbnailUnresolved = true;
+            }
+        }
+    }
+
+    // 汎用フォールバックはアダプターより後。親リンクから原本が取れる要素は
+    // 未解決サムネイルに見えても解析を続ける。
+    if (!result.isLinkedImage) {
+        const parentLink = img.closest('a');
+        const href = parentLink?.href;
+        if (href && /\.(png|jpg|jpeg|webp|avif|gif)$/i.test(href.split('?')[0])) {
+            result.targetUrl = href;
+            result.isLinkedImage = true;
+        }
+    }
+
+    if (!result.isLinkedImage && thumbnailUnresolved && !debugAllDetections) {
+        return { ...result, skip: true, skipReason: 'thumbnail-unresolved' };
+    }
+    return result;
+}
+
+/**
  * srcset 属性を解析して候補 URL の配列を返す。
  * カンマを含む URL を候補境界と誤認しないよう、URL トークンと記述子を
  * 順に読み進める。
@@ -2643,77 +2712,26 @@ async function checkImageMetadata(img, requestOptions = {}) {
         !isSameImageIdentity(sourceIdentity, getImageSourceIdentity(img)) ||
         getImageAnalysisTargetKey(img) !== analysisTargetKey;
 
-    // ターゲットURLの解決
-    let targetUrl = src;
-    let isLinkedImage = false;
-    // サムネイルが解析の入口になるサイト（booru 系など）はサイズ下限を適用しない。
-    let adapterIgnoresSizeLimits = false;
-    // アニメーション WebP を即打ち切りするサイト（アダプターの宣言）。
-    let adapterSkipsAnimatedWebp = false;
-    // 存在が確認できた候補で打ち切るか（アダプターの宣言）。
-    let adapterStopsOnConfirmedEmpty = false;
-    // サムネイル URL なのに原本候補を作れなかった場合の安全網。
-    let adapterThumbnailUnresolved = false;
-
-    // アダプターを使ってオリジナル画像を探索（対象ホストでのみ adapters.js が読み込まれる）
-    if (Array.isArray(window.SiteAdapters)) {
-        for (const adapter of SiteAdapters) {
-            if (adapter.match()) {
-                // 原本の解決待ちを先に見る（excluded は「動画」等の確定除外だけ）。
-                // 順序を逆にすると、未確定の投稿がすべて除外扱いになり
-                // Analyzing が出ないまま何も表示されない。
-                if (adapter.isAnalysisPending?.(img) === true) {
-                    // 何も出ないと「壊れている」ように見えるので Analyzing を出す。
-                    // 原本の解決は混雑すると数分かかるので、待っている間は出したままに
-                    // する（要素ごとに上限あり）。解決後の再解析へバッジを引き継ぐ。
-                    ensurePendingAnalyzingBadge(img);
-                    logImageDiagnostic('analysis-skip', img, { reason: 'adapter-pending' });
-                    return;
-                }
-                if (adapter.isAnalysisExcluded?.(img)) {
-                    logImageDiagnostic('analysis-skip', img, { reason: 'site-excluded' });
-                    debugLog('[AI Meta Viewer] Image is excluded by site adapter:', src.substring(0, 80));
-                    return;
-                }
-                if (adapter.ignoreSizeLimits === true) adapterIgnoresSizeLimits = true;
-                if (adapter.skipAnimatedWebp === true) adapterSkipsAnimatedWebp = true;
-                if (adapter.continueOnConfirmedEmpty === false) adapterStopsOnConfirmedEmpty = true;
-                const resolvedUrl = adapter.resolve(img);
-                if (resolvedUrl) {
-                    targetUrl = resolvedUrl;
-                    isLinkedImage = true;
-                    debugLog('[AI Meta Viewer] Adapter resolved URL:', {
-                        originalSrc: src.substring(0, 80),
-                        resolvedUrl: Array.isArray(resolvedUrl) ? resolvedUrl.map(u => u.substring(0, 80)) : resolvedUrl.substring(0, 80)
-                    });
-                    break; // 最初に見つかったものを採用
-                }
-                if (shouldSkipUnresolvedAdapterThumbnail(adapter, src, resolvedUrl)) {
-                    adapterThumbnailUnresolved = true;
-                }
-            }
+    // ターゲットURLの解決（アダプター → 汎用の親リンク → 未解決サムネイル除外）
+    const resolution = resolveImageAnalysisTarget(img, src, debugAllDetections);
+    if (resolution.skip) {
+        logImageDiagnostic('analysis-skip', img, { reason: resolution.skipReason || 'site-excluded' });
+        if (resolution.skipReason === 'adapter-pending') {
+            debugLog('[AI Meta Viewer] Adapter result is still pending:', src.substring(0, 80));
+        } else if (resolution.skipReason === 'thumbnail-unresolved') {
+            debugLog('[AI Meta Viewer] Unresolved thumbnail skipped instead of analyzing preview bytes:', {
+                src: src.substring(0, 80)
+            });
+        } else {
+            debugLog('[AI Meta Viewer] Image is excluded by site adapter:', src.substring(0, 80));
         }
-    }
-
-    if (!isLinkedImage && adapterThumbnailUnresolved) {
-        // サムネイルには原本メタデータが無い。原本を解決できないまま
-        // サムネイル自体を取得しても空確定を増やすだけなので解析しない。
-        logImageDiagnostic('analysis-skip', img, { reason: 'site-excluded' });
-        debugLog('[AI Meta Viewer] Unresolved thumbnail skipped instead of analyzing preview bytes:', {
-            src: src.substring(0, 80)
-        });
         return;
     }
-
-    // 汎用アダプター（全サイト共通）は常駐側のフォールバックとして維持する。
-    if (!isLinkedImage) {
-        const parentLink = img.closest('a');
-        const href = parentLink?.href;
-        if (href && /\.(png|jpg|jpeg|webp|avif|gif)$/i.test(href.split('?')[0])) {
-            targetUrl = href;
-            isLinkedImage = true;
-        }
-    }
+    const targetUrl = resolution.targetUrl;
+    const isLinkedImage = resolution.isLinkedImage;
+    const adapterIgnoresSizeLimits = resolution.adapterIgnoresSizeLimits;
+    const adapterSkipsAnimatedWebp = resolution.adapterSkipsAnimatedWebp;
+    const adapterStopsOnConfirmedEmpty = resolution.adapterStopsOnConfirmedEmpty;
 
     if (!isLinkedImage) {
         debugLog('[AI Meta Viewer] No adapter resolved URL for:', src.substring(0, 80));

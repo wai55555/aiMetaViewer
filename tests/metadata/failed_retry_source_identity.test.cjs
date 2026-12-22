@@ -211,14 +211,17 @@ function loadHarness({ storage, baseURI = 'https://example.test/page/' } = {}) {
         removeBadge: img => { state.badgesRemoved.push(img); },
         logImageDiagnostic: (event, img, details) => { state.diagnostics.push({ event, img, details }); },
         debugLog: () => {},
+        ensurePendingAnalyzingBadge: img => state.analyzingCleared.push(img),
         checkImageMetadata: img => state.manual.push(img),
     };
+    context.window = context;
     context.globalThis = context;
     vm.createContext(context);
     const functions = [
         'getSafeUrlId',
         'getCurrentImageSource',
         'shouldSkipUnresolvedAdapterThumbnail',
+        'resolveImageAnalysisTarget',
         'parseSrcsetCandidates',
         'getSrcsetCandidateKey',
         'getPictureElement',
@@ -1138,7 +1141,7 @@ test('a confirmed-empty candidate stops the loop when the adapter declares it', 
     const { context } = loadHarness();
     const { resolveImageAnalysisOutcome } = context.__img;
     // adapter flag is read in checkImageMetadata; verify wiring and empty-result behavior.
-    assert.match(contentSource, /if \(adapter\.continueOnConfirmedEmpty === false\) adapterStopsOnConfirmedEmpty = true;/);
+    assert.match(contentSource, /if \(adapter\.continueOnConfirmedEmpty === false\) result\.adapterStopsOnConfirmedEmpty = true;/);
     assert.match(contentSource, /if \(stopCandidateSearch\) break;/);
     const result = resolveImageAnalysisOutcome({
         analysisOutcome: 'confirmed-empty',
@@ -1356,6 +1359,44 @@ test('unresolved thumbnail URLs are skipped instead of analyzed as images', () =
         adapter, 'https://cdn.example.test/original/a.jpg', null), false);
     assert.equal(shouldSkipUnresolvedAdapterThumbnail(null, 'https://cdn.example.test/180x180/a.jpg', null), false);
     assert.match(contentSource, /shouldSkipUnresolvedAdapterThumbnail\(adapter, src, resolvedUrl\)/);
+});
+
+test('unresolved thumbnails skip analysis only after the parent-link fallback', () => {
+    const { context } = loadHarness();
+    const { resolveImageAnalysisTarget } = context.__img;
+    const adapter = {
+        match: () => true,
+        isThumbnailUrl: src => /\/180x180\//.test(src),
+        resolve: () => null,
+    };
+    context.SiteAdapters = [adapter];
+    const makeImg = href => ({
+        currentSrc: 'https://cdn.example.test/180x180/a.jpg',
+        src: 'https://cdn.example.test/180x180/a.jpg',
+        closest: selector => (selector === 'a' ? (href ? { href } : null) : null),
+    });
+
+    const unresolved = resolveImageAnalysisTarget(makeImg(null), makeImg(null).src, false);
+    assert.equal(unresolved.skip, true);
+    assert.equal(unresolved.skipReason, 'thumbnail-unresolved');
+
+    const linked = resolveImageAnalysisTarget(makeImg('https://cdn.example.test/original/a.jpg'), 'https://cdn.example.test/180x180/a.jpg', false);
+    assert.equal(linked.skip, false);
+    assert.equal(linked.isLinkedImage, true);
+    assert.equal(linked.targetUrl, 'https://cdn.example.test/original/a.jpg');
+
+    const resolvedAdapter = { ...adapter, resolve: () => ['https://cdn.example.test/original/a.jpg'] };
+    context.SiteAdapters = [resolvedAdapter];
+    const resolved = resolveImageAnalysisTarget(makeImg(null), 'https://cdn.example.test/180x180/a.jpg', false);
+    assert.equal(resolved.skip, false);
+    assert.equal(resolved.targetUrl[0], 'https://cdn.example.test/original/a.jpg');
+
+    context.SiteAdapters = [{ ...resolvedAdapter, resolve: () => null }];
+    const notThumb = resolveImageAnalysisTarget({ currentSrc: 'https://cdn.example.test/original/a.jpg', src: 'https://cdn.example.test/original/a.jpg', closest: () => null }, 'https://cdn.example.test/original/a.jpg', false);
+    assert.equal(notThumb.skip, false);
+
+    const debug = resolveImageAnalysisTarget(makeImg(null), 'https://cdn.example.test/180x180/a.jpg', true);
+    assert.equal(debug.skip, false, 'debug mode bypasses the thumbnail skip');
 });
 
 test('srcset candidate selection keeps identity while partial-overlap replacement changes it', () => {
