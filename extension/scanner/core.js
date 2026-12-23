@@ -118,6 +118,11 @@ function groupImagesByUrl(images) {
         const urls = resolveOriginalUrls(img);
         if (urls) {
             const urlArray = Array.isArray(urls) ? urls : [urls];
+            // 通常解析経路と同じく、解決済み URL の origin をペーシング対象として
+            // 記録する。scanner が先に取得しても宣言ホストの保護を落とさない。
+            if (typeof rememberAdapterPacingUrls === 'function') {
+                rememberAdapterPacingUrls(urlArray);
+            }
             for (const url of urlArray) {
                 if (!urlToImagesMap.has(url)) {
                     urlToImagesMap.set(url, []);

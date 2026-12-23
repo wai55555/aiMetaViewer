@@ -14,7 +14,8 @@ const path = require('node:path');
 const build = require('../../build.js');
 
 test('webstore collection uses tracked extension files and excludes development artifacts', () => {
-    const { files } = build.collectSubmissionFiles();
+    const { files, untracked } = build.collectSubmissionFiles();
+    assert.ok(Array.isArray(untracked), 'untracked runtime candidates are reported');
     const names = files.map(file => file.relativePath);
     assert.ok(names.includes('manifest.json'), 'manifest is at the zip root');
     assert.ok(names.includes('LICENSE.txt'), 'the license is part of the submission');

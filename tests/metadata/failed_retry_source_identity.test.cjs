@@ -17,6 +17,8 @@ const vm = require('node:vm');
 
 const REPO = path.resolve(__dirname, '../..');
 const contentSource = fs.readFileSync(path.join(REPO, 'extension/content.js'), 'utf8');
+const scannerCoreSource = fs.readFileSync(path.join(REPO, 'extension/scanner/core.js'), 'utf8');
+const scannerUtilsSource = fs.readFileSync(path.join(REPO, 'extension/scanner/utils.js'), 'utf8');
 
 function sliceFunction(name) {
     const start = contentSource.indexOf(`function ${name}(`);
@@ -28,6 +30,20 @@ function sliceFunction(name) {
         else if (contentSource[index] === '}') {
             depth -= 1;
             if (depth === 0) return contentSource.slice(asyncPrefix, index + 1);
+        }
+    }
+    throw new Error(`${name} is not closed`);
+}
+
+function sliceFunctionFrom(source, name) {
+    const start = source.indexOf(`function ${name}(`);
+    assert.ok(start > 0, `${name} is present`);
+    let depth = 0;
+    for (let index = source.indexOf('{', start); index < source.length; index += 1) {
+        if (source[index] === '{') depth += 1;
+        else if (source[index] === '}') {
+            depth -= 1;
+            if (depth === 0) return source.slice(start, index + 1);
         }
     }
     throw new Error(`${name} is not closed`);
@@ -178,6 +194,8 @@ function loadHarness({ storage, baseURI = 'https://example.test/page/' } = {}) {
         IMAGE_ANALYSIS_STATE_FUTURE_SKEW_MS: 60 * 1000,
         imageAnalysisRetryStates,
         adapterPacingOrigins: null,
+        ADAPTER_PACING_ORIGIN_TTL_MS: 10 * 60 * 1000,
+        ADAPTER_PACING_ORIGIN_MAX_ENTRIES: 200,
         siteRequestIntervalMs: () => 300,
         imageAnalysisPersistentStates: new Map(),
         imageAnalysisPersistentIdentityIndex: new Map(),
@@ -226,6 +244,7 @@ function loadHarness({ storage, baseURI = 'https://example.test/page/' } = {}) {
         'getCurrentImageSource',
         'isLikelyAdapterMediaOrigin',
         'getAdapterPacingOriginSet',
+        'pruneAdapterPacingOrigins',
         'rememberAdapterPacingOrigin',
         'rememberAdapterPacingUrls',
         'getAdapterPacingHintForUrl',
@@ -2634,4 +2653,54 @@ test('the parsed persistent identity cache is bounded by stored identities', () 
         assert.equal(context.imageAnalysisPersistentStates.has(identity), true,
             'every cached identity is a stored identity');
     }
+});
+
+test('scanner records adapter-resolved origins before batch fetching', () => {
+    const { context } = loadHarness();
+    context.location = { hostname: 'page.test' };
+    const original = 'https://cdn.other.test/original.jpg';
+    context.SiteAdapters = [{
+        match: () => true,
+        requestIntervalMs: 300,
+        resolve: () => original,
+    }];
+    vm.runInContext(
+        `${sliceFunctionFrom(scannerUtilsSource, 'resolveOriginalUrls')}\n`
+        + `${sliceFunctionFrom(scannerCoreSource, 'groupImagesByUrl')}\n`
+        + 'globalThis.__scanner = { groupImagesByUrl };',
+        context,
+    );
+    const img = {
+        src: 'https://page.test/thumb.jpg',
+        currentSrc: '',
+        closest: () => null,
+    };
+    const grouped = context.__scanner.groupImagesByUrl([img]);
+    assert.equal(grouped.urlToImagesMap.has(original), true);
+    assert.equal(context.__img.getAdapterPacingHintForUrl(original), 300,
+        'a scanner-first original on a different registrable domain is paced');
+});
+
+test('adapter pacing origins are bounded and expire', () => {
+    const { context } = loadHarness();
+    const {
+        rememberAdapterPacingOrigin,
+        getAdapterPacingHintForUrl,
+        getAdapterPacingOriginSet,
+    } = context.__img;
+    const now = Date.now();
+    const ttl = readProductionLiteral('ADAPTER_PACING_ORIGIN_TTL_MS');
+    const max = readProductionLiteral('ADAPTER_PACING_ORIGIN_MAX_ENTRIES');
+    context.location = { hostname: 'page.test' };
+    context.SiteAdapters = [{ match: () => true, requestIntervalMs: 300, isThumbnailUrl: () => false }];
+    for (let index = 0; index < max + 50; index += 1) {
+        rememberAdapterPacingOrigin(`https://h${index}.test/a.jpg`, now);
+    }
+    assert.ok(getAdapterPacingOriginSet().size <= max, 'the origin set is bounded');
+    const origin = 'https://ttl.test/a.jpg';
+    rememberAdapterPacingOrigin(origin, now);
+    assert.equal(getAdapterPacingHintForUrl(origin, now + ttl - 1), 300,
+        'a fresh origin keeps the interval');
+    assert.equal(getAdapterPacingHintForUrl(origin, now + ttl), 0,
+        'an expired origin stops being a target');
 });

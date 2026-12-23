@@ -92,6 +92,29 @@ function getTrackedExtensionFiles() {
     }
 }
 
+/**
+ * extension/ 配下の未追跡・非除外ファイル。新規ランタイムを git add し忘れた
+ * まま zip を作ると無警告で欠落するため、収録はしないが警告する。
+ * @returns {string[]}
+ */
+function findUntrackedExtensionFiles() {
+    try {
+        const output = execFileSync('git', ['ls-files', '--others', '--exclude-standard', '-z', '--', 'extension'], {
+            cwd: REPO_ROOT,
+            encoding: 'buffer',
+        });
+        if (!output || output.length === 0) return [];
+        return output.toString('utf8')
+            .split('\0')
+            .filter(Boolean)
+            .map(file => file.replace(/^extension\//, ''))
+            .filter(file => isSafeRelativePath(file) && !isExcluded(file))
+            .sort();
+    } catch (_) {
+        return [];
+    }
+}
+
 function statSubmissionFile(relativePath) {
     const absolutePath = path.join(EXTENSION_DIR, relativePath);
     let stat;
@@ -156,10 +179,11 @@ function collectSubmissionFiles() {
             files.push(statSubmissionFile(relativePath));
         }
         files.sort((a, b) => (a.relativePath < b.relativePath ? -1 : a.relativePath > b.relativePath ? 1 : 0));
-        return { files, skipped };
+        return { files, skipped, untracked: findUntrackedExtensionFiles() };
     }
     const walked = walkSubmissionFiles();
     walked.files.sort((a, b) => (a.relativePath < b.relativePath ? -1 : a.relativePath > b.relativePath ? 1 : 0));
+    walked.untracked = [];
     return walked;
 }
 
@@ -215,7 +239,7 @@ async function buildWebstoreZip() {
         throw new Error('manifest.json must have a string version');
     }
 
-    const { files, skipped } = collectSubmissionFiles();
+    const { files, skipped, untracked } = collectSubmissionFiles();
     if (!files.some(file => file.relativePath === 'manifest.json')) {
         throw new Error('manifest.json must be at the zip root');
     }
@@ -248,6 +272,10 @@ async function buildWebstoreZip() {
         console.log(`Skipped: ${skipped.length}`);
         for (const item of skipped) console.log(`  - ${item}`);
     }
+    if (untracked.length > 0) {
+        console.warn(`WARNING: ${untracked.length} untracked extension file(s) are NOT included; add them to git if they are runtime files:`);
+        for (const item of untracked) console.warn(`  - ${item}`);
+    }
     return outputPath;
 }
 
@@ -261,6 +289,7 @@ if (require.main === module) {
 module.exports = {
     buildWebstoreZip,
     collectSubmissionFiles,
+    findUntrackedExtensionFiles,
     isExcluded,
     validateManifestFiles,
 };

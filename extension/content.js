@@ -3898,19 +3898,35 @@ const queueRequeueAttempts = new WeakMap();
 let siteRequestIntervalMsCache = null;
 
 // アダプター解決が成立した取得先 origin。ページ上の任意の origin を
-// ペーシング対象にしないため、解決済み URL とアダプターがサムネイルと
-// 認識した URL だけを登録する。
+// ペーシング対象にしないため、解決済み URL、アダプターがサムネイルと
+// 認識した URL、ページと同一サイトの配信先だけを登録する。
 let adapterPacingOrigins = null;
+const ADAPTER_PACING_ORIGIN_TTL_MS = 10 * 60 * 1000;
+const ADAPTER_PACING_ORIGIN_MAX_ENTRIES = 200;
 
 function getAdapterPacingOriginSet() {
-    if (!adapterPacingOrigins) adapterPacingOrigins = new Set();
+    if (!adapterPacingOrigins) adapterPacingOrigins = new Map();
     return adapterPacingOrigins;
 }
 
-function rememberAdapterPacingOrigin(url) {
+function pruneAdapterPacingOrigins(now = Date.now()) {
+    const origins = getAdapterPacingOriginSet();
+    for (const [origin, updatedAt] of Array.from(origins.entries())) {
+        if (now - (Number(updatedAt) || 0) >= ADAPTER_PACING_ORIGIN_TTL_MS) origins.delete(origin);
+    }
+    while (origins.size > ADAPTER_PACING_ORIGIN_MAX_ENTRIES) {
+        const oldest = origins.keys().next().value;
+        if (oldest === undefined) break;
+        origins.delete(oldest);
+    }
+}
+
+function rememberAdapterPacingOrigin(url, now = Date.now()) {
     if (typeof url !== 'string' || !url) return;
     const origin = getCandidateOriginKey(url);
-    if (origin) getAdapterPacingOriginSet().add(origin);
+    if (!origin) return;
+    getAdapterPacingOriginSet().set(origin, now);
+    pruneAdapterPacingOrigins(now);
 }
 
 function rememberAdapterPacingUrls(urls) {
@@ -3967,26 +3983,30 @@ function isLikelyAdapterMediaOrigin(url) {
  * @param {string} url
  * @returns {number}
  */
-function getAdapterPacingHintForUrl(url) {
+function getAdapterPacingHintForUrl(url, now = Date.now()) {
     const interval = Number(siteRequestIntervalMs());
     if (!(interval > 0) || typeof url !== 'string' || !url) return 0;
     const origin = getCandidateOriginKey(url);
     if (!origin) return 0;
     const origins = getAdapterPacingOriginSet();
-    if (origins.has(origin)) return interval;
+    const updatedAt = origins.get(origin);
+    if (updatedAt !== undefined) {
+        if (now - (Number(updatedAt) || 0) < ADAPTER_PACING_ORIGIN_TTL_MS) return interval;
+        origins.delete(origin);
+    }
     if (typeof window === 'undefined' || !Array.isArray(window.SiteAdapters)) return 0;
     for (const adapter of window.SiteAdapters) {
         if (!adapter || typeof adapter.match !== 'function' || adapter.match() !== true) continue;
         if (typeof adapter.isThumbnailUrl !== 'function') continue;
         try {
             if (adapter.isThumbnailUrl(url) === true) {
-                origins.add(origin);
+                rememberAdapterPacingOrigin(url, now);
                 return interval;
             }
         } catch (_) { /* 判定不能なアダプターは無視する */ }
     }
     if (isLikelyAdapterMediaOrigin(url)) {
-        origins.add(origin);
+        rememberAdapterPacingOrigin(url, now);
         return interval;
     }
     return 0;
