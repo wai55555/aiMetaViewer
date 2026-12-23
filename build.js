@@ -113,6 +113,7 @@ async function buildWebstoreZip() {
         zip.file(file.relativePath, fs.readFileSync(file.absolutePath), {
             binary: true,
             date: new Date('2020-01-01T00:00:00Z'),
+            createFolders: false,
         });
     }
     const buffer = await zip.generateAsync({
