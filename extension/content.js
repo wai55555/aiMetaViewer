@@ -91,6 +91,7 @@ const CONTENT_SAFE_ENUMS = Object.freeze({
         'processed-marker', 'viewport-exit', 'dom-removed', 'src-change', 'source-selection',
         'request-active', 'request-inactive', 'already-running', 'already-pending', 'queue-overflow',
         'context-invalid', 'no-src', 'site-excluded', 'too-small',
+        'retry-suppressed', 'persisted-empty', 'host-cooldown', 'permanent-failure',
     ]),
     scheme: Object.freeze(['file', 'http', 'https'])
 });
@@ -224,15 +225,13 @@ function formatSafeContentDiagnostic(diagnostic) {
 }
 
 // settings_loader.js で定義された window.debugLog を拡張
-const baseDebugLog = window.debugLog;
 window.debugLog = function (...args) {
     const safeDiagnostic = toSafeContentDiagnostic(args);
     const safeText = formatSafeContentDiagnostic(safeDiagnostic);
 
-    // 基本のコンソール出力には安全化済みの値だけを渡す
-    if (typeof baseDebugLog === 'function') {
-        baseDebugLog(safeDiagnostic);
-    } else if (contentSettingsReady && window.settings && window.settings.debugMode === true) {
+    // 設定読込完了後かつ debugMode が厳密に true のときだけ、
+    // content 用の許可リストで整形した診断を1回だけ出力する。
+    if (contentSettingsReady && window.settings && window.settings.debugMode === true) {
         console.log(safeText);
     }
 
@@ -438,8 +437,488 @@ function init() {
 const contentMetadataCache = new Map();
 const imageSourceRechecks = new WeakSet();
 const imageAnalyzingBadgeStates = new WeakMap();
-// 処理済みマーカーがどのcurrentSrcに対するものか記録する。
+// 処理済みマーカーがどの画像（srcset 候補集合を含む同一性）に対するものか記録する。
 const imageAnalyzedSources = new WeakMap();
+// 失敗・未解決で終わった解析の再試行抑制状態（要素ごと）。
+let imageAnalysisRetryStates = new WeakMap();
+const IMAGE_ANALYSIS_RETRY_LIMIT = 3;
+const IMAGE_ANALYSIS_RETRY_BASE_DELAY_MS = 30 * 1000;
+const IMAGE_ANALYSIS_RETRY_TRANSIENT_BASE_DELAY_MS = 5 * 1000;
+const IMAGE_ANALYSIS_RETRY_TRANSIENT_LIMIT = 3;
+const IMAGE_ANALYSIS_RETRY_TRANSIENT_RETENTION_MS = 2 * 60 * 1000;
+const IMAGE_ANALYSIS_RETRY_RETENTION_MS = 10 * 60 * 1000;
+const IMAGE_ANALYSIS_RETRY_PERMANENT_RETENTION_MS = 6 * 60 * 60 * 1000;
+const IMAGE_ANALYSIS_HOST_COOLDOWN_RETRY_AFTER_MAX_MS = 30 * 60 * 1000;
+const IMAGE_ANALYSIS_HOST_COOLDOWN_TTL_MS = 60 * 60 * 1000;
+const HOST_COOLDOWN_MAX_ENTRIES = 100;
+// 解除通知を取りこぼしても旧失敗要素が永久抑制にならないよう、冷却期限から
+// この猶予を過ぎたら自然契機の再評価へ戻す（画像単位タイマーは使わない）。
+const IMAGE_ANALYSIS_HOST_COOLDOWN_STALE_GRACE_MS = 10 * 60 * 1000;
+const HOST_COOLDOWN_META_STORAGE_KEY = 'aiMetaViewerHostCooldownMetaV1';
+const HOST_COOLDOWN_STORAGE_KEY = 'aiMetaViewerHostCooldownV1';
+let hostCooldownSyncEpoch = 0;
+let hostCooldownGenerations = new Map();
+let hostCooldownCache = new Map();
+let hostCooldownClearSeq = 0;
+// 解除通知を受けたホストと世代。hydrate が古い保存値を復活させないために使う。
+let hostCooldownClearedHosts = new Map();
+const hostCooldownStartedHosts = new Map();
+const hostCooldownClearedAt = new Map();
+let imageCandidatePermanentFailures = new WeakMap();
+// 同じタブのリロード・戻るで content script が入れ替わっても、解析済み・
+// 失敗抑制の状態を引き継ぐための軽量な永続化。ページから参照できない
+// 拡張機能専用の storage.local に、URL はハッシュ化して保存する。
+const IMAGE_ANALYSIS_STATE_STORAGE_KEY = 'aiMetaViewerContentAnalysisStateV2';
+const IMAGE_ANALYSIS_STATE_MAX_ENTRIES = 500;
+const IMAGE_ANALYSIS_STATE_ENTRY_MAX_BYTES = 512;
+const IMAGE_ANALYSIS_STATE_TOTAL_MAX_BYTES = 48 * 1024;
+const IMAGE_ANALYSIS_STATE_TTL_MS = 6 * 60 * 60 * 1000;
+const IMAGE_ANALYSIS_STATE_FUTURE_SKEW_MS = 60 * 1000;
+let imageAnalysisPersistentSaveTimer = null;
+let imageAnalysisPersistentFailureCount = 0;
+let imageAnalysisPersistentStates = new Map();
+let imageAnalysisPersistentLoadPromise = null;
+
+function getImageAnalysisStorageArea() {
+    try {
+        if (typeof chrome !== 'undefined' && chrome.storage && chrome.storage.local) {
+            return chrome.storage.local;
+        }
+        if (typeof browser !== 'undefined' && browser.storage && browser.storage.local) {
+            return browser.storage.local;
+        }
+    } catch (_) { /* storage access can throw on restricted frames */ }
+    return null;
+}
+
+function storageGetAsync(area, key) {
+    return new Promise(resolve => {
+        try {
+            let settled = false;
+            const done = value => {
+                if (settled) return;
+                settled = true;
+                resolve(value && typeof value === 'object' ? value : {});
+            };
+            const result = area.get(key, done);
+            if (result && typeof result.then === 'function') {
+                result.then(done).catch(() => done({}));
+            }
+        } catch (_) {
+            resolve({});
+        }
+    });
+}
+
+function storageSetAsync(area, items) {
+    return new Promise(resolve => {
+        try {
+            let settled = false;
+            const done = () => {
+                if (settled) return;
+                settled = true;
+                resolve();
+            };
+            const result = area.set(items, done);
+            if (result && typeof result.then === 'function') {
+                result.then(done).catch(() => done());
+            }
+        } catch (_) {
+            resolve();
+        }
+    });
+}
+
+function estimatePersistedImageAnalysisEntryBytes(identity, value) {
+    try {
+        return JSON.stringify([identity, value]).length;
+    } catch (_) {
+        return Number.POSITIVE_INFINITY;
+    }
+}
+
+function isPersistedImageAnalysisEntryFresh(value, now) {
+    if (!value || typeof value !== 'object') return false;
+    const updatedAt = Number(value.updatedAt);
+    if (!Number.isFinite(updatedAt)) return false;
+    if (updatedAt > now + IMAGE_ANALYSIS_STATE_FUTURE_SKEW_MS) return false;
+    return now - updatedAt < IMAGE_ANALYSIS_STATE_TTL_MS;
+}
+
+function parseLoadedImageAnalysisState(raw, now = Date.now()) {
+    const states = new Map();
+    let failureCount = 0;
+    try {
+        if (typeof raw !== 'string' || !raw) return states;
+        const parsed = JSON.parse(raw);
+        if (!Array.isArray(parsed)) return states;
+        for (const entry of parsed) {
+            if (!Array.isArray(entry) || entry.length !== 2) continue;
+            const [identity, value] = entry;
+            if (typeof identity !== 'string' || !identity) continue;
+            if (!value || typeof value !== 'object') continue;
+            if (!['resolved', 'confirmed-empty', 'failed'].includes(value.state)) continue;
+            const updatedAt = Number(value.updatedAt);
+            if (!isPersistedImageAnalysisEntryFresh({ updatedAt }, now)) continue;
+            const targetKey = typeof value.targetKey === 'string' && value.targetKey.length <= 128
+                ? value.targetKey : '';
+            const normalized = { state: value.state, updatedAt, targetKey };
+            if (value.state === 'failed') {
+                normalized.failures = Number.isFinite(value.failures)
+                    ? Math.min(Math.max(0, Math.floor(value.failures)), IMAGE_ANALYSIS_RETRY_LIMIT)
+                    : 0;
+                normalized.lastFailureAt = Number.isFinite(value.lastFailureAt)
+                    && value.lastFailureAt <= now + IMAGE_ANALYSIS_STATE_FUTURE_SKEW_MS
+                    ? value.lastFailureAt : updatedAt;
+                normalized.normalNextRetryAt = Number.isFinite(value.normalNextRetryAt)
+                    && value.normalNextRetryAt <= now + IMAGE_ANALYSIS_RETRY_RETENTION_MS + IMAGE_ANALYSIS_STATE_FUTURE_SKEW_MS
+                    ? value.normalNextRetryAt : updatedAt;
+                normalized.transientFailures = Number.isFinite(value.transientFailures)
+                    ? Math.min(Math.max(0, Math.floor(value.transientFailures)), IMAGE_ANALYSIS_RETRY_TRANSIENT_LIMIT)
+                    : 0;
+                normalized.lastTransientFailureAt = Number.isFinite(value.lastTransientFailureAt)
+                    && value.lastTransientFailureAt <= now + IMAGE_ANALYSIS_STATE_FUTURE_SKEW_MS
+                    ? value.lastTransientFailureAt : updatedAt;
+                normalized.transientNextRetryAt = Number.isFinite(value.transientNextRetryAt)
+                    && value.transientNextRetryAt <= now + IMAGE_ANALYSIS_RETRY_TRANSIENT_RETENTION_MS + IMAGE_ANALYSIS_STATE_FUTURE_SKEW_MS
+                    ? value.transientNextRetryAt : updatedAt;
+                normalized.nextRetryAt = Number.isFinite(value.nextRetryAt)
+                    && value.nextRetryAt <= now + IMAGE_ANALYSIS_RETRY_RETENTION_MS + IMAGE_ANALYSIS_STATE_FUTURE_SKEW_MS
+                    ? value.nextRetryAt : updatedAt;
+                normalized.transient = value.transient === true;
+                normalized.permanent = value.permanent === true;
+                normalized.permanentUntil = Number.isFinite(value.permanentUntil)
+                    && value.permanentUntil <= now + IMAGE_ANALYSIS_RETRY_PERMANENT_RETENTION_MS + IMAGE_ANALYSIS_STATE_FUTURE_SKEW_MS
+                    ? value.permanentUntil
+                    : (normalized.permanent ? updatedAt + IMAGE_ANALYSIS_RETRY_PERMANENT_RETENTION_MS : 0);
+                normalized.hostCooldownUntil = Number.isFinite(value.hostCooldownUntil)
+                    && value.hostCooldownUntil <= now + IMAGE_ANALYSIS_HOST_COOLDOWN_RETRY_AFTER_MAX_MS + IMAGE_ANALYSIS_STATE_FUTURE_SKEW_MS
+                    ? value.hostCooldownUntil : 0;
+                normalized.hostCooldownOrigin = typeof value.hostCooldownOrigin === 'string' && value.hostCooldownOrigin.length <= 128
+                    ? value.hostCooldownOrigin : '';
+                normalized.hostCooldownGeneration = Number.isFinite(value.hostCooldownGeneration)
+                    ? Math.max(0, Math.floor(value.hostCooldownGeneration)) : 0;
+                normalized.hostCooldownEpoch = Number.isFinite(value.hostCooldownEpoch)
+                    ? Math.max(0, Math.floor(value.hostCooldownEpoch)) : 0;
+            }
+            if (estimatePersistedImageAnalysisEntryBytes(identity, value) > IMAGE_ANALYSIS_STATE_ENTRY_MAX_BYTES) {
+                continue;
+            }
+            states.set(identity, normalized);
+            if (normalized.state === 'failed') failureCount += 1;
+        }
+    } catch (_) { /* malformed state is ignored */ }
+    // 読み込み時点でも件数・総バイト・TTL の上限へ収める。
+    let totalBytes = 0;
+    for (const [identity, value] of states) {
+        totalBytes += estimatePersistedImageAnalysisEntryBytes(identity, value);
+        if (totalBytes > IMAGE_ANALYSIS_STATE_TOTAL_MAX_BYTES) {
+            if (value.state === 'failed') failureCount = Math.max(0, failureCount - 1);
+            states.delete(identity);
+        }
+    }
+    while (states.size > IMAGE_ANALYSIS_STATE_MAX_ENTRIES) {
+        const oldest = states.keys().next().value;
+        if (oldest === undefined) break;
+        const value = states.get(oldest);
+        if (value && value.state === 'failed') failureCount = Math.max(0, failureCount - 1);
+        states.delete(oldest);
+    }
+    states.__failureCount = failureCount;
+    return states;
+}
+
+function parseHostCooldownMeta(raw) {
+    const result = { epoch: 0, generations: new Map() };
+    try {
+        if (typeof raw !== 'string' || !raw) return result;
+        const parsed = JSON.parse(raw);
+        if (!parsed || typeof parsed !== 'object') return result;
+        if (Number.isFinite(parsed.epoch) && parsed.epoch >= 0) {
+            result.epoch = Math.floor(parsed.epoch);
+        }
+        if (Array.isArray(parsed.generations)) {
+            for (const entry of parsed.generations) {
+                if (!Array.isArray(entry) || entry.length !== 2) continue;
+                const [host, gen] = entry;
+                if (typeof host !== 'string' || !host || !Number.isFinite(gen) || gen < 0) continue;
+                result.generations.set(host, Math.floor(gen));
+            }
+        }
+    } catch (_) { /* malformed meta is ignored */ }
+    return result;
+}
+
+/**
+ * background が保存した有効なホスト冷却を読み出す。
+ * 期限内のものだけを返し、範囲外の値は採用しない。
+ * @param {string} raw
+ * @param {number} [now]
+ * @returns {Array<[string, number]>}
+ */
+function parseLoadedHostCooldownStates(raw, now = Date.now()) {
+    const result = [];
+    try {
+        if (typeof raw !== 'string' || !raw) return result;
+        const parsed = JSON.parse(raw);
+        if (!Array.isArray(parsed)) return result;
+        for (const entry of parsed) {
+            if (!Array.isArray(entry) || entry.length !== 2) continue;
+            const [rawHost, value] = entry;
+            if (typeof rawHost !== 'string' || !rawHost || !value || typeof value !== 'object') continue;
+            let host = '';
+            try {
+                const parsedHost = new URL(rawHost);
+                if (!['http:', 'https:'].includes(parsedHost.protocol)) continue;
+                host = parsedHost.origin.toLowerCase();
+            } catch (_) {
+                continue;
+            }
+            const cooldownUntil = Number(value.cooldownUntil);
+            const updatedAt = Number(value.updatedAt);
+            if (!Number.isFinite(cooldownUntil) || cooldownUntil <= now) continue;
+            if (cooldownUntil > now + IMAGE_ANALYSIS_HOST_COOLDOWN_RETRY_AFTER_MAX_MS + IMAGE_ANALYSIS_STATE_FUTURE_SKEW_MS) continue;
+            if (!Number.isFinite(updatedAt) || updatedAt > now + IMAGE_ANALYSIS_STATE_FUTURE_SKEW_MS) continue;
+            if (now - updatedAt >= IMAGE_ANALYSIS_HOST_COOLDOWN_TTL_MS) continue;
+            result.push([host, cooldownUntil]);
+            if (result.length >= HOST_COOLDOWN_MAX_ENTRIES) break;
+        }
+    } catch (_) { /* malformed host cooldown state is ignored */ }
+    return result;
+}
+
+async function hydrateImageAnalysisPersistentStates() {
+    const area = getImageAnalysisStorageArea();
+    if (!area) return imageAnalysisPersistentStates;
+    const loadClearSeq = hostCooldownClearSeq;
+    const items = await storageGetAsync(area, IMAGE_ANALYSIS_STATE_STORAGE_KEY);
+    const metaItems = await storageGetAsync(area, HOST_COOLDOWN_META_STORAGE_KEY);
+    if (loadClearSeq !== hostCooldownClearSeq) return imageAnalysisPersistentStates;
+    const meta = parseHostCooldownMeta(metaItems ? metaItems[HOST_COOLDOWN_META_STORAGE_KEY] : undefined);
+    const storedHostGenerations = new Map(meta.generations);
+    hostCooldownSyncEpoch = Math.max(hostCooldownSyncEpoch, meta.epoch);
+    for (const [host, generation] of meta.generations) {
+        hostCooldownGenerations.set(host, Math.max(hostCooldownGenerations.get(host) || 0, generation));
+    }
+    const hostItems = await storageGetAsync(area, HOST_COOLDOWN_STORAGE_KEY);
+    const hostStates = parseLoadedHostCooldownStates(
+        hostItems ? hostItems[HOST_COOLDOWN_STORAGE_KEY] : undefined,
+    );
+    if (loadClearSeq === hostCooldownClearSeq) {
+        for (const [host, cooldownUntil] of hostStates) {
+            const currentGeneration = hostCooldownGenerations.get(host) || 0;
+            const storedGeneration = storedHostGenerations.get(host) || 0;
+            // 解除通知で世代が進んだ後に、保存遅延中の古い冷却を復活させない。
+            if (storedGeneration < currentGeneration) continue;
+            const clearedGeneration = hostCooldownClearedHosts.get(host);
+            if (Number.isFinite(clearedGeneration) && storedGeneration <= clearedGeneration) continue;
+            const existing = hostCooldownCache.get(host);
+            hostCooldownCache.set(host, {
+                retryAt: existing && existing.epoch === hostCooldownSyncEpoch && existing.generation === currentGeneration
+                    ? Math.max(existing.retryAt, cooldownUntil)
+                    : cooldownUntil,
+                generation: currentGeneration,
+                epoch: hostCooldownSyncEpoch,
+                updatedAt: Date.now(),
+            });
+        }
+    }
+    const raw = items ? items[IMAGE_ANALYSIS_STATE_STORAGE_KEY] : undefined;
+    const loaded = parseLoadedImageAnalysisState(raw);
+    const failureCount = loaded.__failureCount || 0;
+    delete loaded.__failureCount;
+    for (const value of loaded.values()) {
+        if (!value || value.state !== 'failed' || !value.hostCooldownUntil) continue;
+        const origin = value.hostCooldownOrigin || '';
+        const currentGeneration = origin ? (hostCooldownGenerations.get(origin) || 0) : 0;
+        if (value.hostCooldownEpoch !== hostCooldownSyncEpoch ||
+            (Number.isFinite(value.hostCooldownGeneration) && value.hostCooldownGeneration < currentGeneration)) {
+            value.hostCooldownUntil = 0;
+            value.hostCooldownEpoch = hostCooldownSyncEpoch;
+            value.hostCooldownGeneration = currentGeneration;
+        }
+    }
+    if (loaded.size > 0) {
+        imageAnalysisPersistentStates = loaded;
+        imageAnalysisPersistentFailureCount = failureCount;
+    }
+    return imageAnalysisPersistentStates;
+}
+
+async function waitForImageAnalysisPersistentStates() {
+    if (imageAnalysisPersistentLoadPromise) {
+        try { await imageAnalysisPersistentLoadPromise; } catch (_) { /* ignore */ }
+    }
+}
+
+function pruneImageAnalysisPersistentStates(now = Date.now()) {
+    for (const [identity, value] of Array.from(imageAnalysisPersistentStates.entries())) {
+        const oversized = estimatePersistedImageAnalysisEntryBytes(identity, value) > IMAGE_ANALYSIS_STATE_ENTRY_MAX_BYTES;
+        if (!value || oversized || !isPersistedImageAnalysisEntryFresh(value, now)) {
+            if (value && value.state === 'failed') {
+                imageAnalysisPersistentFailureCount = Math.max(0, imageAnalysisPersistentFailureCount - 1);
+            }
+            imageAnalysisPersistentStates.delete(identity);
+        }
+    }
+    while (imageAnalysisPersistentStates.size > IMAGE_ANALYSIS_STATE_MAX_ENTRIES) {
+        const oldest = imageAnalysisPersistentStates.keys().next().value;
+        if (oldest === undefined) break;
+        const value = imageAnalysisPersistentStates.get(oldest);
+        if (value && value.state === 'failed') {
+            imageAnalysisPersistentFailureCount = Math.max(0, imageAnalysisPersistentFailureCount - 1);
+        }
+        imageAnalysisPersistentStates.delete(oldest);
+    }
+    let totalBytes = 0;
+    for (const [identity, value] of imageAnalysisPersistentStates) {
+        totalBytes += estimatePersistedImageAnalysisEntryBytes(identity, value);
+    }
+    while (totalBytes > IMAGE_ANALYSIS_STATE_TOTAL_MAX_BYTES && imageAnalysisPersistentStates.size > 0) {
+        const oldest = imageAnalysisPersistentStates.keys().next().value;
+        if (oldest === undefined) break;
+        const value = imageAnalysisPersistentStates.get(oldest);
+        totalBytes -= estimatePersistedImageAnalysisEntryBytes(oldest, value);
+        if (value && value.state === 'failed') {
+            imageAnalysisPersistentFailureCount = Math.max(0, imageAnalysisPersistentFailureCount - 1);
+        }
+        imageAnalysisPersistentStates.delete(oldest);
+    }
+}
+
+async function flushImageAnalysisPersistentStates() {
+    if (imageAnalysisPersistentSaveTimer !== null) {
+        if (typeof clearTimeout === 'function') clearTimeout(imageAnalysisPersistentSaveTimer);
+        imageAnalysisPersistentSaveTimer = null;
+    }
+    try {
+        const area = getImageAnalysisStorageArea();
+        if (!area) return;
+        pruneImageAnalysisPersistentStates();
+        const payload = JSON.stringify(Array.from(imageAnalysisPersistentStates.entries()));
+        if (typeof payload !== 'string' || payload.length > IMAGE_ANALYSIS_STATE_TOTAL_MAX_BYTES + 1024) return;
+        await storageSetAsync(area, { [IMAGE_ANALYSIS_STATE_STORAGE_KEY]: payload });
+    } catch (_) {
+        // 保存できない・容量超過は解析を止めない。
+    }
+}
+
+function schedulePersistImageAnalysisStates() {
+    try {
+        const area = getImageAnalysisStorageArea();
+        if (!area) return;
+        if (imageAnalysisPersistentSaveTimer !== null) return;
+        imageAnalysisPersistentSaveTimer = setTimeout(() => {
+            imageAnalysisPersistentSaveTimer = null;
+            Promise.resolve(flushImageAnalysisPersistentStates()).catch(() => {});
+        }, 250);
+    } catch (_) { /* storage access failure does not affect analysis */ }
+}
+
+function removePersistedEntry(identity) {
+    const previous = imageAnalysisPersistentStates.get(identity);
+    if (!previous) return false;
+    if (previous.state === 'failed') {
+        imageAnalysisPersistentFailureCount = Math.max(0, imageAnalysisPersistentFailureCount - 1);
+    }
+    return imageAnalysisPersistentStates.delete(identity);
+}
+
+function findPersistedImageAnalysisEntry(identity, targetKey, now = Date.now()) {
+    if (!identity) return null;
+    const exact = imageAnalysisPersistentStates.get(identity);
+    if (exact) {
+        if (!isPersistedImageAnalysisEntryFresh(exact, now)) {
+            removePersistedEntry(identity);
+            schedulePersistImageAnalysisStates();
+        } else if (targetKey === undefined || (exact.targetKey || '') === targetKey) {
+            return { key: identity, value: exact };
+        }
+    }
+    for (const [key, value] of Array.from(imageAnalysisPersistentStates.entries())) {
+        if (key === identity) continue;
+        if (!value) continue;
+        if (!isPersistedImageAnalysisEntryFresh(value, now)) {
+            removePersistedEntry(key);
+            schedulePersistImageAnalysisStates();
+            continue;
+        }
+        if (targetKey !== undefined && (value.targetKey || '') !== targetKey) continue;
+        if (isSameImageIdentity(key, identity)) return { key, value };
+    }
+    return null;
+}
+
+function getPersistedImageAnalysisState(identity, now = Date.now(), targetKey) {
+    const found = findPersistedImageAnalysisEntry(identity, targetKey, now);
+    return found ? found.value : null;
+}
+
+function deleteEquivalentPersistedEntry(identity, targetKey, includeAllStates = true) {
+    if (!identity) return false;
+    let changed = false;
+    for (const [key, value] of Array.from(imageAnalysisPersistentStates.entries())) {
+        if (!value) continue;
+        if (targetKey !== undefined && (value.targetKey || '') !== targetKey) continue;
+        if (!includeAllStates && value.state !== 'failed') continue;
+        if (key !== identity && !isSameImageIdentity(key, identity)) continue;
+        if (removePersistedEntry(key)) changed = true;
+    }
+    if (changed) schedulePersistImageAnalysisStates();
+    return changed;
+}
+
+function deletePersistedImageAnalysisState(identity, targetKey) {
+    return deleteEquivalentPersistedEntry(identity, targetKey, false);
+}
+
+function setPersistedImageAnalysisState(identity, state, extra) {
+    if (!identity) return;
+    const options = extra || {};
+    const updatedAt = Number.isFinite(options.updatedAt) ? options.updatedAt : Date.now();
+    const value = {
+        state,
+        updatedAt,
+        targetKey: typeof options.targetKey === 'string' ? options.targetKey : '',
+    };
+    if (state === 'failed') {
+        value.failures = options.failures;
+        value.lastFailureAt = options.lastFailureAt;
+        value.normalNextRetryAt = options.normalNextRetryAt;
+        value.transientFailures = options.transientFailures;
+        value.lastTransientFailureAt = options.lastTransientFailureAt;
+        value.transientNextRetryAt = options.transientNextRetryAt;
+        value.nextRetryAt = options.nextRetryAt;
+        value.transient = options.transient === true;
+        value.permanent = options.permanent === true;
+        value.permanentUntil = Number.isFinite(options.permanentUntil) ? options.permanentUntil : 0;
+        const hostCooldownUntil = Number.isFinite(options.hostCooldownUntil) ? options.hostCooldownUntil : 0;
+        if (hostCooldownUntil > 0) {
+            value.hostCooldownUntil = hostCooldownUntil;
+            value.hostCooldownOrigin = typeof options.hostCooldownOrigin === 'string' ? options.hostCooldownOrigin : '';
+            value.hostCooldownGeneration = Number.isFinite(options.hostCooldownGeneration)
+                ? Math.max(0, Math.floor(options.hostCooldownGeneration)) : 0;
+            value.hostCooldownEpoch = Number.isFinite(options.hostCooldownEpoch)
+                ? Math.max(0, Math.floor(options.hostCooldownEpoch)) : 0;
+        }
+    }
+    const targetKey = value.targetKey;
+    // 同じ画像・同じ解析対象の旧エントリ（別キーを含む）は残さない。
+    deleteEquivalentPersistedEntry(identity, targetKey, true);
+    if (estimatePersistedImageAnalysisEntryBytes(identity, value) > IMAGE_ANALYSIS_STATE_ENTRY_MAX_BYTES) {
+        return;
+    }
+    const previous = imageAnalysisPersistentStates.get(identity);
+    if (previous && previous.state === 'failed' && state !== 'failed') {
+        imageAnalysisPersistentFailureCount = Math.max(0, imageAnalysisPersistentFailureCount - 1);
+    } else if ((!previous || previous.state !== 'failed') && state === 'failed') {
+        imageAnalysisPersistentFailureCount += 1;
+    }
+    imageAnalysisPersistentStates.delete(identity);
+    imageAnalysisPersistentStates.set(identity, value);
+    schedulePersistImageAnalysisStates();
+}
+imageAnalysisPersistentLoadPromise = hydrateImageAnalysisPersistentStates();
 const videoAnalyzedSources = new Map();
 const videoSelectedSources = new Map();
 const activeVideoAnalysisStates = new WeakMap();
@@ -625,6 +1104,1474 @@ function getCurrentImageSource(img) {
     return img.currentSrc || img.src;
 }
 
+/**
+ * サムネイル URL なのに原本候補が得られなかった要素を画像解析から外すか。
+ * @param {Object} adapter
+ * @param {string} src
+ * @param {*} resolvedUrl
+ * @returns {boolean}
+ */
+function shouldSkipUnresolvedAdapterThumbnail(adapter, src, resolvedUrl) {
+    if (resolvedUrl) return false;
+    if (!adapter || typeof adapter.isThumbnailUrl !== 'function') return false;
+    try {
+        return adapter.isThumbnailUrl(src) === true;
+    } catch (_) {
+        return false;
+    }
+}
+
+/**
+ * 画像の解析対象 URL を決める。アダプター解決、親リンクの汎用フォールバック、
+ * 未解決サムネイルの除外を 1 か所にまとめ、判定順序を固定する。
+ * @param {HTMLImageElement} img
+ * @param {string} src
+ * @param {boolean} debugAllDetections
+ * @returns {{targetUrl:string|string[], isLinkedImage:boolean, adapterIgnoresSizeLimits:boolean,
+ *   adapterSkipsAnimatedWebp:boolean, adapterStopsOnConfirmedEmpty:boolean,
+ *   skip:boolean, skipReason:string}}
+ */
+function resolveImageAnalysisTarget(img, src, debugAllDetections, options) {
+    const silent = options && options.silent === true;
+    const result = {
+        targetUrl: src,
+        isLinkedImage: false,
+        adapterIgnoresSizeLimits: false,
+        adapterSkipsAnimatedWebp: false,
+        adapterStopsOnConfirmedEmpty: false,
+        skip: false,
+        skipReason: '',
+    };
+    const log = silent ? () => {} : (message, payload) => debugLog(message, payload);
+    let thumbnailUnresolved = false;
+    const matchedAdapters = [];
+    if (typeof window !== 'undefined' && Array.isArray(window.SiteAdapters)) {
+        for (const adapter of window.SiteAdapters) {
+            if (typeof adapter?.match !== 'function' || adapter.match() !== true) continue;
+            matchedAdapters.push(adapter);
+            if (adapter.isAnalysisPending?.(img) === true) {
+                if (!silent) ensurePendingAnalyzingBadge(img);
+                return { ...result, skip: true, skipReason: 'adapter-pending' };
+            }
+            if (adapter.isAnalysisExcluded?.(img)) {
+                return { ...result, skip: true, skipReason: 'site-excluded' };
+            }
+            if (adapter.ignoreSizeLimits === true) result.adapterIgnoresSizeLimits = true;
+            if (adapter.skipAnimatedWebp === true) result.adapterSkipsAnimatedWebp = true;
+            if (adapter.continueOnConfirmedEmpty === false) result.adapterStopsOnConfirmedEmpty = true;
+            const resolvedUrl = adapter.resolve(img);
+            if (resolvedUrl) {
+                result.targetUrl = resolvedUrl;
+                result.isLinkedImage = true;
+                log('[AI Meta Viewer] Adapter resolved URL:', {
+                    originalSrc: src.substring(0, 80),
+                    resolvedUrl: Array.isArray(resolvedUrl)
+                        ? resolvedUrl.map(u => u.substring(0, 80))
+                        : resolvedUrl.substring(0, 80),
+                });
+                break;
+            }
+            if (!debugAllDetections && shouldSkipUnresolvedAdapterThumbnail(adapter, src, resolvedUrl)) {
+                thumbnailUnresolved = true;
+            }
+        }
+    }
+
+    // 汎用フォールバックはアダプターより後。親リンクから原本が取れる要素は
+    // 未解決サムネイルに見えても解析を続ける。ただし親リンク先自体が
+    // サムネイル／縮小版（自己リンクを含む）なら原本ではないので採用しない。
+    if (!result.isLinkedImage) {
+        const parentLink = typeof img.closest === 'function' ? img.closest('a') : null;
+        const href = parentLink?.href;
+        if (isImageLinkHref(href) &&
+            !(thumbnailUnresolved && isThumbnailHrefForAdapters(href, matchedAdapters))) {
+            result.targetUrl = href;
+            result.isLinkedImage = true;
+        }
+    }
+
+    if (!result.isLinkedImage && thumbnailUnresolved && !debugAllDetections) {
+        return { ...result, skip: true, skipReason: 'thumbnail-unresolved' };
+    }
+    return result;
+}
+
+/**
+ * 親リンクの href が解析対象にできる画像直リンクか。
+ * スキームと pathname の拡張子で判定する（クエリ・フラグメントの有無に依らない）。
+ * @param {string} href
+ * @returns {boolean}
+ */
+function isImageLinkHref(href) {
+    if (typeof href !== 'string' || !href) return false;
+    let url;
+    try {
+        url = new URL(href, typeof document !== 'undefined' && document.baseURI ? document.baseURI : undefined);
+    } catch (_) {
+        return false;
+    }
+    if (!['http:', 'https:', 'file:'].includes(url.protocol)) return false;
+    return /\.(png|jpg|jpeg|webp|avif|gif)$/i.test(url.pathname);
+}
+
+/**
+ * リンク先 URL がアダプターのサムネイル判定に一致するか。
+ * @param {string} href
+ * @param {Object[]} adapters
+ * @returns {boolean}
+ */
+function isThumbnailHrefForAdapters(href, adapters) {
+    if (!Array.isArray(adapters) || adapters.length === 0) return false;
+    for (const adapter of adapters) {
+        if (!adapter || typeof adapter.isThumbnailUrl !== 'function') continue;
+        try {
+            if (adapter.isThumbnailUrl(href) === true) return true;
+        } catch (_) {
+            // 判定できないアダプターは無視する。
+        }
+    }
+    return false;
+}
+
+/**
+ * 解析を始める前に、取得へ進まないと分かっている要素か（ペーシング枠を消費させない）。
+ * @param {HTMLImageElement} img
+ * @returns {boolean}
+ */
+function willSkipImageAnalysisBeforeFetch(img) {
+    const src = typeof getCurrentImageSource === 'function'
+        ? getCurrentImageSource(img)
+        : (img?.currentSrc || img?.src || '');
+    if (!src) return true;
+    const debugAllDetections = settings.debugAllDetections === true || settings.debugForceFullFetch === true;
+    if (debugAllDetections) return false;
+    const resolution = resolveImageAnalysisTarget(img, src, debugAllDetections, { silent: true });
+    return resolution.skip === true;
+}
+
+/**
+ * srcset 属性を解析して候補 URL の配列を返す。
+ * カンマを含む URL を候補境界と誤認しないよう、URL トークンと記述子を
+ * 順に読み進める。
+ * @param {string|null} srcset
+ * @returns {string[]}
+ */
+function parseSrcsetCandidates(srcset) {
+    if (!srcset || typeof srcset !== 'string') return [];
+    const candidates = [];
+    let index = 0;
+    const length = srcset.length;
+    while (index < length) {
+        while (index < length && /[\s,]/.test(srcset[index])) index += 1;
+        if (index >= length) break;
+        let url = '';
+        while (index < length && !/\s/.test(srcset[index])) {
+            url += srcset[index];
+            index += 1;
+        }
+        let hadTrailingComma = false;
+        while (url.endsWith(',')) {
+            url = url.slice(0, -1);
+            hadTrailingComma = true;
+        }
+        if (url) candidates.push(url);
+        if (hadTrailingComma) continue;
+        while (index < length && srcset[index] !== ',') index += 1;
+        if (index < length) index += 1;
+    }
+    return candidates;
+}
+
+/**
+ * srcset 属性から候補 URL だけを取り出す（後方互換用の文字列キー）。
+ * @param {string|null} srcset
+ * @returns {string}
+ */
+function getSrcsetCandidateKey(srcset) {
+    return parseSrcsetCandidates(srcset).join(',');
+}
+
+function getPictureElement(img) {
+    if (!img) return null;
+    try {
+        if (typeof img.closest === 'function') {
+            const closest = img.closest('picture');
+            if (closest) return closest;
+        }
+    } catch (_) { /* ignore */ }
+    const parent = img.parentElement;
+    return parent && parent.tagName === 'PICTURE' ? parent : null;
+}
+
+function normalizeIdentityUrl(url) {
+    if (!url || typeof url !== 'string') return '';
+    const trimmed = url.trim();
+    if (!trimmed) return '';
+    try {
+        const base = typeof document !== 'undefined' && document.baseURI ? document.baseURI : undefined;
+        return base ? new URL(trimmed, base).href : new URL(trimmed).href;
+    } catch (_) {
+        return trimmed;
+    }
+}
+
+function hashIdentityUrl(url) {
+    const normalized = normalizeIdentityUrl(url);
+    if (!normalized) return '';
+    return getSafeUrlId('a:' + normalized) + getSafeUrlId('b:' + normalized);
+}
+
+function getCandidateHashesFromSrcset(srcset) {
+    const hashes = parseSrcsetCandidates(srcset)
+        .map(hashIdentityUrl)
+        .filter(Boolean);
+    return Array.from(new Set(hashes)).sort();
+}
+
+function normalizePictureAttribute(value) {
+    return String(value == null ? '' : value).trim().replace(/\s+/g, ' ');
+}
+
+/**
+ * <picture> の <source> 群を正規化した記述子にする。picture でなければ null。
+ * URL は相対/絶対を解決してハッシュ化し、候補順・記述子・空白の差を吸収する。
+ * @param {HTMLImageElement} img
+ * @returns {Array|null}
+ */
+function getPictureSourceDescriptor(img) {
+    const picture = getPictureElement(img);
+    if (!picture || typeof picture.querySelectorAll !== 'function') return null;
+    let sources;
+    try {
+        sources = Array.from(picture.querySelectorAll('source'));
+    } catch (_) {
+        return null;
+    }
+    if (sources.length === 0) return null;
+    return sources.map(source => {
+        const attr = name => {
+            try {
+                const value = source.getAttribute ? source.getAttribute(name) : null;
+                return value == null ? '' : String(value);
+            } catch (_) {
+                return '';
+            }
+        };
+        const candidates = getCandidateHashesFromSrcset(attr('srcset'));
+        return [
+            normalizePictureAttribute(attr('media')),
+            normalizePictureAttribute(attr('type')).toLowerCase(),
+            normalizePictureAttribute(attr('sizes')),
+            candidates,
+        ];
+    });
+}
+
+function isCandidateSetSubset(first, second) {
+    if (!Array.isArray(first) || !Array.isArray(second)) return false;
+    if (first.length > second.length) return false;
+    return first.every(item => second.includes(item));
+}
+
+function isCandidateSetEquivalent(first, second) {
+    if (!Array.isArray(first) || !Array.isArray(second)) return false;
+    if (first.length === 0 || second.length === 0) return false;
+    return isCandidateSetSubset(first, second) || isCandidateSetSubset(second, first);
+}
+
+/**
+ * 画像要素が指す「同じ画像」を表す識別子。
+ * URL は正規化してハッシュ化し、data URI 等で識別子が肥大化しないようにする。
+ * - 通常の img は srcset 候補集合（無ければ src/currentSrc）
+ * - picture は source 記述子・フォールバック候補・現在の候補・一致中の source 位置
+ * @param {HTMLImageElement} img
+ * @returns {string}
+ */
+function getImageSourceIdentity(img) {
+    if (!img) return '';
+    const getAttr = typeof img.getAttribute === 'function' ? name => img.getAttribute(name) : null;
+    const srcAttr = getAttr ? getAttr('src') : null;
+    const srcsetAttr = getAttr ? getAttr('srcset') : null;
+    const pictureSources = getPictureSourceDescriptor(img);
+    if (pictureSources !== null) {
+        const pictureCurrent = typeof img.currentSrc === 'string' ? img.currentSrc : '';
+        const currentHash = pictureCurrent ? hashIdentityUrl(pictureCurrent) : '';
+        let fallbackCandidates = getCandidateHashesFromSrcset(srcsetAttr);
+        if (fallbackCandidates.length === 0) {
+            const fallbackHash = hashIdentityUrl(srcAttr || getCurrentImageSource(img) || '');
+            fallbackCandidates = fallbackHash ? [fallbackHash] : [];
+        }
+        let activeSourceIndex = null;
+        if (currentHash) {
+            activeSourceIndex = -1;
+            for (let index = 0; index < pictureSources.length; index += 1) {
+                if (pictureSources[index][3].includes(currentHash)) {
+                    activeSourceIndex = index;
+                    break;
+                }
+            }
+        }
+        return JSON.stringify(['picture', pictureSources, fallbackCandidates, currentHash, activeSourceIndex]);
+    }
+    const current = getCurrentImageSource(img) || '';
+    const candidates = getCandidateHashesFromSrcset(srcsetAttr);
+    if (candidates.length === 0) {
+        const fallbackHash = hashIdentityUrl(srcAttr || current);
+        return JSON.stringify(['img', fallbackHash ? [fallbackHash] : []]);
+    }
+    return JSON.stringify(['img', candidates]);
+}
+
+function parseImageIdentity(value) {
+    if (typeof value !== 'string') return null;
+    try {
+        const parsed = JSON.parse(value);
+        if (Array.isArray(parsed) && (parsed[0] === 'img' || parsed[0] === 'picture')) return parsed;
+    } catch (_) { /* legacy raw string */ }
+    return null;
+}
+
+/**
+ * 記録済みの同一性と現在の同一性が同じ画像を指すか。
+ * 通常の img は候補集合が片方の部分集合なら保持し、部分重複の差し替えは別画像。
+ * picture は source 記述子が同じで、同じ source 内の候補切替だけを保持する。
+ * @param {string|undefined} recorded
+ * @param {string|undefined} current
+ * @returns {boolean}
+ */
+function isSameImageIdentity(recorded, current) {
+    if (recorded === current) return true;
+    const a = parseImageIdentity(recorded);
+    const b = parseImageIdentity(current);
+    if (!a || !b) return false;
+    if (a[0] !== b[0]) return false;
+    if (a[0] === 'img') return isCandidateSetEquivalent(a[1], b[1]);
+    if (a[0] === 'picture') {
+        if (JSON.stringify(a[1]) !== JSON.stringify(b[1])) return false;
+        const currentA = a[3] || '';
+        const currentB = b[3] || '';
+        if (!currentA || !currentB) return true;
+        if (currentA === currentB) return true;
+        const activeA = a.length > 4 ? a[4] : null;
+        const activeB = b.length > 4 ? b[4] : null;
+        if (activeA !== null && activeB !== null && activeA === activeB) {
+            if (activeA === -1) return isCandidateSetEquivalent(a[2], b[2]);
+            return true;
+        }
+        return false;
+    }
+    return false;
+}
+
+/**
+ * 再試行抑制の対象を区別するための解析対象キー（親リンク href のハッシュ）。
+ * @param {HTMLImageElement} img
+ * @returns {string}
+ */
+function getCandidateOriginKey(url) {
+    try {
+        const parsed = new URL(url, document.baseURI);
+        if (!['http:', 'https:'].includes(parsed.protocol)) return '';
+        return parsed.origin.toLowerCase();
+    } catch (_) {
+        return '';
+    }
+}
+
+function isCooledCandidateUrl(url, cooledOrigins) {
+    const origin = getCandidateOriginKey(url);
+    return Boolean(origin && cooledOrigins && cooledOrigins.has(origin));
+}
+
+function getImageAnalysisTargetKey(img) {
+    if (!img || typeof img.closest !== 'function') return '';
+    try {
+        const anchor = img.closest('a[href]');
+        if (!anchor || typeof anchor.href !== 'string' || !anchor.href) return '';
+        return getSafeUrlId('t:' + anchor.href) + getSafeUrlId('u:' + anchor.href);
+    } catch (_) {
+        return '';
+    }
+}
+
+function updateHostCooldownCache(options, now = Date.now()) {
+    if (!options || !Number.isFinite(options.hostCooldownUntil) || options.hostCooldownUntil <= now) return;
+    const rawOrigin = typeof options.hostCooldownOrigin === 'string' ? options.hostCooldownOrigin : '';
+    if (!rawOrigin) return;
+    let origin = '';
+    try {
+        const parsed = new URL(rawOrigin);
+        if (!['http:', 'https:'].includes(parsed.protocol)) return;
+        origin = parsed.origin.toLowerCase();
+    } catch (_) {
+        return;
+    }
+    const generation = Number.isFinite(options.hostCooldownGeneration)
+        ? Math.max(0, Math.floor(options.hostCooldownGeneration)) : 0;
+    const epoch = Number.isFinite(options.hostCooldownEpoch)
+        ? Math.max(0, Math.floor(options.hostCooldownEpoch)) : hostCooldownSyncEpoch;
+    const existing = hostCooldownCache.get(origin);
+    const sameGeneration = existing && existing.epoch === epoch && existing.generation === generation;
+    hostCooldownCache.set(origin, {
+        retryAt: sameGeneration ? Math.max(existing.retryAt, options.hostCooldownUntil) : options.hostCooldownUntil,
+        generation,
+        epoch,
+        updatedAt: now,
+    });
+}
+
+/**
+ * 候補 URL 1 本の現在のホスト冷却状態を返す。
+ * @param {string} url
+ * @param {number} [now]
+ * @returns {{origin: string, retryAfterMs: number, generation: number, epoch: number}|null}
+ */
+function getHostCooldownStateForUrl(url, now = Date.now()) {
+    const origin = getCandidateOriginKey(url);
+    if (!origin) return null;
+    const entry = hostCooldownCache.get(origin);
+    if (!entry) return null;
+    const currentGeneration = hostCooldownGenerations.get(origin) || 0;
+    if (entry.epoch !== hostCooldownSyncEpoch || entry.generation < currentGeneration) {
+        hostCooldownCache.delete(origin);
+        return null;
+    }
+    if (now >= entry.retryAt) {
+        hostCooldownCache.delete(origin);
+        return null;
+    }
+    return {
+        origin,
+        retryAt: entry.retryAt,
+        retryAfterMs: entry.retryAt - now,
+        generation: entry.generation,
+        epoch: entry.epoch,
+    };
+}
+
+function getHostCooldownRemaining(targetUrl, now = Date.now()) {
+    const urls = Array.isArray(targetUrl) ? targetUrl : [targetUrl];
+    let remaining = 0;
+    for (const url of urls) {
+        const state = getHostCooldownStateForUrl(url, now);
+        if (state) remaining = Math.max(remaining, state.retryAfterMs);
+    }
+    return remaining;
+}
+
+/**
+ * 解析を開始してよい候補が残っているか。冷却中のホストでも、キャッシュ済みの
+ * 候補は表示できるため候補として数える。
+ * @param {string|string[]} targetUrl
+ * @param {boolean} debugAllDetections
+ * @param {number} [now]
+ * @returns {boolean}
+ */
+/**
+ * 候補ループ後、冷却で試せなかった候補が残っているか。
+ * 残っている場合は confirmed-empty で確定・永続化しない。
+ * @param {Array<Object|null>} failureResponses
+ * @returns {boolean}
+ */
+function hasCooledCandidateFailure(failureResponses) {
+    if (!Array.isArray(failureResponses)) return false;
+    return failureResponses.some(failure => failure &&
+        (failure.hostCooldown === true || failure.deferred === true));
+}
+
+/**
+ * 候補ループ後の最終結果を決める。冷却で未試行の候補が残る場合は、
+ * 別候補が空確定していても空確定にしない。
+ * @param {Object} input
+ * @returns {{outcome: string, failureResponse: Object|null}}
+ */
+function resolveImageAnalysisOutcome(input) {
+    const state = input || {};
+    const failures = Array.isArray(state.candidateFailureResponses) ? state.candidateFailureResponses : [];
+    let outcome = state.analysisOutcome;
+    let failureResponse = state.failureResponse || null;
+    if (outcome !== 'resolved' && failureResponse && state.sawConfirmedEmpty !== true) {
+        return { outcome: 'failure', failureResponse };
+    }
+    if (outcome !== 'resolved' && state.sawConfirmedEmpty === true && hasCooledCandidateFailure(failures)) {
+        const cooledFailure = failures.find(failure => failure &&
+            (failure.hostCooldown === true || failure.deferred === true));
+        return { outcome: 'failure', failureResponse: cooledFailure || failureResponse };
+    }
+    if (outcome !== 'resolved' && outcome !== 'confirmed-empty') outcome = 'confirmed-empty';
+    return { outcome, failureResponse };
+}
+
+/**
+ * キャッシュ済みの空結果を候補打ち切りの根拠にできるか。
+ * 打ち切りを宣言したアダプターでは、表示ゲートで降格した空結果も
+ * ファイル存在の確認済みとして扱う（未対応形式だけは次候補を試す）。
+ * @param {Object|null} cachedMetadata
+ * @param {boolean} adapterStopsOnConfirmedEmpty
+ * @returns {boolean}
+ */
+function shouldStopCachedCandidateSearch(cachedMetadata, adapterStopsOnConfirmedEmpty) {
+    if (adapterStopsOnConfirmedEmpty !== true) return false;
+    if (!cachedMetadata || typeof cachedMetadata !== 'object') return false;
+    // 新形式は保存時の判定を使う。旧形式の空キャッシュは、候補打ち切りを
+    // 宣言したアダプターでは従来どおり存在確認済みの空として扱う。
+    if (cachedMetadata.stopCandidateSearch === true) return true;
+    if (cachedMetadata.stopCandidateSearch === false) return false;
+    return true;
+}
+
+function shouldStopCandidateSearchAfterResponse(responseState, response, adapterStopsOnConfirmedEmpty) {
+    if (adapterStopsOnConfirmedEmpty !== true || responseState !== 'confirmed-empty') return false;
+    if (!response || typeof response !== 'object') return true;
+    // 表示ゲートで降格した空結果も「ファイルは存在し、表示できるメタデータが無い」
+    // 確定結果。アダプターが候補打ち切りを宣言しているなら、同じ画像の別拡張子を
+    // 取り直さない（未対応形式だけは別候補を試す）。
+    if (response.parserState === 'unsupported-format') return false;
+    return true;
+}
+
+function hasUsableHostCooldownCandidate(targetUrl, debugAllDetections = false, now = Date.now()) {
+    if (debugAllDetections) return true; // debug の強制取得は入口ゲートを迂回する
+    const urls = Array.isArray(targetUrl) ? targetUrl : [targetUrl];
+    return urls.some(url => typeof url === 'string' &&
+        (contentMetadataCache.has(url) || !getHostCooldownStateForUrl(url, now)));
+}
+
+/**
+ * 候補 1 本が冷却中なら、スキップ理由と記録用の失敗応答を返す。
+ * 冷却判定は候補単位で、健全な別候補は試行できる。
+ * @param {string} url
+ * @param {Set<string>} cooledOrigins
+ * @param {number} [now]
+ * @returns {{skip: boolean, origin: string, failure: Object|null}}
+ */
+function getCooledCandidateDecision(url, cooledOrigins, now = Date.now()) {
+    const origin = getCandidateOriginKey(url);
+    if (isCooledCandidateUrl(url, cooledOrigins)) {
+        return { skip: true, origin, failure: null };
+    }
+    const state = getHostCooldownStateForUrl(url, now);
+    if (!state) return { skip: false, origin, failure: null };
+    if (origin && cooledOrigins) cooledOrigins.add(origin);
+    return {
+        skip: true,
+        origin,
+        failure: {
+            success: false,
+            analysisState: 'unresolved',
+            hostCooldown: true,
+            retryAfterMs: state.retryAfterMs,
+            hostCooldownUntil: state.retryAt,
+            hostCooldownOrigin: state.origin || origin,
+            hostCooldownGeneration: state.generation,
+            hostCooldownEpoch: state.epoch,
+            diagnostics: { category: 'acquisition', phase: 'content', errorType: 'network', retryable: true },
+        },
+    };
+}
+
+/**
+ * 候補単位で受けた冷却応答を content の冷却キャッシュへ反映する。
+ * 他候補が確定した場合でも、冷却 origin は保持して新規画像の送信を止める。
+ * @param {Object} options - getImageAnalysisFailureOptions の戻り値
+ * @param {Set<string>} cooledOrigins
+ * @param {string} [originFallback]
+ * @param {number} [now]
+ */
+function noteCandidateHostCooldown(options, cooledOrigins, originFallback = '', now = Date.now()) {
+    if (!options || options.skipRecording === true) return;
+    const origin = options.hostCooldownOrigin || originFallback || '';
+    if (!getCandidateOriginKey(origin)) return;
+    if (origin && cooledOrigins) cooledOrigins.add(origin);
+    if (!(options.hostCooldownUntil > now)) return;
+    updateHostCooldownCache({ ...options, hostCooldownOrigin: origin }, now);
+}
+
+function getRetryStateKey(sourceIdentity, targetKey) {
+    return `${targetKey || ''}\u0000${sourceIdentity || ''}`;
+}
+
+function getElementRetryState(img, key) {
+    const map = imageAnalysisRetryStates.get(img);
+    return map && typeof map.get === 'function' ? map.get(key) : undefined;
+}
+
+function setElementRetryState(img, key, state) {
+    let map = imageAnalysisRetryStates.get(img);
+    if (!map) {
+        map = new Map();
+        imageAnalysisRetryStates.set(img, map);
+    }
+    map.set(key, state);
+}
+
+function deleteElementRetryState(img, key) {
+    const map = imageAnalysisRetryStates.get(img);
+    if (!map) return;
+    if (key === undefined) map.clear();
+    else map.delete(key);
+    if (map.size === 0) imageAnalysisRetryStates.delete(img);
+}
+
+function buildFailureStateForPersistence(state) {
+    return {
+        updatedAt: state.updatedAt || state.lastFailureAt || Date.now(),
+        failures: state.failures,
+        lastFailureAt: state.lastFailureAt,
+        normalNextRetryAt: state.normalNextRetryAt,
+        transientFailures: state.transientFailures,
+        lastTransientFailureAt: state.lastTransientFailureAt,
+        transientNextRetryAt: state.transientNextRetryAt,
+        nextRetryAt: state.nextRetryAt,
+        targetKey: state.targetKey || '',
+        transient: state.transient === true,
+        permanent: state.permanent === true,
+        permanentUntil: Number.isFinite(state.permanentUntil) ? state.permanentUntil : 0,
+        hostCooldownUntil: Number.isFinite(state.hostCooldownUntil) ? state.hostCooldownUntil : 0,
+        ...(Number.isFinite(state.hostCooldownUntil) && state.hostCooldownUntil > 0 ? {
+            hostCooldownOrigin: typeof state.hostCooldownOrigin === 'string' ? state.hostCooldownOrigin : '',
+            hostCooldownGeneration: Number.isFinite(state.hostCooldownGeneration) ? state.hostCooldownGeneration : 0,
+            hostCooldownEpoch: Number.isFinite(state.hostCooldownEpoch) ? state.hostCooldownEpoch : 0,
+        } : {}),
+    };
+}
+
+function persistRetryState(sourceIdentity, state) {
+    setPersistedImageAnalysisState(sourceIdentity, 'failed', buildFailureStateForPersistence(state));
+}
+
+function evaluateRetryState(state, now) {
+    let failures = Number.isFinite(state.failures) ? state.failures : 0;
+    let transientFailures = Number.isFinite(state.transientFailures) ? state.transientFailures : 0;
+    let lastFailureAt = state.lastFailureAt || 0;
+    let normalNextRetryAt = state.normalNextRetryAt || state.nextRetryAt || 0;
+    let lastTransientFailureAt = state.lastTransientFailureAt || 0;
+    let transientNextRetryAt = state.transientNextRetryAt || 0;
+    let permanent = state.permanent === true;
+    let permanentUntil = Number.isFinite(state.permanentUntil) ? state.permanentUntil : 0;
+    let hostCooldownUntil = Number.isFinite(state.hostCooldownUntil) ? state.hostCooldownUntil : 0;
+    let hostCooldownOrigin = typeof state.hostCooldownOrigin === 'string' ? state.hostCooldownOrigin : '';
+    let hostCooldownGeneration = Number.isFinite(state.hostCooldownGeneration) ? state.hostCooldownGeneration : 0;
+    let hostCooldownEpoch = Number.isFinite(state.hostCooldownEpoch) ? state.hostCooldownEpoch : 0;
+    let suppressed = false;
+    let retryAfterMs = 0;
+    let changed = false;
+    if (permanent) {
+        if (!permanentUntil || now >= permanentUntil) {
+            permanent = false;
+            permanentUntil = 0;
+            changed = true;
+        } else {
+            suppressed = true;
+            retryAfterMs = Math.max(retryAfterMs, permanentUntil - now);
+        }
+    }
+    const originGeneration = hostCooldownOrigin
+        ? (hostCooldownGenerations.get(hostCooldownOrigin) || 0)
+        : 0;
+    if (hostCooldownEpoch !== hostCooldownSyncEpoch || hostCooldownGeneration < originGeneration) {
+        if (hostCooldownUntil > 0) {
+            hostCooldownUntil = 0;
+            hostCooldownOrigin = '';
+            hostCooldownGeneration = originGeneration;
+            hostCooldownEpoch = hostCooldownSyncEpoch;
+            changed = true;
+        }
+    }
+    if (hostCooldownUntil > 0) {
+        if (hostCooldownOrigin) {
+            // background 由来のホスト冷却は、解除通知（世代/epoch の更新）まで
+            // 同じ要素を自動再試行しない。通知を取りこぼした場合に備え、
+            // 期限＋猶予を過ぎたら自然契機の再評価へ戻す。
+            const releaseAt = hostCooldownUntil + IMAGE_ANALYSIS_HOST_COOLDOWN_STALE_GRACE_MS;
+            if (now >= releaseAt) {
+                hostCooldownUntil = 0;
+                hostCooldownOrigin = '';
+                hostCooldownGeneration = originGeneration;
+                hostCooldownEpoch = hostCooldownSyncEpoch;
+                changed = true;
+            } else {
+                suppressed = true;
+                retryAfterMs = Math.max(retryAfterMs, releaseAt - now);
+            }
+        } else if (now >= hostCooldownUntil) {
+            hostCooldownUntil = 0;
+            changed = true;
+        } else {
+            suppressed = true;
+            retryAfterMs = Math.max(retryAfterMs, hostCooldownUntil - now);
+        }
+    }
+    if (failures > 0) {
+        if (!lastFailureAt || now - lastFailureAt >= IMAGE_ANALYSIS_RETRY_RETENTION_MS) {
+            failures = 0;
+            normalNextRetryAt = 0;
+            changed = true;
+        } else {
+            const limited = failures >= IMAGE_ANALYSIS_RETRY_LIMIT;
+            const retryAt = limited ? lastFailureAt + IMAGE_ANALYSIS_RETRY_RETENTION_MS : normalNextRetryAt;
+            if (limited || now < retryAt) {
+                suppressed = true;
+                retryAfterMs = Math.max(retryAfterMs, retryAt - now);
+            }
+        }
+    }
+    if (transientFailures > 0) {
+        if (!lastTransientFailureAt || now - lastTransientFailureAt >= IMAGE_ANALYSIS_RETRY_TRANSIENT_RETENTION_MS) {
+            transientFailures = 0;
+            transientNextRetryAt = 0;
+            changed = true;
+        } else {
+            const limited = transientFailures >= IMAGE_ANALYSIS_RETRY_TRANSIENT_LIMIT;
+            const retryAt = limited
+                ? lastTransientFailureAt + IMAGE_ANALYSIS_RETRY_TRANSIENT_RETENTION_MS
+                : transientNextRetryAt;
+            if (limited || now < retryAt) {
+                suppressed = true;
+                retryAfterMs = Math.max(retryAfterMs, retryAt - now);
+            }
+        }
+    }
+    return {
+        suppressed,
+        failures,
+        transientFailures,
+        lastFailureAt,
+        normalNextRetryAt,
+        lastTransientFailureAt,
+        transientNextRetryAt,
+        permanent,
+        permanentUntil,
+        hostCooldownUntil,
+        hostCooldownOrigin,
+        hostCooldownGeneration,
+        hostCooldownEpoch,
+        retryAfterMs: Math.max(0, retryAfterMs),
+        changed,
+    };
+}
+
+/**
+ * 失敗・未解決だった画像を今再試行してよいか判定する。
+ * 通常失敗と一過性失敗は別々の回数・保持期間で管理し、混在時は両方の
+ * 制約が解けるまで抑制する。
+ * @param {HTMLImageElement} img
+ * @param {string} sourceIdentity
+ * @param {number} [now]
+ * @param {string} [targetKey]
+ * @returns {{suppressed: boolean, failures: number, transientFailures: number, retryAfterMs: number}}
+ */
+function getImageAnalysisRetryDecision(img, sourceIdentity, now = Date.now(), targetKey = '') {
+    const stateKey = getRetryStateKey(sourceIdentity, targetKey);
+    let state = getElementRetryState(img, stateKey);
+    if (!state) {
+        const persisted = getPersistedImageAnalysisState(sourceIdentity, now, targetKey);
+        state = persisted && persisted.state === 'failed'
+            ? { ...persisted, sourceIdentity }
+            : null;
+    }
+    if (!state) {
+        return { suppressed: false, failures: 0, transientFailures: 0, retryAfterMs: 0, permanent: false, hostCooldown: false };
+    }
+    const evaluated = evaluateRetryState(state, now);
+    if (evaluated.changed) {
+        const updated = {
+            ...state,
+            failures: evaluated.failures,
+            lastFailureAt: evaluated.lastFailureAt,
+            normalNextRetryAt: evaluated.normalNextRetryAt,
+            transientFailures: evaluated.transientFailures,
+            lastTransientFailureAt: evaluated.lastTransientFailureAt,
+            transientNextRetryAt: evaluated.transientNextRetryAt,
+            permanent: evaluated.permanent,
+            permanentUntil: evaluated.permanentUntil,
+            hostCooldownUntil: evaluated.hostCooldownUntil,
+            hostCooldownOrigin: evaluated.hostCooldownOrigin,
+            hostCooldownGeneration: evaluated.hostCooldownGeneration,
+            hostCooldownEpoch: evaluated.hostCooldownEpoch,
+            updatedAt: now,
+        };
+        if (evaluated.failures === 0 && evaluated.transientFailures === 0 &&
+            !evaluated.permanent && evaluated.hostCooldownUntil === 0) {
+            deleteElementRetryState(img, stateKey);
+            deletePersistedImageAnalysisState(sourceIdentity, targetKey);
+            return { suppressed: false, failures: 0, transientFailures: 0, retryAfterMs: 0, permanent: false, hostCooldown: false };
+        }
+        setElementRetryState(img, stateKey, updated);
+        persistRetryState(sourceIdentity, updated);
+        state = updated;
+    }
+    return {
+        suppressed: evaluated.suppressed,
+        failures: evaluated.failures,
+        transientFailures: evaluated.transientFailures,
+        retryAfterMs: evaluated.retryAfterMs,
+        permanent: evaluated.permanent,
+        hostCooldown: evaluated.hostCooldownUntil > 0,
+    };
+}
+
+/**
+ * 失敗・未解決の解析結果を記録し、次回の再試行許可時刻を決める。
+ * 一過性失敗は通常失敗と別カウントで、上限3回/2分の短い保持期間を使う。
+ * @param {HTMLImageElement} img
+ * @param {string} sourceIdentity
+ * @param {number} [now]
+ * @param {{targetKey?: string, transient?: boolean}} [options]
+ * @returns {Object|null}
+ */
+function recordImageAnalysisFailure(img, sourceIdentity, now = Date.now(), options) {
+    if (!img || !sourceIdentity) return null;
+    const opts = options || {};
+    const targetKey = typeof opts.targetKey === 'string' ? opts.targetKey : '';
+    const transient = opts.transient === true;
+    const permanent = opts.permanent === true;
+    const hostCooldownUntil = Number.isFinite(opts.hostCooldownUntil) && opts.hostCooldownUntil > now
+        ? opts.hostCooldownUntil : 0;
+    const stateKey = getRetryStateKey(sourceIdentity, targetKey);
+    let previous = getElementRetryState(img, stateKey);
+    if (!previous) {
+        const persisted = getPersistedImageAnalysisState(sourceIdentity, now, targetKey);
+        previous = persisted && persisted.state === 'failed' ? { ...persisted, sourceIdentity } : null;
+    }
+    let failures = previous && Number.isFinite(previous.failures) ? previous.failures : 0;
+    let lastFailureAt = previous && Number.isFinite(previous.lastFailureAt) ? previous.lastFailureAt : 0;
+    let normalNextRetryAt = previous && Number.isFinite(previous.normalNextRetryAt)
+        ? previous.normalNextRetryAt : 0;
+    let transientFailures = previous && Number.isFinite(previous.transientFailures)
+        ? previous.transientFailures : 0;
+    let lastTransientFailureAt = previous && Number.isFinite(previous.lastTransientFailureAt)
+        ? previous.lastTransientFailureAt : 0;
+    let transientNextRetryAt = previous && Number.isFinite(previous.transientNextRetryAt)
+        ? previous.transientNextRetryAt : 0;
+    if (lastFailureAt && now - lastFailureAt >= IMAGE_ANALYSIS_RETRY_RETENTION_MS) {
+        failures = 0;
+        normalNextRetryAt = 0;
+    }
+    if (lastTransientFailureAt && now - lastTransientFailureAt >= IMAGE_ANALYSIS_RETRY_TRANSIENT_RETENTION_MS) {
+        transientFailures = 0;
+        transientNextRetryAt = 0;
+    }
+    let nextRetryAt;
+    if (hostCooldownUntil > 0) {
+        // ホスト冷却は background が管理する。画像単位の失敗回数は増やさない。
+        nextRetryAt = hostCooldownUntil;
+    } else if (permanent) {
+        nextRetryAt = now + IMAGE_ANALYSIS_STATE_TTL_MS;
+    } else if (transient) {
+        transientFailures = Math.min(transientFailures + 1, IMAGE_ANALYSIS_RETRY_TRANSIENT_LIMIT);
+        lastTransientFailureAt = now;
+        const delay = IMAGE_ANALYSIS_RETRY_TRANSIENT_BASE_DELAY_MS * Math.pow(2, transientFailures - 1);
+        transientNextRetryAt = transientFailures >= IMAGE_ANALYSIS_RETRY_TRANSIENT_LIMIT
+            ? now + IMAGE_ANALYSIS_RETRY_TRANSIENT_RETENTION_MS
+            : now + delay;
+        nextRetryAt = transientNextRetryAt;
+    } else {
+        failures = Math.min(failures + 1, IMAGE_ANALYSIS_RETRY_LIMIT);
+        lastFailureAt = now;
+        const delay = IMAGE_ANALYSIS_RETRY_BASE_DELAY_MS * Math.pow(2, failures - 1);
+        normalNextRetryAt = failures >= IMAGE_ANALYSIS_RETRY_LIMIT
+            ? now + IMAGE_ANALYSIS_RETRY_RETENTION_MS
+            : now + delay;
+        nextRetryAt = normalNextRetryAt;
+    }
+    const previousPermanentUntil = previous && Number.isFinite(previous.permanentUntil)
+        ? previous.permanentUntil : 0;
+    const permanentUntil = hostCooldownUntil > 0
+        ? 0
+        : (permanent
+            ? ((previous && previous.permanent === true && previousPermanentUntil > now)
+                ? previousPermanentUntil
+                : now + IMAGE_ANALYSIS_RETRY_PERMANENT_RETENTION_MS)
+            : 0);
+    const hostOrigin = hostCooldownUntil > 0 && typeof opts.hostCooldownOrigin === 'string'
+        ? opts.hostCooldownOrigin : '';
+    const hostGeneration = hostCooldownUntil > 0 && Number.isFinite(opts.hostCooldownGeneration)
+        ? Math.max(0, Math.floor(opts.hostCooldownGeneration)) : 0;
+    let hostEpoch = hostCooldownUntil > 0 && Number.isFinite(opts.hostCooldownEpoch)
+        ? Math.max(0, Math.floor(opts.hostCooldownEpoch)) : hostCooldownSyncEpoch;
+    if (hostCooldownUntil > 0) {
+        if (hostEpoch > hostCooldownSyncEpoch) hostCooldownSyncEpoch = hostEpoch;
+        if (hostOrigin && hostGeneration > (hostCooldownGenerations.get(hostOrigin) || 0)) {
+            hostCooldownGenerations.set(hostOrigin, hostGeneration);
+        }
+    }
+    const state = {
+        sourceIdentity,
+        targetKey,
+        failures,
+        lastFailureAt,
+        normalNextRetryAt,
+        transientFailures,
+        lastTransientFailureAt,
+        transientNextRetryAt,
+        nextRetryAt,
+        transient: hostCooldownUntil > 0 ? false : transient,
+        permanent: hostCooldownUntil > 0 ? false : permanent,
+        permanentUntil,
+        hostCooldownUntil,
+        hostCooldownOrigin: hostOrigin,
+        hostCooldownGeneration: hostGeneration,
+        hostCooldownEpoch: hostEpoch,
+        updatedAt: now,
+    };
+    setElementRetryState(img, stateKey, state);
+    updateHostCooldownCache(state, now);
+    persistRetryState(sourceIdentity, state);
+    return state;
+}
+
+function clearImageAnalysisFailure(img, sourceIdentity = getImageSourceIdentity(img), targetKey) {
+    if (img) {
+        const map = imageAnalysisRetryStates.get(img);
+        if (map && typeof map.keys === 'function') {
+            for (const [key, state] of Array.from(map.entries())) {
+                if (!state || state.sourceIdentity !== sourceIdentity) continue;
+                if (targetKey !== undefined && (state.targetKey || '') !== targetKey) continue;
+                map.delete(key);
+            }
+            if (map.size === 0) imageAnalysisRetryStates.delete(img);
+        }
+    }
+    if (!sourceIdentity) return;
+    deletePersistedImageAnalysisState(sourceIdentity, targetKey);
+}
+
+function clearImageAnalysisStateForElement(element) {
+    if (!element) return;
+    const identity = getImageSourceIdentity(element);
+    const targetKey = getImageAnalysisTargetKey(element);
+    imageAnalysisRetryStates.delete(element);
+    clearImageCandidateFailures(element);
+    deleteEquivalentPersistedEntry(identity, targetKey, true);
+}
+
+function clearImageCandidateFailures(element) {
+    if (element) imageCandidatePermanentFailures.delete(element);
+}
+
+function getCandidateFailureKey(url) {
+    return hashIdentityUrl(url);
+}
+
+function isImageCandidatePermanentlyFailed(element, candidateKey) {
+    const map = imageCandidatePermanentFailures.get(element);
+    if (!map) return false;
+    const expiresAt = map.get(candidateKey);
+    if (!expiresAt) return false;
+    if (Date.now() >= expiresAt) {
+        map.delete(candidateKey);
+        return false;
+    }
+    return true;
+}
+
+function markImageCandidatePermanentlyFailed(element, candidateKey, now = Date.now()) {
+    let map = imageCandidatePermanentFailures.get(element);
+    if (!map) {
+        map = new Map();
+        imageCandidatePermanentFailures.set(element, map);
+    }
+    map.set(candidateKey, now + IMAGE_ANALYSIS_RETRY_PERMANENT_RETENTION_MS);
+}
+
+/**
+ * 失敗状態が無い大多数の画像では同一性を生成せず早期に false を返す。
+ * @param {HTMLImageElement} img
+ * @param {string} [sourceIdentity]
+ * @param {number} [now]
+ * @param {string} [targetKey]
+ * @returns {boolean}
+ */
+function isImageAnalysisRetrySuppressed(img, sourceIdentity, now = Date.now(), targetKey) {
+    if (!img) return false;
+    if (!imageAnalysisRetryStates.has(img) &&
+        (typeof imageAnalysisPersistentFailureCount === 'undefined' || imageAnalysisPersistentFailureCount === 0)) {
+        return false;
+    }
+    const identity = sourceIdentity === undefined ? getImageSourceIdentity(img) : sourceIdentity;
+    const key = targetKey === undefined ? getImageAnalysisTargetKey(img) : targetKey;
+    return getImageAnalysisRetryDecision(img, identity, now, key).suppressed;
+}
+
+/**
+ * 解析開始前のゲート判定。抑制中なら送信前にスキップし、満了時の再試行を予約する。
+ * @param {HTMLImageElement} img
+ * @param {string} sourceIdentity
+ * @param {boolean} debugAllDetections
+ * @returns {{skip: boolean, reason: string, wasResolvedBefore: boolean}}
+ */
+function getImageAnalysisPrecheck(img, sourceIdentity, debugAllDetections, knownTargetKey) {
+    const targetKey = knownTargetKey !== undefined
+        ? knownTargetKey
+        : getImageAnalysisTargetKey(img);
+    const now = Date.now();
+    const retryDecision = getImageAnalysisRetryDecision(img, sourceIdentity, now, targetKey);
+    if (retryDecision.suppressed) {
+        const reason = retryDecision.permanent === true
+            ? 'permanent-failure'
+            : (retryDecision.hostCooldown === true ? 'host-cooldown' : 'retry-suppressed');
+        return { skip: true, reason, wasResolvedBefore: false };
+    }
+    const persisted = !debugAllDetections
+        ? getPersistedImageAnalysisState(sourceIdentity, now, targetKey)
+        : null;
+    if (persisted && persisted.state === 'confirmed-empty') {
+        return { skip: true, reason: 'persisted-empty', wasResolvedBefore: false };
+    }
+    return {
+        skip: false,
+        reason: '',
+        wasResolvedBefore: Boolean(persisted && persisted.state === 'resolved'),
+    };
+}
+
+/**
+ * background の失敗応答から、再試行の扱いを決める。
+ * - hostCooldown / deferred: ホスト冷却中なので画像単位の回数は増やさず待つ
+ * - retryable / 408・403・429・5xx: 一過性として短い backoff（タイマーなし）
+ * - それ以外: 恒久失敗として自動再試行しない
+ * @param {Object|null} failureResponse
+ * @param {number} [now]
+ * @returns {{transient: boolean, permanent: boolean, hostCooldownUntil: number}}
+ */
+function getImageAnalysisFailureOptions(failureResponse, now = Date.now()) {
+    const options = { transient: false, permanent: false, hostCooldownUntil: 0 };
+    if (!failureResponse || typeof failureResponse !== 'object') return options;
+    const rawDiagnostics = Array.isArray(failureResponse.diagnostics)
+        ? failureResponse.diagnostics[0]
+        : failureResponse.diagnostics;
+    const diagnostics = rawDiagnostics && typeof rawDiagnostics === 'object' ? rawDiagnostics : {};
+    const retryAfterMs = Number.isFinite(failureResponse.retryAfterMs)
+        ? failureResponse.retryAfterMs
+        : (Number.isFinite(diagnostics.retryAfterMs) ? diagnostics.retryAfterMs : 0);
+    if (failureResponse.hostCooldown === true || failureResponse.deferred === true) {
+        const origin = typeof failureResponse.hostCooldownOrigin === 'string'
+            ? failureResponse.hostCooldownOrigin
+            : '';
+        const generation = Number.isFinite(failureResponse.hostCooldownGeneration)
+            ? Math.max(0, Math.floor(failureResponse.hostCooldownGeneration))
+            : 0;
+        const epoch = Number.isFinite(failureResponse.hostCooldownEpoch)
+            ? Math.max(0, Math.floor(failureResponse.hostCooldownEpoch))
+            : hostCooldownSyncEpoch;
+        const currentGeneration = origin ? (hostCooldownGenerations.get(origin) || 0) : 0;
+        if (epoch < hostCooldownSyncEpoch ||
+            (origin && generation < currentGeneration)) {
+            // 解除通知より前に作られた古い deferred 応答。新しい世代で再記録しない。
+            options.skipRecording = true;
+            return options;
+        }
+        const wait = Math.min(
+            Math.max(1000, retryAfterMs || 30000),
+            IMAGE_ANALYSIS_HOST_COOLDOWN_RETRY_AFTER_MAX_MS,
+        );
+        const absoluteUntil = Number.isFinite(failureResponse.hostCooldownUntil)
+            ? Math.min(failureResponse.hostCooldownUntil, now + IMAGE_ANALYSIS_HOST_COOLDOWN_RETRY_AFTER_MAX_MS)
+            : 0;
+        options.hostCooldownUntil = absoluteUntil > now ? absoluteUntil : now + wait;
+        options.hostCooldownOrigin = origin;
+        options.hostCooldownGeneration = generation;
+        options.hostCooldownEpoch = epoch;
+        return options;
+    }
+    const status = Number.isInteger(failureResponse.status)
+        ? failureResponse.status
+        : (Number.isInteger(diagnostics.status) ? diagnostics.status : undefined);
+    const errorType = typeof diagnostics.errorType === 'string' ? diagnostics.errorType : '';
+    const category = typeof diagnostics.category === 'string' ? diagnostics.category : '';
+    if (failureResponse.transient === true || diagnostics.category === 'cancelled' || errorType === 'abort') {
+        options.transient = true;
+        options.permanent = false;
+        return options;
+    }
+    const explicitNonRetryable = failureResponse.retryable === false || diagnostics.retryable === false;
+    const retryable = failureResponse.retryable === true ||
+        diagnostics.retryable === true ||
+        status === 408 || status === 403 || status === 429 ||
+        (Number.isInteger(status) && status >= 500 && status <= 599) ||
+        errorType === 'timeout' || errorType === 'network';
+    if (retryable) {
+        options.transient = true;
+        return options;
+    }
+    const permanentCategory = ['parser', 'resource-limit', 'scanner-failure', 'representation-mismatch'].includes(category);
+    const permanentStatus = Number.isInteger(status) && status >= 400 && status < 500 &&
+        ![401, 403, 408, 425, 429].includes(status);
+    if (explicitNonRetryable && (permanentCategory || permanentStatus)) {
+        // 根拠のある恒久失敗だけを permanent にする。
+        options.permanent = true;
+        return options;
+    }
+    // 未知・分類不能な失敗は通常失敗（上限3回・保持10分）として扱う。
+    return options;
+}
+
+/**
+ * 候補ごとの失敗応答を集約する。候補間で失敗種別を上書きせず、
+ * ホスト冷却 > 一過性 > 全候補が恒久失敗の順で採用する。
+ * @param {Array<Object|null>} failures
+ * @param {number} [now]
+ * @returns {{transient: boolean, permanent: boolean, hostCooldownUntil: number}}
+ */
+function aggregateImageCandidateFailureOptions(failures, now = Date.now()) {
+    const result = { transient: false, permanent: false, hostCooldownUntil: 0 };
+    let count = 0;
+    let permanentCount = 0;
+    let transient = false;
+    let hostOptions = null;
+    for (const failure of failures || []) {
+        if (!failure) continue;
+        const options = getImageAnalysisFailureOptions(failure, now);
+        if (options.skipRecording) continue;
+        count += 1;
+        if (options.hostCooldownUntil > 0 &&
+            (!hostOptions || options.hostCooldownUntil > hostOptions.hostCooldownUntil)) {
+            hostOptions = { ...options };
+        }
+        if (options.permanent) permanentCount += 1;
+        if (options.transient) transient = true;
+    }
+    if (hostOptions) {
+        return { ...result, ...hostOptions, transient: false, permanent: false };
+    }
+    if (transient) return { ...result, transient: true };
+    if (count > 0 && permanentCount === count) return { ...result, permanent: true };
+    return result;
+}
+
+/**
+ * precheck を実行するか。キャッシュ結果の表示と debug の強制取得は
+ * 失敗抑制より優先して解析へ進める。
+ * @param {boolean} hasCachedCandidate
+ * @param {boolean} debugAllDetections
+ * @returns {boolean}
+ */
+function shouldRunImageAnalysisPrecheck(hasCachedCandidate, debugAllDetections = false) {
+    return !hasCachedCandidate && !debugAllDetections;
+}
+
+function hasCachedImageTargetResult(targetUrl, debugAllDetections = false) {
+    if (debugAllDetections) return false;
+    const urls = Array.isArray(targetUrl) ? targetUrl : [targetUrl];
+    return urls.some(url => typeof url === 'string' && contentMetadataCache.has(url));
+}
+
+/**
+ * src/srcset 属性の変更が同じ画像の記述子変更か、別画像への差し替えかを判定する。
+ * @param {HTMLImageElement} target
+ * @param {boolean} sameSrc
+ * @param {string|undefined} recordedIdentity
+ * @returns {boolean}
+ */
+function isSameImageAfterSourceAttributeMutation(target, sameSrc, recordedIdentity) {
+    if (sameSrc) return true;
+    if (recordedIdentity === undefined) return false;
+    return isSameImageIdentity(recordedIdentity, getImageSourceIdentity(target));
+}
+
+/**
+ * <picture> の <source> 属性変更を解析済みの img に反映する。
+ * @param {Element} target
+ * @param {string} attributeName
+ * @returns {boolean} 無効化が起きた場合 true
+ */
+function processSourceElementAttributeMutation(target, attributeName) {
+    if (!target || target.tagName !== 'SOURCE') return false;
+    if (!['srcset', 'media', 'sizes', 'type'].includes(attributeName)) return false;
+    let picture = target.parentElement && target.parentElement.tagName === 'PICTURE'
+        ? target.parentElement : null;
+    if (!picture && typeof target.closest === 'function') picture = target.closest('picture');
+    if (!picture || typeof picture.querySelector !== 'function') return false;
+    const img = picture.querySelector('img');
+    if (!img) return false;
+    return invalidateChangedImageSource(img);
+}
+
+function recordImageAnalysisSuccess(identity, state, targetKey) {
+    if (!identity) return;
+    setPersistedImageAnalysisState(identity, state === 'resolved' ? 'resolved' : 'confirmed-empty', {
+        targetKey: typeof targetKey === 'string' ? targetKey : '',
+        updatedAt: Date.now(),
+    });
+}
+
+/**
+ * 手動スキャン・キャッシュクリア時に再試行抑制と保存済みスキップを解除する。
+ */
+function handleHostCooldownStartedNotification(request) {
+    if (!request || typeof request !== 'object') return false;
+    const host = typeof request.host === 'string' ? getCandidateOriginKey(request.host) : '';
+    if (!host) return false;
+    // 解除済みの古い開始通知を、現在の世代で書き戻さない。
+    const requestEpoch = Number.isFinite(request.epoch) ? Math.floor(request.epoch) : hostCooldownSyncEpoch;
+    const requestGeneration = Number.isFinite(request.generation) ? Math.floor(request.generation) : 0;
+    if (requestEpoch < hostCooldownSyncEpoch) return false;
+    if (requestGeneration < (hostCooldownGenerations.get(host) || 0)) return false;
+    const hostClearedAt = hostCooldownClearedAt.get(host) || 0;
+    const globalClearedAt = hostCooldownClearedAt.get('') || 0;
+    const clearedAt = Math.max(hostClearedAt, globalClearedAt);
+    if (Number.isFinite(request.startedAt) && clearedAt > 0 && request.startedAt < clearedAt) return false;
+    hostCooldownStartedHosts.set(host, {
+        cooldownUntil: Number.isFinite(request.cooldownUntil) ? request.cooldownUntil : 0,
+        retryAfterMs: Number.isFinite(request.retryAfterMs) ? request.retryAfterMs : 0,
+        status: Number.isInteger(request.status) ? request.status : undefined,
+    });
+    if (Number.isFinite(request.epoch)) {
+        hostCooldownSyncEpoch = Math.max(hostCooldownSyncEpoch, Math.floor(request.epoch));
+    }
+    if (Number.isFinite(request.generation)) {
+        hostCooldownGenerations.set(
+            host,
+            Math.max(hostCooldownGenerations.get(host) || 0, Math.floor(request.generation)),
+        );
+    }
+    const until = Number.isFinite(request.cooldownUntil)
+        ? request.cooldownUntil
+        : (Number.isFinite(request.retryAfterMs) ? Date.now() + request.retryAfterMs : 0);
+    if (!(until > Date.now())) return false;
+    updateHostCooldownCache({
+        hostCooldownUntil: until,
+        hostCooldownOrigin: host,
+        hostCooldownGeneration: hostCooldownGenerations.get(host) || 0,
+        hostCooldownEpoch: hostCooldownSyncEpoch,
+    }, Date.now());
+    // 画面上に残り時間を出す（ui.js は必要になった時点で遅延注入する）。
+    showHostCooldownNotice(host, Math.max(0, until - Date.now()));
+    return true;
+}
+
+/**
+ * ホスト冷却の残り時間をページ上に表示する。
+ * @param {string} host
+ * @param {number} retryAfterMs
+ */
+function hideHostCooldownNotice(host) {
+    // UI がまだ読み込まれていないなら通知も無い。ここで遅延注入はしない。
+    try {
+        if (typeof window !== 'undefined' && typeof window.hideHostCooldownNotice === 'function') {
+            window.hideHostCooldownNotice(host || '');
+        }
+    } catch (_) { /* ignore */ }
+}
+
+function hideAllHostCooldownNotices() {
+    try {
+        if (typeof window !== 'undefined' && typeof window.hideHostCooldownNotice === 'function') {
+            window.hideHostCooldownNotice();
+        }
+    } catch (_) { /* ignore */ }
+}
+
+function showHostCooldownNotice(host, retryAfterMs) {
+    if (!host || !(retryAfterMs > 0)) return;
+    const safeHost = String(host).replace(/^https?:\/\//i, '');
+    const render = () => {
+        try {
+            if (typeof window.showHostCooldownNotice === 'function') {
+                window.showHostCooldownNotice(safeHost, retryAfterMs);
+            }
+        } catch (_) { /* 表示できなくても解析は止めない */ }
+    };
+    try {
+        if (typeof ensureLazyUiModule === 'function') {
+            ensureLazyUiModule().then(render).catch(() => {});
+            return;
+        }
+    } catch (_) { /* ignore */ }
+    render();
+}
+
+function handleHostCooldownClearedNotification(request) {
+    if (!request || typeof request !== 'object') return false;
+    hostCooldownClearSeq += 1;
+    const notifiedAt = Number.isFinite(request.notifiedAt) ? request.notifiedAt : 0;
+    const isFreshEnough = updatedAt => !notifiedAt || !Number.isFinite(updatedAt) || updatedAt <= notifiedAt;
+    if (Number.isFinite(request.epoch)) {
+        hostCooldownSyncEpoch = Math.max(hostCooldownSyncEpoch, Math.floor(request.epoch));
+    }
+    const host = typeof request.host === 'string' && request.host
+        ? getCandidateOriginKey(request.host)
+        : '';
+    const clearedAll = request.clearedAll === true || (!host && !Array.isArray(request.hosts));
+    const hosts = new Set();
+    if (host) hosts.add(host);
+    if (Array.isArray(request.hosts)) {
+        for (const item of request.hosts) {
+            const origin = typeof item === 'string' ? getCandidateOriginKey(item) : '';
+            if (origin) hosts.add(origin);
+        }
+    }
+    const generations = new Map();
+    if (host && Number.isFinite(request.generation)) {
+        generations.set(host, Math.floor(request.generation));
+    }
+    if (Array.isArray(request.generations)) {
+        for (const entry of request.generations) {
+            if (!Array.isArray(entry) || entry.length !== 2) continue;
+            const origin = typeof entry[0] === 'string' ? getCandidateOriginKey(entry[0]) : '';
+            if (!origin || !Number.isFinite(entry[1])) continue;
+            generations.set(origin, Math.max(generations.get(origin) || 0, Math.floor(entry[1])));
+        }
+    }
+    for (const [origin, generation] of generations) {
+        hostCooldownGenerations.set(
+            origin,
+            Math.max(hostCooldownGenerations.get(origin) || 0, generation),
+        );
+    }
+    const clearTime = Number.isFinite(request.notifiedAt) ? request.notifiedAt : Date.now();
+    for (const origin of hosts) hostCooldownClearedAt.set(origin, clearTime);
+    while (hostCooldownClearedAt.size > 200) {
+        const oldest = hostCooldownClearedAt.keys().next().value;
+        if (oldest === undefined) break;
+        hostCooldownClearedAt.delete(oldest);
+    }
+    if (clearedAll) {
+        hostCooldownStartedHosts.clear();
+        hostCooldownClearedAt.set('', clearTime);
+        for (const [origin, entry] of Array.from(hostCooldownCache.entries())) {
+            if (!entry || isFreshEnough(entry.updatedAt)) hostCooldownCache.delete(origin);
+        }
+        for (const [origin, generation] of generations) {
+            hostCooldownClearedHosts.set(origin, generation);
+        }
+    } else {
+        for (const origin of hosts) {
+            hostCooldownStartedHosts.delete(origin);
+            hostCooldownClearedAt.set(origin, clearTime);
+            const entry = hostCooldownCache.get(origin);
+            if (entry && !isFreshEnough(entry.updatedAt)) continue;
+            hostCooldownCache.delete(origin);
+            hostCooldownClearedHosts.set(origin, generations.get(origin) || (hostCooldownGenerations.get(origin) || 0));
+        }
+    }
+    let changed = false;
+    for (const value of imageAnalysisPersistentStates.values()) {
+        if (!value || value.state !== 'failed' || !value.hostCooldownUntil) continue;
+        const origin = value.hostCooldownOrigin || '';
+        const currentGeneration = origin ? (hostCooldownGenerations.get(origin) || 0) : 0;
+        const staleByEpoch = value.hostCooldownEpoch !== hostCooldownSyncEpoch;
+        const staleByGeneration = Number.isFinite(value.hostCooldownGeneration) &&
+            value.hostCooldownGeneration < currentGeneration;
+        const matchesHost = clearedAll || hosts.has(origin);
+        if ((matchesHost || staleByEpoch || staleByGeneration) &&
+            (staleByEpoch || staleByGeneration || isFreshEnough(value.updatedAt))) {
+            value.hostCooldownUntil = 0;
+            value.hostCooldownOrigin = '';
+            value.hostCooldownGeneration = currentGeneration;
+            value.hostCooldownEpoch = hostCooldownSyncEpoch;
+            changed = true;
+        }
+    }
+    if (changed) schedulePersistImageAnalysisStates();
+    // 解除されたホストの未解析要素を、可視範囲の自然契機へ戻す。
+    if (clearedAll || hosts.size > 0) {
+        try {
+            reobserveCooledElementsAfterClear(hosts, clearedAll);
+            if (clearedAll) hideAllHostCooldownNotices();
+            else for (const origin of hosts) hideHostCooldownNotice(origin);
+        } catch (_) { /* 再投入できなくても他へ影響させない */ }
+    }
+    return changed;
+}
+
+/**
+ * 要素が冷却対象の origin に属するか。失敗記録の origin と候補 origin の両方を見る。
+ * @param {Element} element
+ * @param {Set<string>} hosts
+ * @returns {boolean}
+ */
+function elementMatchesClearedHosts(element, hosts) {
+    const retryStates = imageAnalysisRetryStates.get(element);
+    if (retryStates && typeof retryStates.values === 'function') {
+        for (const state of retryStates.values()) {
+            if (state?.hostCooldownOrigin && hosts.has(state.hostCooldownOrigin)) return true;
+        }
+    }
+    const origins = collectElementCandidateOrigins(element);
+    for (const origin of origins) {
+        if (hosts.has(origin)) return true;
+    }
+    return false;
+}
+
+/**
+ * 要素が取り得る候補 origin（表示中 source・アダプター解決結果・動画候補）。
+ * @param {Element} element
+ * @returns {Set<string>}
+ */
+function collectElementCandidateOrigins(element) {
+    const origins = new Set();
+    const add = value => {
+        if (typeof value !== 'string' || !value) return;
+        const origin = getCandidateOriginKey(value);
+        if (origin) origins.add(origin);
+    };
+    add(element?.currentSrc || element?.src || '');
+    // 解決済みキャッシュだけを見る。ここでアダプターを呼ぶと、無関係な要素まで
+    // API 照会などの副作用を起こすため、未解決要素は自然契機に任せる。
+    add(videoSelectedSources.get(element) || '');
+    return origins;
+}
+
+/**
+ * 冷却解除後、未解析要素を可視範囲の observer へ戻す。
+ * 直接 enqueue すると画面外要素が待機列を埋めるため、必ず observer の再登録を使う。
+ * @param {Set<string>} hosts
+ * @param {boolean} clearedAll
+ */
+function reobserveCooledElementsAfterClear(hosts, clearedAll) {
+    if (typeof document === 'undefined' || typeof document.querySelectorAll !== 'function') return 0;
+    let count = 0;
+    const list = document.querySelectorAll('img, video');
+    for (const element of list) {
+        if (!element || element.isConnected === false) continue;
+        if (processedImages.has(element)) continue;
+        if (viewportAnalysisQueue.running?.has?.(element) || viewportAnalysisQueue.pending?.has?.(element)) continue;
+        if (runningVideoAnalyses.has(element) || pendingVideoAnalyses.has(element)) continue;
+        if (!clearedAll && !elementMatchesClearedHosts(element, hosts)) continue;
+        // 解決済みキャッシュを優先し、未選択のポスターだけアダプター判定を使う。
+        // ここへ来る要素は既に解除対象と一致したものに限られる。
+        const isVideo = element.tagName === 'VIDEO' ||
+            videoSelectedSources.has(element) ||
+            (element.tagName === 'IMG' && typeof isVideoLinkedThumbnail === 'function' && isVideoLinkedThumbnail(element));
+        const observer = isVideo ? videoMetadataIntersectionObserver : viewportAnalysisQueue.observer;
+        if (!observer || typeof observer.unobserve !== 'function' || typeof observer.observe !== 'function') continue;
+        try {
+            observer.unobserve(element);
+            observer.observe(element);
+            count += 1;
+        } catch (_) { /* 個別要素の失敗は他へ広げない */ }
+    }
+    return count;
+}
+
+function clearAllImageAnalysisFailures() {
+    hostCooldownSyncEpoch += 1;
+    hostCooldownClearSeq += 1;
+    hostCooldownClearedHosts.clear();
+    imageAnalysisRetryStates = new WeakMap();
+    imageCandidatePermanentFailures = new WeakMap();
+    hostCooldownCache.clear();
+    imageAnalysisPersistentStates.clear();
+    imageAnalysisPersistentFailureCount = 0;
+    try {
+        if (typeof chrome !== 'undefined' && chrome?.runtime?.sendMessage) {
+            chrome.runtime.sendMessage({ action: 'clearHostCooldown' }, () => { void chrome.runtime.lastError; });
+        }
+    } catch (_) { /* 背景への通知失敗は解析を止めない */ }
+    if (typeof processedImages !== 'undefined') {
+        for (const [element, value] of Array.from(processedImages.entries())) {
+            if (value !== null) continue;
+            if (typeof viewportAnalysisQueue !== 'undefined' && viewportAnalysisQueue?.running?.has?.(element)) continue;
+            processedImages.delete(element);
+            if (typeof imageAnalyzedSources !== 'undefined') imageAnalyzedSources.delete(element);
+        }
+    }
+    schedulePersistImageAnalysisStates();
+}
+
 function getImageDiagnosticId(img) {
     if (!imageDiagnosticIds.has(img)) {
         nextImageDiagnosticId += 1;
@@ -789,9 +2736,13 @@ async function checkImageMetadata(img, requestOptions = {}) {
         debugLog({ category: 'message', phase: 'content', errorType: 'unknown', retryable: false });
         return;
     }
+    if (typeof waitForImageAnalysisPersistentStates === 'function') {
+        await waitForImageAnalysisPersistentStates();
+    }
 
     if (isVideoLinkedThumbnail(img)) {
         // 動画リンクのサムネイルは動画URL側を解析し、画像bytesとの二重表示を避ける。
+        videoCandidateSeam.request(img);
         if (processedImages.get(img)?.badge?._mediaType === 'image') removeBadge(img);
         processedImages.delete(img);
         return;
@@ -816,65 +2767,32 @@ async function checkImageMetadata(img, requestOptions = {}) {
         debugLog('[AI Meta Viewer] No src, skipping');
         return;
     }
-    const srcAttributeAtStart = img.getAttribute('src');
-    const srcsetAttributeAtStart = img.getAttribute('srcset');
-    const hasSourceChanged = () => getImageSource() !== src ||
-        img.getAttribute('src') !== srcAttributeAtStart ||
-        img.getAttribute('srcset') !== srcsetAttributeAtStart;
+    const sourceIdentity = getImageSourceIdentity(img);
+    const analysisTargetKey = getImageAnalysisTargetKey(img);
+    const hasSourceChanged = () =>
+        !isSameImageIdentity(sourceIdentity, getImageSourceIdentity(img)) ||
+        getImageAnalysisTargetKey(img) !== analysisTargetKey;
 
-    // ターゲットURLの解決
-    let targetUrl = src;
-    let isLinkedImage = false;
-    // サムネイルが解析の入口になるサイト（booru 系など）はサイズ下限を適用しない。
-    let adapterIgnoresSizeLimits = false;
-    // アニメーション WebP を即打ち切りするサイト（アダプターの宣言）。
-    let adapterSkipsAnimatedWebp = false;
-
-    // アダプターを使ってオリジナル画像を探索（対象ホストでのみ adapters.js が読み込まれる）
-    if (Array.isArray(window.SiteAdapters)) {
-        for (const adapter of SiteAdapters) {
-            if (adapter.match()) {
-                // 原本の解決待ちを先に見る（excluded は「動画」等の確定除外だけ）。
-                // 順序を逆にすると、未確定の投稿がすべて除外扱いになり
-                // Analyzing が出ないまま何も表示されない。
-                if (adapter.isAnalysisPending?.(img) === true) {
-                    // 何も出ないと「壊れている」ように見えるので Analyzing を出す。
-                    // 原本の解決は混雑すると数分かかるので、待っている間は出したままに
-                    // する（要素ごとに上限あり）。解決後の再解析へバッジを引き継ぐ。
-                    ensurePendingAnalyzingBadge(img);
-                    logImageDiagnostic('analysis-skip', img, { reason: 'adapter-pending' });
-                    return;
-                }
-                if (adapter.isAnalysisExcluded?.(img)) {
-                    logImageDiagnostic('analysis-skip', img, { reason: 'site-excluded' });
-                    debugLog('[AI Meta Viewer] Image is excluded by site adapter:', src.substring(0, 80));
-                    return;
-                }
-                if (adapter.ignoreSizeLimits === true) adapterIgnoresSizeLimits = true;
-                if (adapter.skipAnimatedWebp === true) adapterSkipsAnimatedWebp = true;
-                const resolvedUrl = adapter.resolve(img);
-                if (resolvedUrl) {
-                    targetUrl = resolvedUrl;
-                    isLinkedImage = true;
-                    debugLog('[AI Meta Viewer] Adapter resolved URL:', {
-                        originalSrc: src.substring(0, 80),
-                        resolvedUrl: Array.isArray(resolvedUrl) ? resolvedUrl.map(u => u.substring(0, 80)) : resolvedUrl.substring(0, 80)
-                    });
-                    break; // 最初に見つかったものを採用
-                }
-            }
+    // ターゲットURLの解決（アダプター → 汎用の親リンク → 未解決サムネイル除外）
+    const resolution = resolveImageAnalysisTarget(img, src, debugAllDetections);
+    if (resolution.skip) {
+        logImageDiagnostic('analysis-skip', img, { reason: resolution.skipReason || 'site-excluded' });
+        if (resolution.skipReason === 'adapter-pending') {
+            debugLog('[AI Meta Viewer] Adapter result is still pending:', src.substring(0, 80));
+        } else if (resolution.skipReason === 'thumbnail-unresolved') {
+            debugLog('[AI Meta Viewer] Unresolved thumbnail skipped instead of analyzing preview bytes:', {
+                src: src.substring(0, 80)
+            });
+        } else {
+            debugLog('[AI Meta Viewer] Image is excluded by site adapter:', src.substring(0, 80));
         }
+        return;
     }
-
-    // 汎用アダプター（全サイト共通）は常駐側のフォールバックとして維持する。
-    if (!isLinkedImage) {
-        const parentLink = img.closest('a');
-        const href = parentLink?.href;
-        if (href && /\.(png|jpg|jpeg|webp|avif|gif)$/i.test(href.split('?')[0])) {
-            targetUrl = href;
-            isLinkedImage = true;
-        }
-    }
+    const targetUrl = resolution.targetUrl;
+    const isLinkedImage = resolution.isLinkedImage;
+    const adapterIgnoresSizeLimits = resolution.adapterIgnoresSizeLimits;
+    const adapterSkipsAnimatedWebp = resolution.adapterSkipsAnimatedWebp;
+    const adapterStopsOnConfirmedEmpty = resolution.adapterStopsOnConfirmedEmpty;
 
     if (!isLinkedImage) {
         debugLog('[AI Meta Viewer] No adapter resolved URL for:', src.substring(0, 80));
@@ -937,10 +2855,38 @@ async function checkImageMetadata(img, requestOptions = {}) {
         return;
     }
 
+    // 候補キャッシュがあれば、失敗抑制中でもキャッシュ結果を表示するため precheck を迂回する。
+    const hasCachedCandidate = hasCachedImageTargetResult(targetUrl, debugAllDetections);
+    const precheck = shouldRunImageAnalysisPrecheck(hasCachedCandidate, debugAllDetections)
+        ? getImageAnalysisPrecheck(img, sourceIdentity, debugAllDetections, analysisTargetKey)
+        : { skip: false, reason: '', wasResolvedBefore: false };
+    if (precheck.skip) {
+        if (precheck.reason === 'persisted-empty') {
+            // 同じタブで content script が入れ替わっても、確定済みの結果は再解析しない。
+            processedImages.set(img, null);
+            imageAnalyzedSources.set(img, sourceIdentity);
+            logImageDiagnostic('analysis-skip', img, { reason: 'persisted-empty' });
+            debugLog('[AI Meta Viewer] Skipping re-analysis for persisted empty image:', { reason: 'persisted-empty' });
+        } else {
+            const reason = precheck.reason || 'retry-suppressed';
+            logImageDiagnostic('analysis-skip', img, { reason });
+            debugLog('[AI Meta Viewer] Retry suppressed for failed image:', { reason });
+        }
+        return;
+    }
+    const wasResolvedBefore = precheck.wasResolvedBefore;
+    // debug の強制取得はサイズ・キャッシュと同じく入口ゲートも迂回する（background の冷却は維持）。
+    if (!hasUsableHostCooldownCandidate(targetUrl, debugAllDetections, Date.now())) {
+        logImageDiagnostic('analysis-skip', img, { reason: 'host-cooldown' });
+        debugLog('[AI Meta Viewer] Host cooldown still active; skipping analysis:', { reason: 'host-cooldown' });
+        return;
+    }
+
     // 処理済みフラグを立てる（重複チェック防止）
     // 注意: 処理中であることを示すマーカーを設定
-    // 実際のバッジデータは addBadgeToImage() で設定される
-    imageAnalyzedSources.delete(img);
+    // 実際のバッジデータは addBadgeToImage() で設定される。
+    // 解析中の等価な srcset 属性変更でも同一性を保てるよう記録は残す。
+    imageAnalyzedSources.set(img, sourceIdentity);
     processedImages.set(img, null);
     const runId = beginImageAnalysisRun(img);
     logImageDiagnostic('analysis-start', img, { runId, processed: true });
@@ -958,7 +2904,8 @@ async function checkImageMetadata(img, requestOptions = {}) {
         (target, state) => imageAnalyzingBadgeStates.set(target, state),
     );
     const scheduleAnalyzingBadge = () => {
-        if (analyzingBadgeState.badge || analyzingBadgeState.timer !== null || !shouldShowBadge || !settings.showAnalyzingBadge) return;
+        // 以前に解析済みの画像は、背景キャッシュからの復元中に Analyzing を出さない。
+        if (analyzingBadgeState.badge || analyzingBadgeState.timer !== null || !shouldShowBadge || !settings.showAnalyzingBadge || wasResolvedBefore) return;
         imageAnalyzingBadgeStates.set(img, analyzingBadgeState);
         analyzingBadgeState.timer = setTimeout(() => {
             analyzingBadgeState.timer = null;
@@ -972,6 +2919,9 @@ async function checkImageMetadata(img, requestOptions = {}) {
     let metadata = null;
     let successUrl = null;
     let failureResponse = null;
+    let failureTransient = false;
+    let sawConfirmedEmpty = false;
+    const candidateFailureResponses = [];
     // Level 2（強制フル取得）の応答か。バッジの色分けに使う。
     let fullFetchResult = false;
     // バッジ化は応答そのものを共通ヘルパーへ渡す。
@@ -982,6 +2932,7 @@ async function checkImageMetadata(img, requestOptions = {}) {
     try {
         // targetUrl が配列の場合（Pixivのサムネイルなど）、順次試行
         const urlsToTry = Array.isArray(targetUrl) ? targetUrl : [targetUrl];
+        const cooledCandidateOrigins = new Set();
 
         for (const [candidateIndex, url] of urlsToTry.entries()) {
             // 画面外へ出て取り消された場合は残りの候補を試行しない
@@ -991,8 +2942,9 @@ async function checkImageMetadata(img, requestOptions = {}) {
                 failureResponse = { success: false, diagnostics: { category: 'cancelled', phase: 'content' } };
                 break;
             }
+            const candidateOrigin = getCandidateOriginKey(url);
 
-            // キャッシュチェック
+            // キャッシュチェック（冷却中・恒久失敗履歴より優先して表示する）
             if (!debugAllDetections && contentMetadataCache.has(url)) {
                 const cachedMetadata = contentMetadataCache.get(url);
                 logImageDiagnostic('cache-hit', img, {
@@ -1009,6 +2961,29 @@ async function checkImageMetadata(img, requestOptions = {}) {
                     successUrl = url;
                     analysisOutcome = 'resolved';
                     break;
+                }
+                if (!debugAllDetections && shouldStopCachedCandidateSearch(cachedMetadata, adapterStopsOnConfirmedEmpty)) {
+                    analysisOutcome = 'confirmed-empty';
+                    sawConfirmedEmpty = true;
+                    break;
+                }
+                continue;
+            }
+            const candidateKey = getCandidateFailureKey(url);
+            if (isImageCandidatePermanentlyFailed(img, candidateKey)) continue;
+            if (isCooledCandidateUrl(url, cooledCandidateOrigins)) continue;
+            const cooledDecision = debugAllDetections
+                ? { skip: false, origin: candidateOrigin, failure: null }
+                : getCooledCandidateDecision(url, cooledCandidateOrigins, Date.now());
+            if (cooledDecision.skip) {
+                if (cooledDecision.failure) {
+                    failureResponse = cooledDecision.failure;
+                    candidateFailureResponses.push(cooledDecision.failure);
+                    logImageDiagnostic('analysis-skip', img, {
+                        reason: 'host-cooldown',
+                        candidateIndex,
+                        urlId: getSafeUrlId(url),
+                    });
                 }
                 continue;
             }
@@ -1104,23 +3079,48 @@ async function checkImageMetadata(img, requestOptions = {}) {
                 }
                 if (responseState === 'confirmed-empty') {
                     // 完了確認済みの空結果だけを候補の empty として扱う。
-                    if (!debugAllDetections) contentMetadataCache.set(url, {});
+                    const stopCandidateSearch = shouldStopCandidateSearchAfterResponse(
+                        responseState, response, adapterStopsOnConfirmedEmpty);
+                    if (!debugAllDetections) {
+                        const emptyEntry = {};
+                        Object.defineProperty(emptyEntry, 'stopCandidateSearch', {
+                            value: stopCandidateSearch,
+                            enumerable: false,
+                            configurable: false,
+                        });
+                        contentMetadataCache.set(url, emptyEntry);
+                    }
                     analysisOutcome = 'confirmed-empty';
+                    sawConfirmedEmpty = true;
+                    if (stopCandidateSearch) break;
                     continue;
                 }
 
                 // unresolved/failure は empty へ降格させず、候補が残る場合だけ次を試行する。
-                failureResponse = response && typeof response === 'object'
+                failureTransient = response?.transient === true;
+                const candidateFailure = response && typeof response === 'object'
                     ? { ...response, success: false, analysisState: responseState }
                     : {
                         success: false,
                         analysisState: responseState,
                         diagnostics: { category: 'response-contract', phase: 'content' }
                     };
+                failureResponse = candidateFailure;
+                candidateFailureResponses.push(candidateFailure);
+                const candidateOptions = getImageAnalysisFailureOptions(candidateFailure, Date.now());
+                if (candidateOptions.permanent === true && !candidateOptions.skipRecording) {
+                    markImageCandidatePermanentlyFailed(img, candidateKey);
+                }
+                // 冷却中ホストの候補は飛ばすが、別ホストの候補は試す。
+                if (response && (response.hostCooldown === true || response.deferred === true)) {
+                    // 他候補が確定しても冷却を記憶する（同ホストの新規画像を入口で止める）。
+                    noteCandidateHostCooldown(candidateOptions, cooledCandidateOrigins, candidateOrigin, Date.now());
+                }
             } catch (e) {
                 if (isCurrentImageAnalysisRun(img, runId)) activeImageRequests.delete(img);
                 const isTransientMessageFailure = isTransientExtensionContextError(e);
-                failureResponse = {
+                failureTransient = isTransientMessageFailure;
+                const candidateFailure = {
                     success: false,
                     transient: isTransientMessageFailure,
                     diagnostics: {
@@ -1130,6 +3130,8 @@ async function checkImageMetadata(img, requestOptions = {}) {
                         ...(isTransientMessageFailure ? { retryable: true } : {})
                     }
                 };
+                failureResponse = candidateFailure;
+                candidateFailureResponses.push(candidateFailure);
                 // 拡張機能切断時は候補URLを続けて試行せず、失敗として終了する。
                 if (isTransientMessageFailure) break;
             }
@@ -1161,16 +3163,19 @@ async function checkImageMetadata(img, requestOptions = {}) {
             return;
         }
 
-        if (analysisOutcome !== 'resolved' && failureResponse) {
-            analysisOutcome = 'failure';
-            if (failureResponse.transient !== true) {
+        const resolvedOutcome = resolveImageAnalysisOutcome({
+            analysisOutcome,
+            failureResponse,
+            sawConfirmedEmpty,
+            candidateFailureResponses,
+        });
+        analysisOutcome = resolvedOutcome.outcome;
+        failureResponse = resolvedOutcome.failureResponse;
+        if (analysisOutcome === 'failure') {
+            if (failureResponse && failureResponse.transient !== true) {
                 logContentAnalysisFailure(failureResponse);
             }
             return;
-        }
-
-        if (analysisOutcome !== 'resolved' && analysisOutcome !== 'confirmed-empty') {
-            analysisOutcome = 'confirmed-empty';
         }
 
         // 取り消し後に到着した応答を結果として確定させない。
@@ -1255,10 +3260,33 @@ async function checkImageMetadata(img, requestOptions = {}) {
         if (imageAnalysisRunIds.get(img) === runId) {
             if (analysisOutcome !== 'resolved' && analysisOutcome !== 'confirmed-empty') {
                 // failure/unresolved/cancel は成功 marker を残さず再試行可能にする。
+                // failure は再試行抑制の状態を記録し、画面の出入りだけで
+                // 無制限に再試行されないようにする。
                 processedImages.delete(img);
                 imageAnalyzedSources.delete(img);
-            } else if (processedImages.has(img)) {
-                imageAnalyzedSources.set(img, src);
+                if (analysisOutcome === 'failure') {
+                    const failureOptions = aggregateImageCandidateFailureOptions(
+                        candidateFailureResponses.length > 0 ? candidateFailureResponses : [failureResponse],
+                        Date.now(),
+                    );
+                    if (failureTransient) {
+                        failureOptions.transient = true;
+                        failureOptions.permanent = false;
+                        failureOptions.hostCooldownUntil = 0;
+                    }
+                    failureOptions.targetKey = analysisTargetKey;
+                    if (failureOptions.skipRecording !== true) {
+                        recordImageAnalysisFailure(img, sourceIdentity, Date.now(), failureOptions);
+                    }
+                }
+            } else {
+                const finalIdentity = getImageSourceIdentity(img);
+                clearImageAnalysisFailure(img, finalIdentity, analysisTargetKey);
+                clearImageCandidateFailures(img);
+                recordImageAnalysisSuccess(finalIdentity, analysisOutcome, analysisTargetKey);
+                if (processedImages.has(img)) {
+                    imageAnalyzedSources.set(img, finalIdentity);
+                }
             }
             clearActiveAnalysis(img);
         }
@@ -1347,11 +3375,13 @@ let spaUrlTracker = null;
  * @param {string|undefined} recordedSource - imageAnalyzedSources の値
  * @returns {boolean}
  */
-function isProcessedElementConsistentAfterUrlChange(element, data, recordedSource) {
+function isProcessedElementConsistentAfterUrlChange(element, data, recordedSource, knownCurrentSource) {
     if (!element || element.isConnected !== true) return false;
     if (element.tagName === 'IMG') {
-        const currentSource = getCurrentImageSource(element);
-        if (recordedSource) return recordedSource === currentSource;
+        const currentSource = knownCurrentSource !== undefined
+            ? knownCurrentSource
+            : getImageSourceIdentity(element);
+        if (recordedSource) return isSameImageIdentity(recordedSource, currentSource);
         const selectedVideoSource = typeof videoSelectedSources !== 'undefined'
             ? videoSelectedSources.get(element)
             : undefined;
@@ -1390,8 +3420,8 @@ function pruneProcessedImagesAfterUrlChange() {
     for (const element of Array.from(processedImages.keys())) {
         const data = processedImages.get(element);
         const recordedSource = imageAnalyzedSources.get(element);
-        const currentSource = element && element.tagName === 'IMG' ? getCurrentImageSource(element) : undefined;
-        const consistent = isProcessedElementConsistentAfterUrlChange(element, data, recordedSource);
+        const currentSource = element && element.tagName === 'IMG' ? getImageSourceIdentity(element) : undefined;
+        const consistent = isProcessedElementConsistentAfterUrlChange(element, data, recordedSource, currentSource);
         if (consistent) {
             kept += 1;
             continue;
@@ -1405,10 +3435,11 @@ function pruneProcessedImagesAfterUrlChange() {
         removeBadge(element);
         processedImages.delete(element);
         imageAnalyzedSources.delete(element);
+        clearImageCandidateFailures(element);
         logImageDiagnostic('stale-result', element, {
             reason: 'url-change',
             processed: false,
-            sameSrc: Boolean(recordedSource) && recordedSource === currentSource,
+            sameSrc: Boolean(recordedSource) && isSameImageIdentity(recordedSource, currentSource),
         });
         dropped += 1;
     }
@@ -1460,6 +3491,7 @@ function handleSpaUrlChange(currentUrl, previousUrl) {
         document.querySelectorAll('img').forEach((img) => {
             // 解析済みのまま残した要素は監視へ戻さない（再解析の機会を作らない）。
             if (processedImages.has(img)) return;
+            if (typeof isImageAnalysisRetrySuppressed === 'function' && isImageAnalysisRetrySuppressed(img)) return;
             viewportAnalysisQueue.observer?.observe(img);
         });
     }
@@ -1520,6 +3552,9 @@ function startQueueLifecycleWatch() {
     document.addEventListener('visibilitychange', () => {
         if (document.visibilityState !== 'visible') return;
         runLifecycleHealthCheck('visible');
+    });
+    window.addEventListener('pagehide', () => {
+        flushImageAnalysisPersistentStates();
     });
 }
 
@@ -1907,7 +3942,12 @@ const viewportAnalysisQueue = {
         if (this.pacingTimer !== null) return;
         const interval = siteRequestIntervalMs();
         while (this.running.size < MAX_INFLIGHT_VIEWPORT_ANALYSES && this.pending.size > 0) {
-            if (interval > 0) {
+            const candidate = this.selectNext();
+            if (!candidate) return;
+            // 取得へ進まないと分かっている要素は開始間隔を消費させない。
+            const willSkip = interval > 0 && typeof willSkipImageAnalysisBeforeFetch === 'function'
+                && willSkipImageAnalysisBeforeFetch(candidate.img);
+            if (interval > 0 && !willSkip) {
                 const wait = this.lastStartAt + interval - Date.now();
                 if (wait > 0) {
                     this.pacingTimer = setTimeout(() => {
@@ -1930,6 +3970,17 @@ const viewportAnalysisQueue = {
      * @returns {{img: HTMLImageElement, entry: Object}|null}
      */
     takeNext() {
+        const best = this.selectNext();
+        if (!best) return null;
+        this.pending.delete(best.img);
+        return best;
+    },
+
+    /**
+     * 次に開始する待機エントリを、待機列から取り出さずに選ぶ。
+     * @returns {{img: HTMLImageElement, entry: Object}|null}
+     */
+    selectNext() {
         let bestImg = null;
         let bestEntry = null;
         for (const [img, entry] of this.pending.entries()) {
@@ -1951,7 +4002,6 @@ const viewportAnalysisQueue = {
             }
         }
         if (!bestImg) return null;
-        this.pending.delete(bestImg);
         return { img: bestImg, entry: bestEntry };
     },
 
@@ -1980,9 +4030,16 @@ const viewportAnalysisQueue = {
             src: (img.currentSrc || img.src || '').substring(0, 80),
             reason,
         });
+        const identityForFailure = imageAnalyzedSources.get(img) ||
+            (typeof getImageSourceIdentity === 'function' ? getImageSourceIdentity(img) : '');
         processedImages.delete(img);
         imageAnalyzedSources.delete(img);
         clearImageAnalyzingBadge(img);
+        if (reason !== 'dom-removed' && typeof recordImageAnalysisFailure === 'function') {
+            recordImageAnalysisFailure(img, identityForFailure, Date.now(), {
+                targetKey: typeof getImageAnalysisTargetKey === 'function' ? getImageAnalysisTargetKey(img) : '',
+            });
+        }
         // 背景側の取得も打ち切る（枠と回線を解放する）。
         cancelActiveAnalysis(img, reason === 'stalled' ? 'stalled' : reason);
         // 解析中に届いた「終わったらもう一度」要求は、ここで実行する
@@ -2037,6 +4094,7 @@ const viewportAnalysisQueue = {
         if (this.observer && document.querySelectorAll) {
             document.querySelectorAll('img').forEach(img => {
                 if (processedImages.has(img) || this.running.has(img) || this.pending.has(img)) return;
+                if (typeof isImageAnalysisRetrySuppressed === 'function' && isImageAnalysisRetrySuppressed(img)) return;
                 try {
                     this.observer.unobserve(img);
                     this.observer.observe(img);
@@ -2180,6 +4238,7 @@ function cleanupRemovedImage(img) {
     removeBadge(img);
     processedImages.delete(img);
     imageAnalyzedSources.delete(img);
+    clearImageCandidateFailures(img);
     cleanupVideoElement(img);
 }
 
@@ -2196,6 +4255,11 @@ function reanalyzeElement(element) {
     const run = () => {
         try {
             clearImageAnalyzingBadge(element);
+            if (typeof clearImageAnalysisStateForElement === 'function') {
+                clearImageAnalysisStateForElement(element);
+            } else if (typeof clearImageAnalysisFailure === 'function') {
+                clearImageAnalysisFailure(element, getImageSourceIdentity(element));
+            }
             processedImages.delete(element);
             imageAnalyzedSources.delete(element);
             viewportAnalysisQueue.enqueue(element);
@@ -2252,7 +4316,7 @@ function getVideoLinkedAnchor(img) {
  * @returns {string[]}
  */
 function getAdapterVideoCandidates(element) {
-    if (!element || !Array.isArray(window.SiteAdapters)) return [];
+    if (!element || typeof window === 'undefined' || !Array.isArray(window.SiteAdapters)) return [];
     for (const adapter of window.SiteAdapters) {
         if (!adapter || typeof adapter.match !== 'function') continue;
         try {
@@ -2303,7 +4367,13 @@ function getVideoMetadataSource(element) {
     }
     let value = '';
     if (element.tagName === 'VIDEO') {
-        value = element.currentSrc || element.src || element.querySelector('source[src]')?.src || '';
+        // <source src> は属性値（相対 URL のことがある）を優先し、無ければ
+        // 解決済みの IDL プロパティへ落とす。後段で document.baseURI で解決する。
+        const sourceElement = element.querySelector('source[src]');
+        const sourceValue = sourceElement
+            ? (sourceElement.getAttribute?.('src') || sourceElement.src || '')
+            : '';
+        value = element.currentSrc || element.src || sourceValue || '';
     } else if (element.tagName === 'IMG') {
         value = getVideoLinkedAnchor(element)?.href || '';
     }
@@ -2350,7 +4420,8 @@ const VIDEO_OBSERVATION_RETRY_DELAY_MS = 1000;
 function hasVideoCandidate() {
     if (!document.querySelector) return false;
     if (document.querySelector('video')) return true;
-    return Array.from(document.querySelectorAll('a[href] img')).some(img => isVideoLinkedThumbnail(img));
+    // アンカー外の動画ポスターもアダプターが動画候補を返すなら対象にする。
+    return Array.from(document.querySelectorAll('img')).some(img => isVideoLinkedThumbnail(img));
 }
 
 /**
@@ -2437,6 +4508,40 @@ function startLazyVideoObservation() {
 }
 
 /**
+ * currentSrc が別画像へ変わった解析済み画像を後始末する。
+ * srcset 候補の切り替わりは同じ画像として扱い、状態を落とさない。
+ * @param {HTMLImageElement} img
+ * @returns {boolean}
+ */
+function invalidateChangedImageSource(img) {
+    const analyzedSource = imageAnalyzedSources.get(img);
+    if (analyzedSource === undefined) return false;
+    const currentIdentity = getImageSourceIdentity(img);
+    if (isSameImageIdentity(analyzedSource, currentIdentity)) return false;
+
+    imageAnalyzedSources.delete(img);
+    clearImageAnalyzingBadge(img);
+    clearImageCandidateFailures(img);
+    removeBadge(img);
+    processedImages.delete(img);
+
+    const running = viewportAnalysisQueue.running.has(img);
+    if (running) imageSourceRechecks.add(img);
+    const activeObserver = viewportAnalysisQueue.observer;
+    activeObserver?.unobserve(img);
+    if (!running && img.isConnected) activeObserver?.observe(img);
+
+    logImageDiagnostic('source-selection-change', img, {
+        reason: 'source-selection',
+        sameSrc: false,
+        processed: processedImages.has(img),
+        activeRequest: activeImageRequests.has(img),
+        running,
+    });
+    return true;
+}
+
+/**
  * 画像監視を開始
  */
 function observeImages() {
@@ -2460,32 +4565,6 @@ function observeImages() {
     });
     viewportAnalysisQueue.observer = intersectionObserver;
 
-    const invalidateChangedImageSource = (img) => {
-        const analyzedSource = imageAnalyzedSources.get(img);
-        const currentSource = getCurrentImageSource(img);
-        if (analyzedSource === undefined || analyzedSource === currentSource) return false;
-
-        imageAnalyzedSources.delete(img);
-        clearImageAnalyzingBadge(img);
-        removeBadge(img);
-        processedImages.delete(img);
-
-        const running = viewportAnalysisQueue.running.has(img);
-        if (running) imageSourceRechecks.add(img);
-        const activeObserver = viewportAnalysisQueue.observer;
-        activeObserver?.unobserve(img);
-        if (!running && img.isConnected) activeObserver?.observe(img);
-
-        logImageDiagnostic('source-selection-change', img, {
-            reason: 'source-selection',
-            sameSrc: false,
-            processed: processedImages.has(img),
-            activeRequest: activeImageRequests.has(img),
-            running,
-        });
-        return true;
-    };
-
     // currentSrc は src/srcset 属性が変わらなくても、viewportやDPRに応じて
     // 別候補へ切り替わる。load/errorとviewport変更で解析済み画像を照合する。
     const handleImageResourceChange = (event) => {
@@ -2497,6 +4576,7 @@ function observeImages() {
             viewportAnalysisQueue.pending.has(img) || img.naturalWidth <= 0 || img.naturalHeight <= 0) {
             return;
         }
+        if (typeof isImageAnalysisRetrySuppressed === 'function' && isImageAnalysisRetrySuppressed(img)) return;
         // A prior viewport check may have skipped an image before its intrinsic
         // dimensions were available. Re-observe it once on load so the now-known
         // dimensions receive a fresh size judgment.
@@ -2584,15 +4664,18 @@ function observeImages() {
                 if (target.tagName === 'IMG') {
                     if (['src', 'srcset'].includes(mutation.attributeName)) {
                         const sameSrc = mutation.oldValue === target.getAttribute(mutation.attributeName);
+                        const recordedIdentity = imageAnalyzedSources.get(target);
+                        const sameImage = isSameImageAfterSourceAttributeMutation(target, sameSrc, recordedIdentity);
                         logImageDiagnostic('src-mutation', target, {
                             reason: 'src-change',
-                            sameSrc,
+                            sameSrc: sameImage,
                             processed: processedImages.has(target),
                             activeRequest: activeImageRequests.has(target),
                             running: viewportAnalysisQueue.running.has(target),
                         });
-                        if (!sameSrc) {
+                        if (!sameImage) {
                             imageAnalyzedSources.delete(target);
+                            clearImageCandidateFailures(target);
                             clearImageAnalyzingBadge(target);
                             const currentBadge = processedImages.get(target)?.badge;
                             const linkedVideoSource = getVideoMetadataSource(target);
@@ -2613,6 +4696,20 @@ function observeImages() {
                         if (data && data.updatePosition) {
                             data.updatePosition();
                         }
+                    }
+                } else if (target.tagName === 'SOURCE') {
+                    if (processSourceElementAttributeMutation(target, mutation.attributeName)) {
+                        pendingNodes.add(target);
+                    }
+                }
+            }
+            if (mutation.type === 'childList') {
+                const target = mutation.target;
+                if (target && target.tagName === 'PICTURE' && typeof target.querySelector === 'function') {
+                    const img = target.querySelector('img');
+                    if (img) {
+                        const changed = invalidateChangedImageSource(img);
+                        if (changed) pendingNodes.add(img);
                     }
                 }
             }
@@ -2651,12 +4748,15 @@ function observeImages() {
         }
 
         const observer = new MutationObserver(observerCallback);
+        // 親リンクの href 差し替えは監視対象に含めない（ページ全体のリンク属性を
+        // 監視するコストに見合わないため）。リンク先の変化は src 変更や
+        // 再スキャンの自然契機で拾う。
         observer.observe(document.body, {
             childList: true,
             subtree: true,
             attributes: true,
             attributeOldValue: true,
-            attributeFilter: ['src', 'srcset', 'style', 'class', 'width', 'height', 'transform']
+            attributeFilter: ['src', 'srcset', 'media', 'sizes', 'type', 'style', 'class', 'width', 'height', 'transform']
         });
 
         // 初期ロード時の処理
@@ -2697,9 +4797,20 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
         return false;
     }
 
+    if (request.action === 'hostCooldownCleared') {
+        handleHostCooldownClearedNotification(request);
+        return false;
+    }
+
+    if (request.action === 'hostCooldownStarted') {
+        handleHostCooldownStartedNotification(request);
+        return false;
+    }
+
     if (request.action === 'triggerScan') {
         // 拡張機能アイコンクリック時のスキャン実行
         debugLog('[AI Meta Viewer] Trigger scan requested');
+        clearAllImageAnalysisFailures();
         observeImages();
         startLazyVideoObservation();
         observeSiteSpecificElements();
@@ -2728,6 +4839,7 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
         // contentMetadataCache をクリア
         const metadataCacheSize = contentMetadataCache.size;
         contentMetadataCache.clear();
+        clearAllImageAnalysisFailures();
 
         // processedImages をクリア (badge_controller.js で定義されている場合)
         let processedImagesSize = 0;

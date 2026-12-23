@@ -626,7 +626,7 @@ test('the adapter asks the extension to stop at animated WebP', () => {
     assert.equal(adapter.skipAnimatedWebp, true, 'the site opts into the early stop');
 
     // content script がメッセージに載せ、background が解析へ引き継ぐ。
-    assert.match(contentSource, /if \(adapter\.skipAnimatedWebp === true\) adapterSkipsAnimatedWebp = true;/);
+    assert.match(contentSource, /if \(adapter\.skipAnimatedWebp === true\) result\.adapterSkipsAnimatedWebp = true;/);
     assert.match(contentSource, /\.\.\.\(adapterSkipsAnimatedWebp \? \{ skipAnimatedWebp: true \} : \{\}\),/);
     assert.match(backgroundSource, /skipAnimatedWebp: request\.skipAnimatedWebp === true,/);
     assert.match(backgroundSource, /const skipAnimatedWebp = requestContext\?\.skipAnimatedWebp === true;/);

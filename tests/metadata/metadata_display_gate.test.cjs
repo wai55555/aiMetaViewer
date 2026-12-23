@@ -599,9 +599,9 @@ test('every cache write states the animation state and the gate has one call sit
     for (const call of calls) {
         assert.match(call, /animatedWebp/, `the animation state is written: ${call.slice(0, 70)}`);
     }
-    // 下位ヘルパは定義 1 箇所と、判定の入口 1 箇所からのみ使う。
+    // 下位ヘルパは定義 1 箇所と、判定の入口（通常解析・冷却前キャッシュ）からのみ使う。
     assert.equal((source.match(/resolveAnimatedWebpCacheUse\(/g) || []).length, 2);
-    assert.equal((source.match(/resolveImageCacheRead\(/g) || []).length, 2);
+    assert.equal((source.match(/resolveImageCacheRead\(/g) || []).length, 3);
 });
 
 test('a probe candidate is downgraded when the forced scan finds nothing', async () => {
@@ -686,4 +686,16 @@ test('a free-text EXIF comment alone stays hidden', () => {
     });
     assert.deepEqual(Object.keys(gated.metadata), []);
     assert.equal(gated.analysisState, 'confirmed-empty');
+});
+
+test('display gate marks downgraded results so candidate search continues', () => {
+    const gate = loadBackgroundGate();
+    const gated = gate.applyMetadataDisplayGate({
+        success: true,
+        analysisState: 'resolved',
+        parserState: 'resolved',
+        metadata: { Software: 'some editor' },
+    });
+    assert.equal(gated.analysisState, 'confirmed-empty');
+    assert.equal(gated.displaySuppressed, true, 'the production gate emits the suppression marker');
 });

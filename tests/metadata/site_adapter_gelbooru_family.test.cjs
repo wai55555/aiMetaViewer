@@ -78,6 +78,11 @@ test('a listing thumbnail resolves to the original on the same image host', () =
     const adapter = findAdapter('gelbooru.com');
     assert.ok(adapter, 'a Gelbooru-family adapter must match');
     assert.equal(adapter.ignoreSizeLimits, true, 'listing thumbnails are below the size limit');
+    assert.equal(adapter.continueOnConfirmedEmpty, false, 'stops at the first existing candidate');
+    assert.equal(adapter.isThumbnailUrl(`https://img4.gelbooru.com/thumbnails/ec/ea/thumbnail_${MD5}.jpg`), true);
+    assert.equal(adapter.isThumbnailUrl(`https://img4.gelbooru.com/images/ec/ea/${MD5}.jpg`), false);
+    assert.equal(adapter.isThumbnailUrl(`https://img4.gelbooru.com/thumbnails/${MD5}.jpg`), true);
+    assert.equal(adapter.isThumbnailUrl(`https://example.test/thumbnails/ec/ea/thumbnail_${MD5}.jpg`), false);
 
     const candidates = adapter.resolve(imageStub(
         `https://img4.gelbooru.com/thumbnails/ec/ea/thumbnail_${MD5}.jpg`
@@ -90,6 +95,58 @@ test('a listing thumbnail resolves to the original on the same image host', () =
         `https://img4.gelbooru.com/images/ec/ea/${MD5}.webp`,
         `https://img4.gelbooru.com/images/ec/ea/${MD5}.gif`,
     ]);
+});
+
+test('video posts resolve from list posters and video elements', () => {
+    const adapter = findAdapter('gelbooru.com');
+    assert.ok(adapter);
+    assert.equal(typeof adapter.videoCandidates, 'function');
+    assert.equal(typeof adapter.videoOriginal, 'function');
+    const posterSrc = `https://img4.gelbooru.com/thumbnails/08/8d/thumbnail_${MD5}.jpg`;
+    const poster = {
+        tagName: 'IMG',
+        currentSrc: posterSrc,
+        src: posterSrc,
+        title: `1girl animated video sound score:1 rating:general`,
+        getAttribute: name => (name === 'title' ? poster.title : null),
+        closest: () => null,
+        querySelectorAll: () => [],
+    };
+    assert.deepEqual([...adapter.videoCandidates(poster)], [
+        `https://img4.gelbooru.com/images/08/8d/${MD5}.mp4`,
+        `https://img4.gelbooru.com/images/08/8d/${MD5}.webm`,
+    ]);
+    assert.equal(adapter.videoOriginal(poster), `https://img4.gelbooru.com/images/08/8d/${MD5}.mp4`);
+    assert.equal(adapter.resolve(poster), null, 'video posters stay out of the image path');
+
+    const imagePoster = {
+        tagName: 'IMG',
+        currentSrc: posterSrc,
+        src: posterSrc,
+        title: '1girl animated score:1 rating:general',
+        getAttribute: name => (name === 'title' ? imagePoster.title : null),
+        closest: () => null,
+        querySelectorAll: () => [],
+    };
+    assert.deepEqual([...adapter.videoCandidates(imagePoster)], []);
+    assert.ok(Array.isArray(adapter.resolve(imagePoster)), 'animated image posts still resolve as images');
+
+    const sourceStub = src => ({ getAttribute: name => (name === 'src' ? src : null), src });
+    const video = {
+        tagName: 'VIDEO',
+        currentSrc: '',
+        src: '',
+        getAttribute: () => null,
+        querySelectorAll: selector => (selector === 'source[src]'
+            ? [sourceStub(`https://img4.gelbooru.com/images/08/8d/${MD5}.mp4`),
+                sourceStub(`https://img4.gelbooru.com/images/08/8d/${MD5}.webm`)]
+            : []),
+    };
+    assert.deepEqual([...adapter.videoCandidates(video)], [
+        `https://img4.gelbooru.com/images/08/8d/${MD5}.mp4`,
+        `https://img4.gelbooru.com/images/08/8d/${MD5}.webm`,
+    ]);
+    assert.equal(adapter.videoOriginal(video), `https://img4.gelbooru.com/images/08/8d/${MD5}.mp4`);
 });
 
 test('the sample path keeps the single-level directory of Safebooru', () => {
@@ -116,8 +173,8 @@ test('Danbooru proper and its mirror reuse the Danbooru-family resolver', () => 
         assert.ok(adapter, `${host} must be handled`);
         const candidates = adapter.resolve(imageStub(`https://cdn.donmai.us/180x180/44/40/${MD5}.jpg`));
         assert.deepEqual([...candidates], [
-            `https://cdn.donmai.us/original/44/40/${MD5}.png`,
             `https://cdn.donmai.us/original/44/40/${MD5}.jpg`,
+            `https://cdn.donmai.us/original/44/40/${MD5}.png`,
             `https://cdn.donmai.us/original/44/40/${MD5}.webp`,
         ]);
     }

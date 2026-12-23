@@ -3537,6 +3537,40 @@ function showNotification(message, type = 'success') {
 }
 
 /**
+ * ホスト冷却の残り時間を画面に表示する。
+ * @param {string} host
+ * @param {number} retryAfterMs
+ */
+function showHostCooldownNotice(host, retryAfterMs) {
+    if (!host || !(retryAfterMs > 0) || typeof document === 'undefined' || !document.body) return;
+    const id = 'ai-meta-host-cooldown-notice';
+    let notice = document.getElementById(id);
+    if (!notice) {
+        notice = document.createElement('div');
+        notice.id = id;
+        notice.className = 'ai-meta-host-cooldown-notice';
+        notice.style.cssText = 'position:fixed;right:16px;bottom:16px;z-index:2147483646;padding:8px 12px;border-radius:6px;background:#7a3e00;color:#fff;font-size:12px;box-shadow:0 2px 8px rgba(0,0,0,.35);';
+        document.body.appendChild(notice);
+    }
+    notice.dataset.host = host;
+    const seconds = Math.max(1, Math.ceil(retryAfterMs / 1000));
+    notice.textContent = `AI Meta Viewer: ${host} is temporarily rate limited (retry in ${seconds}s)`;
+    if (notice._aiMetaViewerTimer) clearTimeout(notice._aiMetaViewerTimer);
+    notice._aiMetaViewerTimer = setTimeout(() => {
+        if (notice.parentNode) notice.parentNode.removeChild(notice);
+    }, retryAfterMs + 1000);
+}
+
+function hideHostCooldownNotice(host) {
+    if (typeof document === 'undefined') return;
+    const notice = document.getElementById('ai-meta-host-cooldown-notice');
+    if (!notice) return;
+    if (host && notice.dataset.host && notice.dataset.host !== host) return;
+    if (notice._aiMetaViewerTimer) clearTimeout(notice._aiMetaViewerTimer);
+    if (notice.parentNode) notice.parentNode.removeChild(notice);
+}
+
+/**
  * ページ内ダウンローダー起動ボタンを作成
  * @returns {HTMLElement}
  */
@@ -4102,6 +4136,9 @@ function refreshVideoElement(element, reobserve = false) {
     if (oldSource) {
         cancelVideoElement(element);
         videoAnalyzedSources.delete(element);
+        if (typeof clearImageAnalysisFailure === 'function') {
+            clearImageAnalysisFailure(element, getVideoAnalysisFailureIdentity(oldSource), '');
+        }
         const badge = processedImages.get(element)?.badge;
         if (badge?._mediaType === 'video' || element.tagName === 'IMG') removeBadge(element);
         processedImages.delete(element);
@@ -4135,6 +4172,7 @@ function enqueueVideoAnalysis(element) {
     const url = videoSelectedSources.get(element);
     // 署名は再発行で変わるので、解析済み判定は投稿の同一性（md5）で行う。
     if (!url || videoAnalyzedSources.get(element) === videoSourceKey(url) || !element.isConnected) return;
+    if (isVideoAnalysisSuppressed(element, url)) return;
     pendingVideoAnalyses.set(element, { url });
     drainVideoAnalyses();
 }
@@ -4252,18 +4290,68 @@ function showVideoAnalyzingBadge(element) {
     }
 }
 
+function hashVideoFailureIdentity(value) {
+    const text = String(value || '');
+    if (typeof getSafeUrlId === 'function') {
+        return `${getSafeUrlId('v1:' + text)}${getSafeUrlId('v2:' + text)}`;
+    }
+    let hashA = 2166136261;
+    let hashB = 0x9e3779b9;
+    for (let index = 0; index < text.length; index += 1) {
+        const code = text.charCodeAt(index);
+        hashA = Math.imul(hashA ^ code, 16777619);
+        hashB = Math.imul(hashB ^ code, 2246822519);
+    }
+    return `${(hashA >>> 0).toString(16).padStart(8, '0')}${(hashB >>> 0).toString(16).padStart(8, '0')}`;
+}
+
+function getVideoAnalysisFailureIdentity(url) {
+    return 'video:' + hashVideoFailureIdentity(videoSourceKey(url));
+}
+
+function clearVideoAnalysisFailure(element, url) {
+    if (typeof clearImageAnalysisFailure === 'function') {
+        clearImageAnalysisFailure(element, getVideoAnalysisFailureIdentity(url), '');
+    }
+}
+
+function isVideoAnalysisSuppressed(element, url, now = Date.now()) {
+    if (typeof getImageAnalysisRetryDecision !== 'function') return false;
+    return getImageAnalysisRetryDecision(element, getVideoAnalysisFailureIdentity(url), now, '').suppressed;
+}
+
+function applyVideoHostCooldown(element, url, response, now = Date.now()) {
+    if (!response || (response.hostCooldown !== true && response.deferred !== true)) return false;
+    if (typeof getImageAnalysisFailureOptions === 'function' && typeof recordImageAnalysisFailure === 'function') {
+        const options = getImageAnalysisFailureOptions(response, now);
+        if (options && options.hostCooldownUntil > 0) {
+            recordImageAnalysisFailure(element, getVideoAnalysisFailureIdentity(url), now, {
+                ...options,
+                targetKey: '',
+            });
+        }
+    }
+    return true;
+}
+
 async function runVideoAnalysis(element, url) {
     if (!isExtensionContextValid()) return;
+    if (isVideoAnalysisSuppressed(element, url)) return;
     const state = { url, cancelled: false };
     activeVideoAnalysisStates.set(element, state);
     runningVideoAnalyses.add(element);
     const candidates = videoAnalysisCandidates(element, url);
+    const cooledHostOrigins = new Set();
     videoDebug('analysis start', { tag: element.tagName, candidates: candidates.length });
     // 動画の取得は数秒かかることがある。何も出ないと反応が無いように見えるため、
     // 解析中は画像と同じ Analyzing を出す。
     const analyzingBadge = showVideoAnalyzingBadge(element);
     try {
         for (const [candidateIndex, candidate] of candidates.entries()) {
+            const candidateOrigin = (() => {
+                try { return new URL(candidate).origin.toLowerCase(); } catch (_) { return ''; }
+            })();
+            if (candidateOrigin && cooledHostOrigins.has(candidateOrigin)) continue;
             const response = await sendMessageToBrave({ action: 'fetchVideoMetadata', videoUrl: candidate });
             const currentSource = getVideoMetadataSource(element);
             const sourceSame = videoSourceKey(currentSource) === videoSourceKey(url);
@@ -4278,6 +4366,13 @@ async function runVideoAnalysis(element, url) {
                 return;
             }
 
+            if (applyVideoHostCooldown(element, url, response)) {
+                videoDebug('analysis deferred', {
+                    retryAfterMs: Number.isFinite(response?.retryAfterMs) ? response.retryAfterMs : 0,
+                });
+                if (candidateOrigin) cooledHostOrigins.add(candidateOrigin);
+                continue;
+            }
             const responseState = classifyMetadataResponse(response);
             if (responseState === 'resolved') {
                 videoDebug('analysis resolved', {
@@ -4291,12 +4386,14 @@ async function runVideoAnalysis(element, url) {
                 if (applied.added === true) {
                     videoAnalyzedSources.set(element, videoSourceKey(url));
                 }
+                clearVideoAnalysisFailure(element, url);
                 return;
             }
             if (response?.analysisState === 'confirmed-empty' && response.success === true) {
                 // ファイルは存在する（メタデータが無いだけ）。別候補は試さない。
                 videoDebug('analysis empty', { attempt: candidateIndex + 1 });
                 videoAnalyzedSources.set(element, videoSourceKey(url));
+                clearVideoAnalysisFailure(element, url);
                 if (processedImages.get(element)?.badge?._mediaType === 'video') removeBadge(element);
                 return;
             }
@@ -4338,7 +4435,7 @@ function collectVideoElements(rootNode, output = new Set()) {
         if (parentVideo) output.add(parentVideo);
     }
     if (rootNode.tagName === 'IMG' && isVideoLinkedThumbnail(rootNode)) output.add(rootNode);
-    rootNode.querySelectorAll?.('video, a[href] img').forEach(element => {
+    rootNode.querySelectorAll?.('video, img').forEach(element => {
         if (element.tagName === 'VIDEO' || isVideoLinkedThumbnail(element)) output.add(element);
     });
     return output;
@@ -4485,6 +4582,8 @@ window.observeVideoMetadata = observeVideoMetadata;
 window.observeVideoCandidate = observeVideoCandidate;
 window.enqueueVideoAnalysis = enqueueVideoAnalysis;
 window.observeGenericSafetensorsLinks = observeGenericSafetensorsLinks;
+window.showHostCooldownNotice = showHostCooldownNotice;
+window.hideHostCooldownNotice = hideHostCooldownNotice;
 window.handleDirectImageView = handleDirectImageView;
 window.checkMetadataForElement = checkMetadataForElement;
 window.showErrorNotification = showErrorNotification;

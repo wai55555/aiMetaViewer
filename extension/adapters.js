@@ -159,18 +159,23 @@ function civitaiApiOrigin() {
 // 投稿ページは画像コンテナに data-file-url を持つ。一覧ページのサムネイルは
 // cdn.<host>/180x180/<xx>/<yy>/<md5>.jpg で、原本は同じ CDN の
 // original/<xx>/<yy>/<md5>.<ext>。サムネイルからは拡張子が分からないため候補を順に試す
-// （メタデータを保持し得る PNG を先頭に置く）。
+// （実測で最多の JPG を先頭に置く）。
 // Danbooru 本体とその all-ages ミラー、danbooru.org も同じ 2.x 系の URL レイアウト
 // （/180x180/ → /original/<xx>/<yy>/<md5>.<ext>）。
 const DANBOORU_HOSTS = /(^|\.)(?:aibooru\.online|danbooru\.donmai\.us|safebooru\.donmai\.us|danbooru\.org)$/i;
-const DANBOORU_ORIGINAL_EXTENSIONS = Object.freeze(['png', 'jpg', 'webp']);
+const DANBOORU_ORIGINAL_EXTENSIONS = Object.freeze(['jpg', 'png', 'webp']);
+// サムネイルを配信する CDN ホスト（対象サイト本体と配信ドメイン）。
+const DANBOORU_MEDIA_HOSTS = /(^|\.)(?:aibooru\.online|aibooru\.download|donmai\.us|danbooru\.org)$/i;
 // 動画投稿の原本候補。mp4 が大半で、webm も少数ある（一覧サムネイルからは区別できない）。
 const DANBOORU_VIDEO_EXTENSIONS = Object.freeze(['mp4', 'webm']);
 const DANBOORU_VIDEO_FILE = /\.(?:mp4|m4v|mov|webm|mkv)$/i;
 // 一覧のサムネイルには拡張子が無いので、タグで動画投稿を見分ける。
 const DANBOORU_VIDEO_TAGS = /(?:^|\s)(?:video|animated)(?:\s|$)/;
+// 本家 Danbooru は /180x180/<2hex>/<2hex>/<32hex>.jpg、短縮IDの派生サイトは
+// /180x180/<shortId>.jpg のようにディレクトリを持たない。どちらも原本は
+// /original/<prefix><id>.<ext> になる。
 const DANBOORU_THUMB_PATTERN =
-    /\/\/([^/]+)\/(?:180x180|inline-preview|preview|sample)\/([0-9a-f]{2})\/([0-9a-f]{2})\/(?:sample-)?([0-9a-f]{32})\.[a-z0-9]+/i;
+    /\/\/([^/]+)\/(?:180x180|inline-preview|preview|sample)\/(?:([0-9a-f]{2})\/([0-9a-f]{2})\/(?:sample-)?([0-9a-f]{32})|([A-Za-z0-9]{12}))\.[a-z0-9]+/i;
 
 /**
  * サムネイル URL から原本の候補を作る。
@@ -183,8 +188,9 @@ function danbooruOriginalCandidates(src, extensions = DANBOORU_ORIGINAL_EXTENSIO
     const host = match[1];
     const dirA = match[2];
     const dirB = match[3];
-    const md5 = match[4];
-    return extensions.map(ext => `https://${host}/original/${dirA}/${dirB}/${md5}.${ext}`);
+    const fileId = match[4] || match[5];
+    const directoryPrefix = dirA && dirB ? `${dirA}/${dirB}/` : '';
+    return extensions.map(ext => `https://${host}/original/${directoryPrefix}${fileId}.${ext}`);
 }
 
 /**
@@ -241,22 +247,98 @@ const GELBOORU_THUMB_PATTERN =
     /\/\/([^/]+)\/(?:thumbnails|samples)\/((?:[^/]+\/)+)(?:thumbnail_|sample_)?([0-9a-z]+)\.([a-z0-9]+)(?:[?#]|$)/i;
 // 原本の拡張子はサムネイルと一致しないことがある（例: thumbnail .jpg / original .jpeg）。
 const GELBOORU_ORIGINAL_EXTENSIONS = Object.freeze(['png', 'jpeg', 'jpg', 'webp', 'gif']);
+// 動画投稿の原本候補。一覧のポスターから拡張子を推定する。
+const GELBOORU_VIDEO_EXTENSIONS = Object.freeze(['mp4', 'webm']);
+const GELBOORU_VIDEO_FILE = /\.(?:mp4|m4v|mov|webm|mkv)$/i;
+// Gelbooru 系は一覧の投稿へ video タグを付ける。animated だけの投稿は
+// アニメーション画像のことがあるため動画扱いにしない。
+const GELBOORU_VIDEO_TAG = /(?:^|\s)video(?:\s|$)/i;
 
 /**
  * Gelbooru 系のサムネイル/サンプル URL から原本の候補を作る。
  * @param {string} src
  * @returns {string[]|null}
  */
-function gelbooruOriginalCandidates(src) {
+function gelbooruOriginalCandidates(src, extensionsOverride = null) {
     const match = String(src || '').match(GELBOORU_THUMB_PATTERN);
     if (!match) return null;
     const host = match[1];
     const directories = match[2];
     const hash = match[3];
     const extension = match[4].toLowerCase();
-    const extensions = [extension, ...GELBOORU_ORIGINAL_EXTENSIONS]
-        .filter((value, index, list) => value && list.indexOf(value) === index);
+    const extensions = Array.isArray(extensionsOverride)
+        ? extensionsOverride
+        : [extension, ...GELBOORU_ORIGINAL_EXTENSIONS]
+            .filter((value, index, list) => value && list.indexOf(value) === index);
     return extensions.map(ext => `https://${host}/images/${directories}${hash}.${ext}`);
+}
+
+/**
+ * 要素に付いた投稿タグ（title 属性など）を返す。
+ * @param {Element} element
+ * @returns {string}
+ */
+function gelbooruElementTags(element) {
+    if (!element) return '';
+    const read = node => {
+        if (!node) return '';
+        const title = typeof node.getAttribute === 'function' ? node.getAttribute('title') : '';
+        if (typeof title === 'string' && title) return title;
+        if (typeof node.title === 'string' && node.title) return node.title;
+        return '';
+    };
+    const direct = read(element);
+    if (direct) return direct;
+    const article = typeof element.closest === 'function' ? element.closest('article') : null;
+    if (article && typeof article.querySelector === 'function') {
+        const image = article.querySelector('img');
+        const title = (typeof image?.getAttribute === 'function' ? image.getAttribute('title') : '') || image?.title || '';
+        if (title) return title;
+        const articleTitle = typeof article.getAttribute === 'function' ? article.getAttribute('title') : '';
+        if (articleTitle) return articleTitle;
+    }
+    return '';
+}
+
+/**
+ * Gelbooru 系の動画原本候補。投稿ページの <video>/<source> はその URL を優先し、
+ * 一覧のポスターは動画タグがある場合だけ /images/... の mp4/webm を試す。
+ * @param {Element} element
+ * @returns {string[]}
+ */
+function gelbooruVideoCandidates(element) {
+    if (!element) return [];
+    const results = [];
+    const push = value => {
+        if (typeof value !== 'string' || !value) return;
+        if (!GELBOORU_VIDEO_FILE.test(value)) return;
+        if (!results.includes(value)) results.push(value);
+    };
+    if (element.tagName === 'VIDEO') {
+        if (typeof element.currentSrc === 'string') push(element.currentSrc);
+        if (typeof element.src === 'string') push(element.src);
+        if (typeof element.querySelectorAll === 'function') {
+            for (const source of element.querySelectorAll('source[src]')) {
+                push(source.getAttribute?.('src') || source.src);
+            }
+        }
+        if (results.length === 0) {
+            const poster = typeof element.getAttribute === 'function' ? element.getAttribute('poster') : '';
+            if (poster) {
+                const derived = gelbooruOriginalCandidates(poster, GELBOORU_VIDEO_EXTENSIONS);
+                if (derived) return derived;
+            }
+        }
+        return results;
+    }
+    if (!GELBOORU_VIDEO_TAG.test(gelbooruElementTags(element))) return [];
+    const derived = gelbooruOriginalCandidates(element.currentSrc || element.src, GELBOORU_VIDEO_EXTENSIONS);
+    return Array.isArray(derived) ? derived : [];
+}
+
+function gelbooruVideoOriginal(element) {
+    const candidates = gelbooruVideoCandidates(element);
+    return candidates.length > 0 ? candidates[0] : '';
 }
 
 // --- 署名付き原本を API で解決する画像ボード系列 ---
@@ -1259,6 +1341,22 @@ window.SiteAdapters = [
             const fromDom = danbooruFileUrlFromDom(img);
             return Boolean(fromDom && DANBOORU_VIDEO_FILE.test(fromDom));
         },
+        // 原本を解決できなかったサムネイルを、画像本体として解析しないための判定。
+        // 解析対象ホストのサムネイルパスだけに限定し、外部埋め込みの原本まで止めない。
+        // 既知の形状（既知の CDN ホスト・既知のサイズ段）だけを対象にする。
+        // 未知のホストやサイズ段は安全側に倒して判定外（従来どおり解析）とし、
+        // 誤って原本まで除外しないことを優先する。
+        isThumbnailUrl: (src) => {
+            try {
+                const url = new URL(String(src || ''));
+                if (!DANBOORU_MEDIA_HOSTS.test(url.hostname)) return false;
+                return /\/(?:180x180|inline-preview|preview|sample|samples|thumbnails?)\//i.test(url.pathname);
+            } catch (_) {
+                return false;
+            }
+        },
+        // 存在が確認できた候補で打ち切る（存在しない拡張子を次々に試さない）。
+        continueOnConfirmedEmpty: false,
         // 動画経路から参照される原本（投稿ページの <video>、一覧のポスター）。
         // 一覧は mp4 / webm の候補を返し、動画側が順に試す。
         videoOriginal: (element) => danbooruVideoOriginal(element),
@@ -1279,8 +1377,27 @@ window.SiteAdapters = [
         ignoreSizeLimits: true,
         // 一覧をスクロールしただけで原本へ連続アクセスしないよう、解析の開始間隔を空ける。
         requestIntervalMs: 300,
-        // 投稿ページの <img id="image"> は既に原本なので null を返し、そのまま解析させる。
-        resolve: (img) => gelbooruOriginalCandidates(img?.currentSrc || img?.src),
+        // 原本を解決できなかったサムネイルを、画像本体として解析しないための判定。
+        // サイトのサムネイル形状（末尾パターン）に一致する URL だけを対象にする。
+        // ファイル名のドリフト等で一致しない形状は判定外（従来どおり解析）に倒す。
+        isThumbnailUrl: (src) => {
+            try {
+                const url = new URL(String(src || ''));
+                if (!GELBOORU_HOSTS.test(url.hostname)) return false;
+                return /\/(?:thumbnails|samples)\/(?:.+\/)?(?:thumbnail_|sample_)?[0-9a-z]+\.[a-z0-9]+$/i.test(url.pathname);
+            } catch (_) {
+                return false;
+            }
+        },
+        // 存在が確認できた候補で打ち切る（存在しない拡張子を次々に試さない）。
+        continueOnConfirmedEmpty: false,
+        // 動画投稿は動画経路へ回し、画像経路には流さない。
+        videoCandidates: (element) => gelbooruVideoCandidates(element),
+        videoOriginal: (element) => gelbooruVideoOriginal(element),
+        resolve: (img) => {
+            if (gelbooruVideoOriginal(img)) return null;
+            return gelbooruOriginalCandidates(img?.currentSrc || img?.src);
+        },
     },
     // 署名付き原本を API で解決する画像ボード
     {

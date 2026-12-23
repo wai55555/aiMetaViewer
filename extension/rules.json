@@ -18,5 +18,25 @@
                 "xmlhttprequest"
             ]
         }
+    },
+    {
+        "id": 2,
+        "priority": 1,
+        "action": {
+            "type": "modifyHeaders",
+            "requestHeaders": [
+                {
+                    "header": "Referer",
+                    "operation": "set",
+                    "value": "https://gelbooru.com/"
+                }
+            ]
+        },
+        "condition": {
+            "regexFilter": "^https://img[0-9]*\\.gelbooru\\.com/(?:images|samples)/",
+            "resourceTypes": [
+                "xmlhttprequest"
+            ]
+        }
     }
 ]
