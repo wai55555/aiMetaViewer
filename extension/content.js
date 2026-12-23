@@ -477,6 +477,10 @@ const IMAGE_ANALYSIS_STATE_FUTURE_SKEW_MS = 60 * 1000;
 let imageAnalysisPersistentSaveTimer = null;
 let imageAnalysisPersistentFailureCount = 0;
 let imageAnalysisPersistentStates = new Map();
+// 等価検索用の索引。identity から候補ハッシュ／picture の一致キーを引き、
+// 全エントリの走査を避ける。本体（imageAnalysisPersistentStates）と常に同期する。
+let imageAnalysisPersistentIdentityIndex = new Map();
+let imageAnalysisPersistentParsedIdentities = new Map();
 let imageAnalysisPersistentLoadPromise = null;
 
 function getImageAnalysisStorageArea() {
@@ -741,6 +745,7 @@ async function hydrateImageAnalysisPersistentStates() {
     if (loaded.size > 0) {
         imageAnalysisPersistentStates = loaded;
         imageAnalysisPersistentFailureCount = failureCount;
+        rebuildImageAnalysisPersistentIdentityIndex();
     }
     return imageAnalysisPersistentStates;
 }
@@ -755,20 +760,13 @@ function pruneImageAnalysisPersistentStates(now = Date.now()) {
     for (const [identity, value] of Array.from(imageAnalysisPersistentStates.entries())) {
         const oversized = estimatePersistedImageAnalysisEntryBytes(identity, value) > IMAGE_ANALYSIS_STATE_ENTRY_MAX_BYTES;
         if (!value || oversized || !isPersistedImageAnalysisEntryFresh(value, now)) {
-            if (value && value.state === 'failed') {
-                imageAnalysisPersistentFailureCount = Math.max(0, imageAnalysisPersistentFailureCount - 1);
-            }
-            imageAnalysisPersistentStates.delete(identity);
+            removePersistedEntry(identity);
         }
     }
     while (imageAnalysisPersistentStates.size > IMAGE_ANALYSIS_STATE_MAX_ENTRIES) {
         const oldest = imageAnalysisPersistentStates.keys().next().value;
         if (oldest === undefined) break;
-        const value = imageAnalysisPersistentStates.get(oldest);
-        if (value && value.state === 'failed') {
-            imageAnalysisPersistentFailureCount = Math.max(0, imageAnalysisPersistentFailureCount - 1);
-        }
-        imageAnalysisPersistentStates.delete(oldest);
+        removePersistedEntry(oldest);
     }
     let totalBytes = 0;
     for (const [identity, value] of imageAnalysisPersistentStates) {
@@ -779,10 +777,7 @@ function pruneImageAnalysisPersistentStates(now = Date.now()) {
         if (oldest === undefined) break;
         const value = imageAnalysisPersistentStates.get(oldest);
         totalBytes -= estimatePersistedImageAnalysisEntryBytes(oldest, value);
-        if (value && value.state === 'failed') {
-            imageAnalysisPersistentFailureCount = Math.max(0, imageAnalysisPersistentFailureCount - 1);
-        }
-        imageAnalysisPersistentStates.delete(oldest);
+        removePersistedEntry(oldest);
     }
 }
 
@@ -815,12 +810,110 @@ function schedulePersistImageAnalysisStates() {
     } catch (_) { /* storage access failure does not affect analysis */ }
 }
 
+function getPersistedParsedIdentity(identity) {
+    if (!identity) return null;
+    if (imageAnalysisPersistentParsedIdentities.has(identity)) {
+        return imageAnalysisPersistentParsedIdentities.get(identity);
+    }
+    const parsed = parseImageIdentity(identity);
+    imageAnalysisPersistentParsedIdentities.set(identity, parsed);
+    return parsed;
+}
+
+function getPersistedIdentityIndexKeys(parsed) {
+    if (!parsed) return [];
+    if (parsed[0] === 'img') {
+        const candidates = Array.isArray(parsed[1]) ? parsed[1] : [];
+        return candidates.length > 0 ? candidates.map(hash => `img:${hash}`) : ['img:empty'];
+    }
+    if (parsed[0] !== 'picture') return [];
+    const sources = JSON.stringify(parsed[1] || []);
+    const fallback = Array.isArray(parsed[2]) ? parsed[2] : [];
+    const current = typeof parsed[3] === 'string' ? parsed[3] : '';
+    const active = Number.isInteger(parsed[4]) ? parsed[4] : null;
+    const keys = [`pic:${sources}`];
+    if (current) keys.push(`pic:${sources}:cur:${current}`);
+    else keys.push(`pic:${sources}:empty`);
+    if (active !== null) keys.push(`pic:${sources}:active:${active}`);
+    if (active === -1) {
+        for (const hash of fallback) keys.push(`pic:${sources}:fallback:${hash}`);
+    }
+    return keys;
+}
+
+function getPersistedIdentityLookupKeys(parsed) {
+    if (!parsed) return [];
+    if (parsed[0] === 'img') {
+        const candidates = Array.isArray(parsed[1]) ? parsed[1] : [];
+        return candidates.length > 0 ? candidates.map(hash => `img:${hash}`) : ['img:empty'];
+    }
+    if (parsed[0] !== 'picture') return [];
+    const sources = JSON.stringify(parsed[1] || []);
+    const fallback = Array.isArray(parsed[2]) ? parsed[2] : [];
+    const current = typeof parsed[3] === 'string' ? parsed[3] : '';
+    const active = Number.isInteger(parsed[4]) ? parsed[4] : null;
+    // 現在の候補が空なら同じ source 記述子の任意の状態と一致し得る。
+    if (!current) return [`pic:${sources}`];
+    const keys = [`pic:${sources}:cur:${current}`, `pic:${sources}:empty`];
+    if (active !== null) keys.push(`pic:${sources}:active:${active}`);
+    if (active === -1) {
+        for (const hash of fallback) keys.push(`pic:${sources}:fallback:${hash}`);
+    }
+    return keys;
+}
+
+function addPersistedIdentityIndex(identity) {
+    const parsed = getPersistedParsedIdentity(identity);
+    for (const key of getPersistedIdentityIndexKeys(parsed)) {
+        let bucket = imageAnalysisPersistentIdentityIndex.get(key);
+        if (!bucket) {
+            bucket = new Set();
+            imageAnalysisPersistentIdentityIndex.set(key, bucket);
+        }
+        bucket.add(identity);
+    }
+}
+
+function removePersistedIdentityIndex(identity) {
+    const parsed = getPersistedParsedIdentity(identity);
+    for (const key of getPersistedIdentityIndexKeys(parsed)) {
+        const bucket = imageAnalysisPersistentIdentityIndex.get(key);
+        if (!bucket) continue;
+        bucket.delete(identity);
+        if (bucket.size === 0) imageAnalysisPersistentIdentityIndex.delete(key);
+    }
+    imageAnalysisPersistentParsedIdentities.delete(identity);
+}
+
+function rebuildImageAnalysisPersistentIdentityIndex() {
+    imageAnalysisPersistentIdentityIndex.clear();
+    imageAnalysisPersistentParsedIdentities.clear();
+    for (const identity of imageAnalysisPersistentStates.keys()) {
+        addPersistedIdentityIndex(identity);
+    }
+}
+
+function collectEquivalentPersistedIdentities(identity) {
+    const parsed = getPersistedParsedIdentity(identity);
+    const found = new Set();
+    for (const key of getPersistedIdentityLookupKeys(parsed)) {
+        const bucket = imageAnalysisPersistentIdentityIndex.get(key);
+        if (!bucket) continue;
+        for (const candidate of bucket) found.add(candidate);
+    }
+    return found;
+}
+
 function removePersistedEntry(identity) {
     const previous = imageAnalysisPersistentStates.get(identity);
-    if (!previous) return false;
+    if (!previous) {
+        removePersistedIdentityIndex(identity);
+        return false;
+    }
     if (previous.state === 'failed') {
         imageAnalysisPersistentFailureCount = Math.max(0, imageAnalysisPersistentFailureCount - 1);
     }
+    removePersistedIdentityIndex(identity);
     return imageAnalysisPersistentStates.delete(identity);
 }
 
@@ -835,8 +928,12 @@ function findPersistedImageAnalysisEntry(identity, targetKey, now = Date.now()) 
             return { key: identity, value: exact };
         }
     }
-    for (const [key, value] of Array.from(imageAnalysisPersistentStates.entries())) {
+    const parsedCurrent = getPersistedParsedIdentity(identity);
+    if (!parsedCurrent) return null;
+    const candidates = collectEquivalentPersistedIdentities(identity);
+    for (const key of candidates) {
         if (key === identity) continue;
+        const value = imageAnalysisPersistentStates.get(key);
         if (!value) continue;
         if (!isPersistedImageAnalysisEntryFresh(value, now)) {
             removePersistedEntry(key);
@@ -844,7 +941,8 @@ function findPersistedImageAnalysisEntry(identity, targetKey, now = Date.now()) 
             continue;
         }
         if (targetKey !== undefined && (value.targetKey || '') !== targetKey) continue;
-        if (isSameImageIdentity(key, identity)) return { key, value };
+        const parsedCandidate = getPersistedParsedIdentity(key);
+        if (isSameParsedImageIdentity(parsedCandidate, parsedCurrent)) return { key, value };
     }
     return null;
 }
@@ -857,11 +955,15 @@ function getPersistedImageAnalysisState(identity, now = Date.now(), targetKey) {
 function deleteEquivalentPersistedEntry(identity, targetKey, includeAllStates = true) {
     if (!identity) return false;
     let changed = false;
-    for (const [key, value] of Array.from(imageAnalysisPersistentStates.entries())) {
+    const parsedCurrent = getPersistedParsedIdentity(identity);
+    const candidates = new Set([identity]);
+    for (const candidate of collectEquivalentPersistedIdentities(identity)) candidates.add(candidate);
+    for (const key of candidates) {
+        const value = imageAnalysisPersistentStates.get(key);
         if (!value) continue;
         if (targetKey !== undefined && (value.targetKey || '') !== targetKey) continue;
         if (!includeAllStates && value.state !== 'failed') continue;
-        if (key !== identity && !isSameImageIdentity(key, identity)) continue;
+        if (key !== identity && !isSameParsedImageIdentity(getPersistedParsedIdentity(key), parsedCurrent)) continue;
         if (removePersistedEntry(key)) changed = true;
     }
     if (changed) schedulePersistImageAnalysisStates();
@@ -914,8 +1016,10 @@ function setPersistedImageAnalysisState(identity, state, extra) {
     } else if ((!previous || previous.state !== 'failed') && state === 'failed') {
         imageAnalysisPersistentFailureCount += 1;
     }
+    removePersistedIdentityIndex(identity);
     imageAnalysisPersistentStates.delete(identity);
     imageAnalysisPersistentStates.set(identity, value);
+    addPersistedIdentityIndex(identity);
     schedulePersistImageAnalysisStates();
 }
 imageAnalysisPersistentLoadPromise = hydrateImageAnalysisPersistentStates();
@@ -1129,7 +1233,7 @@ function shouldSkipUnresolvedAdapterThumbnail(adapter, src, resolvedUrl) {
  * @param {boolean} debugAllDetections
  * @returns {{targetUrl:string|string[], isLinkedImage:boolean, adapterIgnoresSizeLimits:boolean,
  *   adapterSkipsAnimatedWebp:boolean, adapterStopsOnConfirmedEmpty:boolean,
- *   skip:boolean, skipReason:string}}
+ *   adapterRequestIntervalMs:number, skip:boolean, skipReason:string}}
  */
 function resolveImageAnalysisTarget(img, src, debugAllDetections, options) {
     const silent = options && options.silent === true;
@@ -1139,6 +1243,7 @@ function resolveImageAnalysisTarget(img, src, debugAllDetections, options) {
         adapterIgnoresSizeLimits: false,
         adapterSkipsAnimatedWebp: false,
         adapterStopsOnConfirmedEmpty: false,
+        adapterRequestIntervalMs: 0,
         skip: false,
         skipReason: '',
     };
@@ -1159,6 +1264,10 @@ function resolveImageAnalysisTarget(img, src, debugAllDetections, options) {
             if (adapter.ignoreSizeLimits === true) result.adapterIgnoresSizeLimits = true;
             if (adapter.skipAnimatedWebp === true) result.adapterSkipsAnimatedWebp = true;
             if (adapter.continueOnConfirmedEmpty === false) result.adapterStopsOnConfirmedEmpty = true;
+            const requestIntervalMs = Number(adapter.requestIntervalMs);
+            if (Number.isFinite(requestIntervalMs) && requestIntervalMs > 0) {
+                result.adapterRequestIntervalMs = requestIntervalMs;
+            }
             const resolvedUrl = adapter.resolve(img);
             if (resolvedUrl) {
                 result.targetUrl = resolvedUrl;
@@ -1439,10 +1548,7 @@ function parseImageIdentity(value) {
  * @param {string|undefined} current
  * @returns {boolean}
  */
-function isSameImageIdentity(recorded, current) {
-    if (recorded === current) return true;
-    const a = parseImageIdentity(recorded);
-    const b = parseImageIdentity(current);
+function isSameParsedImageIdentity(a, b) {
     if (!a || !b) return false;
     if (a[0] !== b[0]) return false;
     if (a[0] === 'img') return isCandidateSetEquivalent(a[1], b[1]);
@@ -1461,6 +1567,11 @@ function isSameImageIdentity(recorded, current) {
         return false;
     }
     return false;
+}
+
+function isSameImageIdentity(recorded, current) {
+    if (recorded === current) return true;
+    return isSameParsedImageIdentity(parseImageIdentity(recorded), parseImageIdentity(current));
 }
 
 /**
@@ -2555,6 +2666,8 @@ function clearAllImageAnalysisFailures() {
     imageCandidatePermanentFailures = new WeakMap();
     hostCooldownCache.clear();
     imageAnalysisPersistentStates.clear();
+    imageAnalysisPersistentIdentityIndex.clear();
+    imageAnalysisPersistentParsedIdentities.clear();
     imageAnalysisPersistentFailureCount = 0;
     try {
         if (typeof chrome !== 'undefined' && chrome?.runtime?.sendMessage) {
@@ -2793,6 +2906,7 @@ async function checkImageMetadata(img, requestOptions = {}) {
     const adapterIgnoresSizeLimits = resolution.adapterIgnoresSizeLimits;
     const adapterSkipsAnimatedWebp = resolution.adapterSkipsAnimatedWebp;
     const adapterStopsOnConfirmedEmpty = resolution.adapterStopsOnConfirmedEmpty;
+    const adapterRequestIntervalMs = resolution.adapterRequestIntervalMs;
 
     if (!isLinkedImage) {
         debugLog('[AI Meta Viewer] No adapter resolved URL for:', src.substring(0, 80));
@@ -2999,6 +3113,7 @@ async function checkImageMetadata(img, requestOptions = {}) {
                 action: fetchAction,
                 imageUrl: url,
                 ...(adapterSkipsAnimatedWebp ? { skipAnimatedWebp: true } : {}),
+                ...(adapterRequestIntervalMs > 0 ? { requestIntervalMs: adapterRequestIntervalMs } : {}),
             };
 
             // ローカルファイル (file://) の場合

@@ -2662,7 +2662,12 @@ function createStealthSection(imageUrl, metadata) {
             setStatus('Scanning pixel LSBs…');
             revealAtTop();
             try {
-                const response = await sendBackgroundMessage({ action: 'scanStealthMetadata', imageUrl });
+                const pacingHint = getRequestPacingHint();
+                const response = await sendBackgroundMessage({
+                    action: 'scanStealthMetadata',
+                    imageUrl,
+                    ...(pacingHint > 0 ? { requestIntervalMs: pacingHint } : {}),
+                });
                 if (!response || response.success !== true) {
                     setStatus('Stealth scan failed.');
                     button.disabled = false;
@@ -4224,6 +4229,16 @@ function videoAnalysisCandidates(element, url) {
  * @param {string} message
  * @param {Object} detail
  */
+function getRequestPacingHint() {
+    try {
+        return typeof siteRequestIntervalMs === 'function'
+            ? Math.max(0, Number(siteRequestIntervalMs()) || 0)
+            : 0;
+    } catch (_) {
+        return 0;
+    }
+}
+
 function videoDebug(message, detail) {
     try {
         if (!window.settings || window.settings.debugMode !== true) return;
@@ -4352,7 +4367,12 @@ async function runVideoAnalysis(element, url) {
                 try { return new URL(candidate).origin.toLowerCase(); } catch (_) { return ''; }
             })();
             if (candidateOrigin && cooledHostOrigins.has(candidateOrigin)) continue;
-            const response = await sendMessageToBrave({ action: 'fetchVideoMetadata', videoUrl: candidate });
+            const pacingHint = getRequestPacingHint();
+            const response = await sendMessageToBrave({
+                action: 'fetchVideoMetadata',
+                videoUrl: candidate,
+                ...(pacingHint > 0 ? { requestIntervalMs: pacingHint } : {}),
+            });
             const currentSource = getVideoMetadataSource(element);
             const sourceSame = videoSourceKey(currentSource) === videoSourceKey(url);
             if (state.cancelled || activeVideoAnalysisStates.get(element) !== state ||

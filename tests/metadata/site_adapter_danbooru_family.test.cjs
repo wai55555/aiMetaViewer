@@ -309,6 +309,7 @@ test('checkImageMetadata does not request unresolved thumbnail bytes through the
         throw new Error(`${name} is not closed`);
     }
     const sent = [];
+    const sentMessages = [];
     let responses = [];
     const context = {
         console, Map, Set, WeakMap, WeakSet, Object, Array, String, Number, Boolean, JSON, RegExp, Error, Date, Math, Promise, URL,
@@ -356,6 +357,7 @@ test('checkImageMetadata does not request unresolved thumbnail bytes through the
         clearTimeout: () => {},
         sendMessageToBrave: async message => {
             sent.push(message.imageUrl);
+            sentMessages.push(message);
             return responses.length > 0
                 ? responses.shift()
                 : { success: false, diagnostics: { category: 'x', retryable: false, phase: 'content' } };
@@ -441,6 +443,8 @@ test('checkImageMetadata does not request unresolved thumbnail bytes through the
     await context.checkImageMetadata(makeElement({ src: fullThumb }), { guard: { abandoned: true } });
     assert.deepEqual(sent, [`https://cdn.donmai.us/original/1c/46/${MD5}.jpg`],
         'a resolved thumbnail fetches the derived original candidate');
+    assert.ok(sentMessages.some(message => message.requestIntervalMs === 300),
+        'the adapter interval is carried to the background request');
 
     // 自己リンク（サムネイル自身への直リンク）でもプレビューを取得しない。
     sent.length = 0;

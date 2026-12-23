@@ -202,6 +202,7 @@ function loadSpaHarness() {
             'isCandidateSetEquivalent',
             'getImageSourceIdentity',
             'parseImageIdentity',
+            'isSameParsedImageIdentity',
             'isSameImageIdentity',
             'isVideoMetadataUrl',
             'getVideoLinkedAnchor',
