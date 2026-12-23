@@ -2,14 +2,16 @@
 /**
  * Chrome Web Store 提出用の zip を作る。
  *
- * extension/ 配下を再帰的に走査し、提出対象のファイルだけを集める。
- * ファイル一覧を手で列挙しないため、モジュール追加時も更新漏れが起きない。
+ * 原則として Git の追跡ファイル（extension/ 配下）だけを集めるため、
+ * .gitignore 済みの開発物や未追跡の一時ファイルは混入しない。Git が使えない
+ * 配布物では extension/ を走査し、同じ除外規則を適用する。
  * manifest.json が zip のルートに来るよう、extension/ からの相対パスで格納する。
  */
 'use strict';
 
 const fs = require('fs');
 const path = require('path');
+const { execFileSync } = require('child_process');
 const JSZip = require('./extension/jszip.min.js');
 
 const REPO_ROOT = __dirname;
@@ -43,9 +45,13 @@ const EXCLUDED_FILE_PATTERNS = [
     /(^|\/)Thumbs\.db$/i,
     /(^|\/)package(?:-lock)?\.json$/i,
     /(^|\/)README(?:\.[^/]*)?$/i,
-    /\.(?:log|map|zip|crx|pem|bak|tmp|swp|orig)$/i,
+    /(^|\/)(?:test|debug)_[^/]*\.js$/i,
+    /(^|\/)(?:credentials?|secrets?)(?:\.[^/]*)?$/i,
+    /(^|\/)prod\.env$/i,
+    /\.env(?:\.[^/]*)?$/i,
+    /\.(?:log|map|zip|crx|pem|key|p12|pfx|bak|tmp|swp|orig)$/i,
     /\.(?:test|spec)\.[^/]+$/i,
-    /\.md$/i,
+    /\.(?:md|webp)$/i,
     /~$/,
 ];
 
@@ -57,17 +63,58 @@ function isExcluded(relativePath) {
     return EXCLUDED_FILE_PATTERNS.some(pattern => pattern.test(relativePath));
 }
 
+function isSafeRelativePath(relativePath) {
+    return typeof relativePath === 'string' &&
+        relativePath.length > 0 &&
+        !relativePath.startsWith('/') &&
+        !relativePath.includes('\\') &&
+        !relativePath.split('/').includes('..');
+}
+
 /**
- * extension/ 配下の提出対象ファイルを相対パス順に集める。
- * @returns {{ absolutePath: string, relativePath: string }[]}
+ * Git 管理下の extension ファイルを返す。Git が無い/リポジトリ外なら null。
+ * @returns {string[]|null}
  */
-function collectSubmissionFiles() {
+function getTrackedExtensionFiles() {
+    try {
+        const output = execFileSync('git', ['ls-files', '-z', '--', 'extension'], {
+            cwd: REPO_ROOT,
+            encoding: 'buffer',
+        });
+        if (!output || output.length === 0) return null;
+        return output.toString('utf8')
+            .split('\0')
+            .filter(Boolean)
+            .map(file => file.replace(/^extension\//, ''))
+            .filter(isSafeRelativePath);
+    } catch (_) {
+        return null;
+    }
+}
+
+function statSubmissionFile(relativePath) {
+    const absolutePath = path.join(EXTENSION_DIR, relativePath);
+    let stat;
+    try {
+        stat = fs.lstatSync(absolutePath);
+    } catch (_) {
+        throw new Error(`tracked submission file is missing from the working tree: ${relativePath}`);
+    }
+    if (stat.isSymbolicLink()) {
+        throw new Error(`symbolic links are not allowed in the webstore zip: ${relativePath}`);
+    }
+    if (!stat.isFile()) {
+        throw new Error(`submission entry is not a regular file: ${relativePath}`);
+    }
+    return { absolutePath, relativePath };
+}
+
+function walkSubmissionFiles() {
     const files = [];
     const skipped = [];
-
     const walk = (directory, relativeDirectory) => {
         const entries = fs.readdirSync(directory, { withFileTypes: true });
-        entries.sort((a, b) => a.name.localeCompare(b.name));
+        entries.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
         for (const entry of entries) {
             const relativePath = relativeDirectory
                 ? `${relativeDirectory}/${entry.name}`
@@ -77,6 +124,9 @@ function collectSubmissionFiles() {
                 continue;
             }
             const absolutePath = path.join(directory, entry.name);
+            if (entry.isSymbolicLink()) {
+                throw new Error(`symbolic links are not allowed in the webstore zip: ${relativePath}`);
+            }
             if (entry.isDirectory()) {
                 walk(absolutePath, relativePath);
             } else if (entry.isFile()) {
@@ -84,10 +134,72 @@ function collectSubmissionFiles() {
             }
         }
     };
-
     walk(EXTENSION_DIR, '');
-    files.sort((a, b) => a.relativePath.localeCompare(b.relativePath));
     return { files, skipped };
+}
+
+/**
+ * extension/ 配下の提出対象ファイルを決定的な相対パス順に集める。
+ * Git 管理下なら追跡ファイルだけを使う。
+ * @returns {{ files: {absolutePath: string, relativePath: string}[], skipped: string[] }}
+ */
+function collectSubmissionFiles() {
+    const tracked = getTrackedExtensionFiles();
+    if (tracked) {
+        const files = [];
+        const skipped = [];
+        for (const relativePath of tracked) {
+            if (isExcluded(relativePath)) {
+                skipped.push(relativePath);
+                continue;
+            }
+            files.push(statSubmissionFile(relativePath));
+        }
+        files.sort((a, b) => (a.relativePath < b.relativePath ? -1 : a.relativePath > b.relativePath ? 1 : 0));
+        return { files, skipped };
+    }
+    const walked = walkSubmissionFiles();
+    walked.files.sort((a, b) => (a.relativePath < b.relativePath ? -1 : a.relativePath > b.relativePath ? 1 : 0));
+    return walked;
+}
+
+function escapeRegExp(value) {
+    return String(value).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function globToRegExp(pattern) {
+    return new RegExp('^' + escapeRegExp(pattern).replace(/\\\*/g, '.*').replace(/\\\?/g, '.') + '$');
+}
+
+/**
+ * manifest が参照するファイルが提出物に含まれているか検証する。
+ * 欠落したまま「起動しない zip」を作らないための最後のゲート。
+ * @param {Object} manifest
+ * @param {{relativePath: string}[]} files
+ */
+function validateManifestFiles(manifest, files) {
+    const names = new Set(files.map(file => file.relativePath));
+    const required = new Set();
+    const add = value => { if (typeof value === 'string' && value) required.add(value); };
+    add(manifest.background?.service_worker);
+    add(manifest.options_ui?.page);
+    add(manifest.options_page);
+    add(manifest.action?.default_popup);
+    for (const value of Object.values(manifest.icons || {})) add(value);
+    for (const value of Object.values(manifest.action?.default_icon || {})) add(value);
+    for (const script of manifest.content_scripts || []) {
+        for (const value of script.js || []) add(value);
+        for (const value of script.css || []) add(value);
+    }
+    for (const resource of manifest.web_accessible_resources || []) {
+        for (const value of resource.resources || []) required.add(value);
+    }
+    for (const pattern of required) {
+        const matches = pattern.includes('*') || pattern.includes('?')
+            ? [...names].some(name => globToRegExp(pattern).test(name))
+            : names.has(pattern);
+        if (!matches) throw new Error(`manifest references a missing submission file: ${pattern}`);
+    }
 }
 
 async function buildWebstoreZip() {
@@ -107,6 +219,7 @@ async function buildWebstoreZip() {
     if (!files.some(file => file.relativePath === 'manifest.json')) {
         throw new Error('manifest.json must be at the zip root');
     }
+    validateManifestFiles(manifest, files);
 
     const zip = new JSZip();
     for (const file of files) {
@@ -128,7 +241,8 @@ async function buildWebstoreZip() {
     fs.writeFileSync(outputPath, buffer);
 
     console.log(`Created ${outputPath}`);
-    console.log(`Files: ${files.length}`);
+    console.log(`Files (${files.length}):`);
+    for (const file of files) console.log(`  - ${file.relativePath}`);
     console.log(`Manifest version: ${manifest.version}`);
     if (skipped.length > 0) {
         console.log(`Skipped: ${skipped.length}`);
@@ -144,4 +258,9 @@ if (require.main === module) {
     });
 }
 
-module.exports = { buildWebstoreZip, collectSubmissionFiles, isExcluded };
+module.exports = {
+    buildWebstoreZip,
+    collectSubmissionFiles,
+    isExcluded,
+    validateManifestFiles,
+};

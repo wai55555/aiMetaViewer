@@ -313,6 +313,8 @@ test('checkImageMetadata does not request unresolved thumbnail bytes through the
     let responses = [];
     const context = {
         console, Map, Set, WeakMap, WeakSet, Object, Array, String, Number, Boolean, JSON, RegExp, Error, Date, Math, Promise, URL,
+        adapterPacingOrigins: null,
+        siteRequestIntervalMs: () => 300,
         document: { baseURI: 'https://aibooru.online/' },
         window: { location: { hostname: 'aibooru.online' }, SiteAdapters: [] },
         settings: { minPixelCount: 0, minImageSize: 0, showAnalyzingBadge: false, debugAllDetections: false },
@@ -389,6 +391,10 @@ test('checkImageMetadata does not request unresolved thumbnail bytes through the
     vm2.runInContext(adaptersSource, context, { filename: 'adapters.js' });
     vm2.runInContext([
         'checkImageMetadata',
+        'isLikelyAdapterMediaOrigin',
+        'getAdapterPacingOriginSet',
+        'rememberAdapterPacingOrigin',
+        'rememberAdapterPacingUrls',
         'shouldSkipUnresolvedAdapterThumbnail',
         'shouldStopCandidateSearchAfterResponse',
         'isImageLinkHref',

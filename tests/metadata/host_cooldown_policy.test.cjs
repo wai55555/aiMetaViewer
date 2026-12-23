@@ -17,6 +17,7 @@ const REPO = path.resolve(__dirname, '../..');
 const backgroundSource = fs.readFileSync(path.join(REPO, 'extension/background.js'), 'utf8');
 const contentSource = fs.readFileSync(path.join(REPO, 'extension/content.js'), 'utf8');
 const uiSource = fs.readFileSync(path.join(REPO, 'extension/ui.js'), 'utf8');
+const scannerSource = fs.readFileSync(path.join(REPO, 'extension/scanner/core.js'), 'utf8');
 
 function sliceFunction(name) {
     const start = backgroundSource.indexOf(`function ${name}(`);
@@ -148,6 +149,7 @@ function loadHostHarness({ storage = createStorage(), now = 1_000_000 } = {}) {
         'getHostPacingTargetIntervalMs',
         'isHostPacingTargetOrigin',
         'buildImageMetadataSuccessResult',
+        'isHostPacingStateActive',
         'pruneHostPacingStates',
         'decayHostPacingPenalty',
         'getHostPacingIntervalMs',
@@ -1726,5 +1728,36 @@ test('adapter requestIntervalMs hints flow from content messages into background
     assert.match(backgroundSource, /noteHostPacingTargetOrigin\(getHostPacingOrigin\(imageUrl\), pacingHint\)/);
     assert.match(backgroundSource, /noteHostPacingTargetOrigin\(getHostPacingOrigin\(videoUrl\), pacingHint\)/);
     assert.match(uiSource, /requestIntervalMs: pacingHint/);
+    assert.match(uiSource, /probePngInfoForModal[\s\S]*requestIntervalMs: pacingHint/);
+    assert.match(scannerSource, /getAdapterPacingHintForUrl\(url\)/);
+    assert.match(scannerSource, /requestIntervalMs: pacingHint/);
     assert.match(backgroundSource, /HOST_PACING_UNPACED_MAX_INFLIGHT = 4/);
+});
+
+test('a 429 without Retry-After delays the next start by the penalty interval', () => {
+    const { api, context, state } = loadHostHarness();
+    const host = 'https://pixiv.example.test';
+    api.noteHostPacingResponse(host, {
+        status: 429,
+        ok: false,
+        headers: { get: () => null },
+    }, state.now);
+    const pacing = context.hostPacingStates.get(host);
+    assert.equal(pacing.penaltyLevel, 1);
+    assert.ok(pacing.nextAllowedAt >= state.now + 600,
+        'the doubled default interval is applied even without Retry-After');
+    assert.equal(api.getHostPacingIntervalMs(pacing, state.now, host), 600);
+});
+
+test('target interval hints do not downgrade an existing declaration', () => {
+    const { api, context, state } = loadHostHarness();
+    const host = 'https://cdn.example.test';
+    api.noteHostPacingTargetOrigin(host, 300, state.now);
+    api.noteHostPacingTargetOrigin(host, 100, state.now);
+    assert.equal(api.getHostPacingTargetIntervalMs(host, state.now), 300,
+        'a smaller later declaration does not remove the existing protection');
+    api.noteHostPacingTargetOrigin(host, 500, state.now);
+    assert.equal(api.getHostPacingTargetIntervalMs(host, state.now), 500,
+        'a larger declaration raises the interval');
+    assert.equal(context.hostPacingTargetOrigins.get(host).intervalMs, 500);
 });

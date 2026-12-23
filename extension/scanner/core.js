@@ -201,11 +201,16 @@ async function fetchMetadataBatch(urlsToFetch, urlToImagesMap, onProgress, isCan
         while (queue.length > 0 && !isCancelled() && !transientMessageFailure) {
             const url = queue.shift();
             uniqueFetchCount++;
+            const relatedImages = urlToImagesMap.get(url) || [];
+            const pacingHint = typeof getAdapterPacingHintForUrl === 'function'
+                ? getAdapterPacingHintForUrl(url)
+                : 0;
 
             try {
                 const response = await sendMessageToBrave({
                     action: 'fetchImageMetadata',
-                    imageUrl: url
+                    imageUrl: url,
+                    ...(pacingHint > 0 ? { requestIntervalMs: pacingHint } : {})
                 });
 
                 // 署名プローブで拾った候補は「メタデータなし確定」ではない。
@@ -251,7 +256,6 @@ async function fetchMetadataBatch(urlsToFetch, urlToImagesMap, onProgress, isCan
             }
 
             // プログレス更新
-            const relatedImages = urlToImagesMap.get(url) || [];
             processedCount += relatedImages.length;
 
             const resMeta = fetchResults.get(url);

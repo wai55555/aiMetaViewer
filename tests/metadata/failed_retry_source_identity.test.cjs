@@ -177,6 +177,8 @@ function loadHarness({ storage, baseURI = 'https://example.test/page/' } = {}) {
         IMAGE_ANALYSIS_STATE_TTL_MS: STATE_TTL,
         IMAGE_ANALYSIS_STATE_FUTURE_SKEW_MS: 60 * 1000,
         imageAnalysisRetryStates,
+        adapterPacingOrigins: null,
+        siteRequestIntervalMs: () => 300,
         imageAnalysisPersistentStates: new Map(),
         imageAnalysisPersistentIdentityIndex: new Map(),
         imageAnalysisPersistentParsedIdentities: new Map(),
@@ -222,6 +224,12 @@ function loadHarness({ storage, baseURI = 'https://example.test/page/' } = {}) {
     const functions = [
         'getSafeUrlId',
         'getCurrentImageSource',
+        'isLikelyAdapterMediaOrigin',
+        'getAdapterPacingOriginSet',
+        'rememberAdapterPacingOrigin',
+        'rememberAdapterPacingUrls',
+        'getAdapterPacingHintForUrl',
+        'rememberAdapterVideoPacingOrigins',
         'shouldSkipUnresolvedAdapterThumbnail',
         'isImageLinkHref',
         'isThumbnailHrefForAdapters',
@@ -2526,5 +2534,104 @@ test('exact persisted identity lookup returns before any parse or scan', () => {
         assert.equal(parseCount, 0, 'the exact path neither parses nor scans the index');
     } finally {
         context.JSON.parse = realParse;
+    }
+});
+
+test('pacing hints only cover adapter-resolved or adapter-recognized origins', () => {
+    const { context } = loadHarness();
+    const {
+        resolveImageAnalysisTarget,
+        getAdapterPacingHintForUrl,
+        rememberAdapterVideoPacingOrigins,
+        isLikelyAdapterMediaOrigin,
+    } = context.__img;
+    context.location = { hostname: 'page.test' };
+    const external = 'https://external.test/original.jpg';
+    const target = 'https://cdn.page.test/original.jpg';
+    const img = {
+        currentSrc: 'https://cdn.page.test/180x180/a.jpg',
+        src: 'https://cdn.page.test/180x180/a.jpg',
+        closest: selector => (selector === 'a' ? { href: external } : null),
+    };
+    const baseAdapter = {
+        match: () => true,
+        requestIntervalMs: 300,
+        resolve: () => null,
+        isThumbnailUrl: () => false,
+    };
+
+    context.SiteAdapters = [baseAdapter];
+    const fallback = resolveImageAnalysisTarget(img, img.src, false);
+    assert.equal(fallback.adapterRequestIntervalMs, 0,
+        'a parent-link fallback does not inherit the page pacing declaration');
+    assert.equal(getAdapterPacingHintForUrl(external), 0,
+        'an unrelated fallback origin is not marked for pacing');
+
+    context.SiteAdapters = [{ ...baseAdapter, resolve: () => target }];
+    const resolved = resolveImageAnalysisTarget(img, img.src, false);
+    assert.equal(resolved.adapterRequestIntervalMs, 300);
+    assert.equal(getAdapterPacingHintForUrl(target), 300,
+        'the resolved original origin keeps the declared interval');
+    assert.equal(getAdapterPacingHintForUrl('https://other.test/a.jpg'), 0,
+        'unrelated origins are not marked by a successful resolution');
+    assert.equal(getAdapterPacingHintForUrl(external), 0,
+        'a different site is not marked by a successful resolution');
+
+    context.SiteAdapters = [{
+        ...baseAdapter,
+        isThumbnailUrl: src => src.includes('/180x180/'),
+    }];
+    assert.equal(getAdapterPacingHintForUrl(img.src), 300,
+        'an adapter-recognized thumbnail origin can be paced');
+    assert.equal(getAdapterPacingHintForUrl('https://external.test/thumb.jpg'), 0);
+    const sameSite = {
+        currentSrc: 'https://cdn.page.test/180x180/same.jpg',
+        src: 'https://cdn.page.test/180x180/same.jpg',
+        closest: () => null,
+    };
+    const sameSiteResolution = resolveImageAnalysisTarget(sameSite, sameSite.src, false);
+    assert.equal(sameSiteResolution.adapterRequestIntervalMs, 300,
+        'an already-original same-site media URL keeps the declared interval');
+    assert.equal(getAdapterPacingHintForUrl(sameSite.src), 300);
+
+    const video = 'https://cdn.page.test/clip.mp4';
+    context.SiteAdapters = [{
+        ...baseAdapter,
+        videoCandidates: () => [video],
+    }];
+    rememberAdapterVideoPacingOrigins({ tagName: 'IMG' });
+    assert.equal(getAdapterPacingHintForUrl(video), 300,
+        'adapter-provided video candidates are paced');
+    assert.equal(getAdapterPacingHintForUrl('https://external.test/clip.mp4'), 0,
+        'a DOM video URL outside adapter candidates is not paced');
+
+    context.location = { hostname: 'site.co.uk' };
+    assert.equal(isLikelyAdapterMediaOrigin('https://cdn.site.co.uk/a.jpg'), true,
+        'same multi-label site domains are related');
+    assert.equal(isLikelyAdapterMediaOrigin('https://other.co.uk/a.jpg'), false,
+        'unrelated multi-label suffixes are not treated as the same site');
+});
+
+test('the parsed persistent identity cache is bounded by stored identities', () => {
+    const { context } = loadHarness();
+    const {
+        setPersistedImageAnalysisState,
+        findPersistedImageAnalysisEntry,
+    } = context.__img;
+    const now = Date.now();
+    const stored = JSON.stringify(['img', ['stored-hash']]);
+    setPersistedImageAnalysisState(stored, 'confirmed-empty', { updatedAt: now, targetKey: '' });
+    for (let index = 0; index < 200; index += 1) {
+        findPersistedImageAnalysisEntry(
+            JSON.stringify(['img', ['lookup-' + index]]),
+            undefined,
+            now,
+        );
+    }
+    assert.ok(context.imageAnalysisPersistentParsedIdentities.size <= 2,
+        'lookup-only identities are not retained in the parse cache');
+    for (const identity of context.imageAnalysisPersistentParsedIdentities.keys()) {
+        assert.equal(context.imageAnalysisPersistentStates.has(identity), true,
+            'every cached identity is a stored identity');
     }
 });

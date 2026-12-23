@@ -791,12 +791,16 @@ async function waitForHostCooldownInit() {
  * @param {string} origin
  * @returns {Object}
  */
-function pruneHostPacingStates(now = Date.now()) {
-    const isActive = state => Boolean(state) && (
+function isHostPacingStateActive(state, now = Date.now()) {
+    return Boolean(state) && (
         (state.inflight || 0) > 0 ||
         (Number(state.nextAllowedAt) || 0) > now ||
         (Number(state.penaltyLevel) || 0) > 0
     );
+}
+
+function pruneHostPacingStates(now = Date.now()) {
+    const isActive = state => isHostPacingStateActive(state, now);
     for (const [origin, entry] of Array.from(hostPacingTargetOrigins.entries())) {
         if (!entry || now - (Number(entry.updatedAt) || 0) >= HOST_PACING_STATE_TTL_MS) {
             hostPacingTargetOrigins.delete(origin);
@@ -806,6 +810,8 @@ function pruneHostPacingStates(now = Date.now()) {
         let oldestOrigin = '';
         let oldestAt = Infinity;
         for (const [origin, entry] of hostPacingTargetOrigins.entries()) {
+            // 稼働中の origin を対象から外すと、その取得だけ保護が消える。
+            if (isHostPacingStateActive(hostPacingStates.get(origin), now)) continue;
             const at = Number(entry && entry.updatedAt) || 0;
             if (at < oldestAt) {
                 oldestAt = at;
@@ -861,8 +867,11 @@ function noteHostPacingTargetOrigin(origin, intervalMs, now = Date.now()) {
     if (!origin) return;
     const value = Number(intervalMs);
     if (!Number.isFinite(value) || value < 0) return;
+    const previous = getHostPacingTargetEntry(origin, now);
+    const previousInterval = previous ? (Number(previous.intervalMs) || 0) : 0;
     hostPacingTargetOrigins.set(origin, {
-        intervalMs: Math.min(value, HOST_PACING_MAX_INTERVAL_MS),
+        // 同じ origin への小さい宣言で、既存の保護を格下げしない。
+        intervalMs: Math.min(Math.max(previousInterval, value), HOST_PACING_MAX_INTERVAL_MS),
         updatedAt: now,
     });
     pruneHostPacingStates(now);
@@ -995,8 +1004,11 @@ function noteHostPacingResponse(origin, response, now = Date.now()) {
         const retryAfterMs = parseRetryAfterMs(response.headers?.get?.('Retry-After'));
         const resetMs = parseRateLimitResetMs(response.headers?.get?.('X-RateLimit-Reset'), now);
         const waitMs = Math.max(retryAfterMs, resetMs);
-        if (waitMs > 0) {
-            state.nextAllowedAt = Math.max(state.nextAllowedAt || 0, now + Math.min(waitMs, HOST_COOLDOWN_RETRY_AFTER_MAX_MS));
+        // Retry-After が無くても、倍化した penalty interval を次の開始まで待つ。
+        const interval = getHostPacingIntervalMs(state, now, origin);
+        const wait = Math.max(waitMs, interval);
+        if (wait > 0) {
+            state.nextAllowedAt = Math.max(state.nextAllowedAt || 0, now + Math.min(wait, HOST_COOLDOWN_RETRY_AFTER_MAX_MS));
         }
     } else if (response && response.ok) {
         state.lastSuccessAt = now;
@@ -1016,6 +1028,10 @@ async function pacedFetchForHost(url, init, signal) {
     const requestInit = init || {};
     const origin = getHostPacingOrigin(url);
     if (!origin) return fetch(url, requestInit);
+    const requestContext = typeof getAnalysisContext === 'function' ? getAnalysisContext(url) : null;
+    if (requestContext && Number(requestContext.requestIntervalMs) > 0) {
+        noteHostPacingTargetOrigin(origin, requestContext.requestIntervalMs);
+    }
     const release = await acquireHostPacingSlot(origin, signal || requestInit.signal || null);
     let response;
     try {
@@ -3017,7 +3033,11 @@ const NON_PNG_LOCAL_FILE = /\.(?:jpe?g|jfif|pjpeg|jpe|webp|gif|avif|bmp|dib|tiff
  * @param {string} imageUrl
  * @returns {Promise<Object>} - { success, format, colorType, bitDepth, hasAlpha, stealthEligible, ... }
  */
-async function probePngInfo(imageUrl) {
+async function probePngInfo(imageUrl, requestIntervalMs = 0) {
+    const pacingHint = Number(requestIntervalMs);
+    if (Number.isFinite(pacingHint) && pacingHint > 0) {
+        noteHostPacingTargetOrigin(getHostPacingOrigin(imageUrl), pacingHint);
+    }
     if (typeof imageUrl !== 'string' || imageUrl.length === 0) return { success: false };
     const cached = pngInfoProbeCacheable(imageUrl) ? readPngInfoProbe(imageUrl) : undefined;
     if (cached) return cached;
@@ -4376,7 +4396,7 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
 
     // PNG の IHDR だけを読む軽量 probe（Stealth 判定ボタンの表示可否）
     if (request.action === 'probePngInfo') {
-        probePngInfo(request.imageUrl)
+        probePngInfo(request.imageUrl, request.requestIntervalMs)
             .then(sendResponse)
             .catch(() => sendResponse({ success: false }));
         return true;

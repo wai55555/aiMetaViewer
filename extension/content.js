@@ -816,7 +816,11 @@ function getPersistedParsedIdentity(identity) {
         return imageAnalysisPersistentParsedIdentities.get(identity);
     }
     const parsed = parseImageIdentity(identity);
-    imageAnalysisPersistentParsedIdentities.set(identity, parsed);
+    // 保存対象の identity だけをキャッシュする。検索だけの一時的な
+    // 変種がページ存続中に無界に増えないようにする。
+    if (imageAnalysisPersistentStates.has(identity)) {
+        imageAnalysisPersistentParsedIdentities.set(identity, parsed);
+    }
     return parsed;
 }
 
@@ -1249,6 +1253,7 @@ function resolveImageAnalysisTarget(img, src, debugAllDetections, options) {
     };
     const log = silent ? () => {} : (message, payload) => debugLog(message, payload);
     let thumbnailUnresolved = false;
+    let unresolvedPacingIntervalMs = 0;
     const matchedAdapters = [];
     if (typeof window !== 'undefined' && Array.isArray(window.SiteAdapters)) {
         for (const adapter of window.SiteAdapters) {
@@ -1265,13 +1270,19 @@ function resolveImageAnalysisTarget(img, src, debugAllDetections, options) {
             if (adapter.skipAnimatedWebp === true) result.adapterSkipsAnimatedWebp = true;
             if (adapter.continueOnConfirmedEmpty === false) result.adapterStopsOnConfirmedEmpty = true;
             const requestIntervalMs = Number(adapter.requestIntervalMs);
-            if (Number.isFinite(requestIntervalMs) && requestIntervalMs > 0) {
-                result.adapterRequestIntervalMs = requestIntervalMs;
-            }
             const resolvedUrl = adapter.resolve(img);
             if (resolvedUrl) {
                 result.targetUrl = resolvedUrl;
                 result.isLinkedImage = true;
+                if (Number.isFinite(requestIntervalMs) && requestIntervalMs > 0) {
+                    result.adapterRequestIntervalMs = requestIntervalMs;
+                }
+                rememberAdapterPacingUrls(resolvedUrl);
+                if (typeof adapter.isThumbnailUrl === 'function') {
+                    try {
+                        if (adapter.isThumbnailUrl(src) === true) rememberAdapterPacingOrigin(src);
+                    } catch (_) { /* 判定不能なサムネイルは無視する */ }
+                }
                 log('[AI Meta Viewer] Adapter resolved URL:', {
                     originalSrc: src.substring(0, 80),
                     resolvedUrl: Array.isArray(resolvedUrl)
@@ -1279,6 +1290,11 @@ function resolveImageAnalysisTarget(img, src, debugAllDetections, options) {
                         : resolvedUrl.substring(0, 80),
                 });
                 break;
+            }
+            if (!resolvedUrl && Number.isFinite(requestIntervalMs) && requestIntervalMs > 0) {
+                // 最終的な取得先が決まるまで保留する。親リンク fallback が
+                // 外部 URL に変わった場合は、この間隔を適用しない。
+                unresolvedPacingIntervalMs = requestIntervalMs;
             }
             if (!debugAllDetections && shouldSkipUnresolvedAdapterThumbnail(adapter, src, resolvedUrl)) {
                 thumbnailUnresolved = true;
@@ -1297,6 +1313,14 @@ function resolveImageAnalysisTarget(img, src, debugAllDetections, options) {
             result.targetUrl = href;
             result.isLinkedImage = true;
         }
+    }
+
+    if (unresolvedPacingIntervalMs > 0 && result.adapterRequestIntervalMs === 0 &&
+        isLikelyAdapterMediaOrigin(result.targetUrl)) {
+        // 既に原本を表示しているページでも、最終的な取得先が同じサイトの
+        // 配信先なら宣言された間隔を維持する（外部埋め込みは対象外）。
+        result.adapterRequestIntervalMs = unresolvedPacingIntervalMs;
+        rememberAdapterPacingUrls(result.targetUrl);
     }
 
     if (!result.isLinkedImage && thumbnailUnresolved && !debugAllDetections) {
@@ -3872,6 +3896,118 @@ const queueRequeueAttempts = new WeakMap();
 // 一覧サムネイルをスクロールしただけで原本へ連続アクセスするのを避けるためで、
 // ユーザー操作（hover）はこの間隔を通さない。
 let siteRequestIntervalMsCache = null;
+
+// アダプター解決が成立した取得先 origin。ページ上の任意の origin を
+// ペーシング対象にしないため、解決済み URL とアダプターがサムネイルと
+// 認識した URL だけを登録する。
+let adapterPacingOrigins = null;
+
+function getAdapterPacingOriginSet() {
+    if (!adapterPacingOrigins) adapterPacingOrigins = new Set();
+    return adapterPacingOrigins;
+}
+
+function rememberAdapterPacingOrigin(url) {
+    if (typeof url !== 'string' || !url) return;
+    const origin = getCandidateOriginKey(url);
+    if (origin) getAdapterPacingOriginSet().add(origin);
+}
+
+function rememberAdapterPacingUrls(urls) {
+    if (Array.isArray(urls)) {
+        for (const url of urls) rememberAdapterPacingOrigin(url);
+    } else {
+        rememberAdapterPacingOrigin(urls);
+    }
+}
+
+/**
+ * ページ本体と同じ登録可能ドメイン配下の配信先か。アダプターが既に原本を
+ * 表示しているページ（解決結果が null）でも、同一サイトの CDN だけを
+ * ペーシング対象にするための保守的な判定。外部埋め込みは対象外。
+ * @param {string} url
+ * @returns {boolean}
+ */
+const COMMON_MULTI_LABEL_SUFFIXES = new Set([
+    'co.uk', 'org.uk', 'ac.uk', 'gov.uk',
+    'com.au', 'net.au', 'org.au',
+    'co.jp', 'ne.jp', 'or.jp',
+    'co.kr', 'com.br', 'com.cn', 'com.tw', 'co.in', 'co.nz', 'co.za', 'com.mx', 'com.tr',
+]);
+
+function getSiteKey(host) {
+    const parts = String(host || '').toLowerCase().split('.').filter(Boolean);
+    if (parts.length < 2) return parts.join('.');
+    const lastTwo = parts.slice(-2).join('.');
+    if (parts.length >= 3 && COMMON_MULTI_LABEL_SUFFIXES.has(lastTwo)) {
+        return parts.slice(-3).join('.');
+    }
+    return lastTwo;
+}
+
+function isLikelyAdapterMediaOrigin(url) {
+    try {
+        const parsed = new URL(String(url || ''), document.baseURI);
+        if (!['http:', 'https:'].includes(parsed.protocol)) return false;
+        const pageHost = String(window?.location?.hostname || '').toLowerCase();
+        const host = parsed.hostname.toLowerCase();
+        if (!pageHost || !host) return false;
+        if (host === pageHost || host.endsWith('.' + pageHost) || pageHost.endsWith('.' + host)) return true;
+        return getSiteKey(host) === getSiteKey(pageHost);
+    } catch (_) {
+        return false;
+    }
+}
+
+/**
+ * URL がアダプター解決済みの取得先か、アダプターがサムネイルと認識した
+ * 取得先、またはページと同じサイトの配信先である場合だけ、宣言された
+ * 間隔を返す。ページ上の外部埋め込みや親リンク fallback の origin を
+ * 対象にしないための境界。
+ * @param {string} url
+ * @returns {number}
+ */
+function getAdapterPacingHintForUrl(url) {
+    const interval = Number(siteRequestIntervalMs());
+    if (!(interval > 0) || typeof url !== 'string' || !url) return 0;
+    const origin = getCandidateOriginKey(url);
+    if (!origin) return 0;
+    const origins = getAdapterPacingOriginSet();
+    if (origins.has(origin)) return interval;
+    if (typeof window === 'undefined' || !Array.isArray(window.SiteAdapters)) return 0;
+    for (const adapter of window.SiteAdapters) {
+        if (!adapter || typeof adapter.match !== 'function' || adapter.match() !== true) continue;
+        if (typeof adapter.isThumbnailUrl !== 'function') continue;
+        try {
+            if (adapter.isThumbnailUrl(url) === true) {
+                origins.add(origin);
+                return interval;
+            }
+        } catch (_) { /* 判定不能なアダプターは無視する */ }
+    }
+    if (isLikelyAdapterMediaOrigin(url)) {
+        origins.add(origin);
+        return interval;
+    }
+    return 0;
+}
+
+/**
+ * 動画候補のうちアダプターが返した URL の origin を、対象 origin として
+ * 記録する。DOM の外部動画 URL まで対象にしないための確認に使う。
+ * @param {Element} element
+ */
+function rememberAdapterVideoPacingOrigins(element) {
+    if (!(Number(siteRequestIntervalMs()) > 0) || typeof window === 'undefined' ||
+        !Array.isArray(window.SiteAdapters)) return;
+    for (const adapter of window.SiteAdapters) {
+        if (!adapter || typeof adapter.match !== 'function' || adapter.match() !== true) continue;
+        if (typeof adapter.videoCandidates !== 'function') continue;
+        try {
+            rememberAdapterPacingUrls(adapter.videoCandidates(element));
+        } catch (_) { /* 解決できない動画候補は無視する */ }
+    }
+}
 function siteRequestIntervalMs() {
     if (siteRequestIntervalMsCache !== null) return siteRequestIntervalMsCache;
     siteRequestIntervalMsCache = 0;
