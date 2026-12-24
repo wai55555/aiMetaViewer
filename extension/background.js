@@ -381,9 +381,13 @@ const HOST_COOLDOWN_MAX_GENERATIONS = 200;
 const HOST_COOLDOWN_ALARM_PREFIX = 'hostCooldown:';
 // 同一 origin への実リクエスト送信間隔と同時本数。処理の進行を待たせないため
 // 待機はホスト単位のキューで行い、他ホストの要求は待たせない。
+// 300ms の間隔・同時 2 本は、アダプターが requestIntervalMs を宣言した
+// ホスト（content から要求ごとに通知される）と、429 を受けた origin だけに
+// 適用する。それ以外は間隔なし・同時 4 本（content 側の同時実行上限）とする。
 const HOST_PACING_DEFAULT_INTERVAL_MS = 300;
 const HOST_PACING_MAX_INTERVAL_MS = 5000;
 const HOST_PACING_MAX_INFLIGHT = 2;
+const HOST_PACING_UNPACED_MAX_INFLIGHT = 4;
 const HOST_PACING_MAX_ENTRIES = 100;
 const HOST_PACING_STATE_TTL_MS = 10 * 60 * 1000;
 const HOST_PACING_PENALTY_DECAY_MS = 60 * 1000;
@@ -394,6 +398,8 @@ let hostCooldownGenerations = new Map();
 let hostCooldownClearCounters = new Map();
 let hostCooldownClearSeq = 0;
 let hostPacingStates = new Map();
+// requestIntervalMs を宣言したアダプターの origin。TTL 付きで保持する。
+let hostPacingTargetOrigins = new Map();
 let hostCooldownAlarmInFlight = new Set();
 let hostCooldownSaveTimer = null;
 let hostCooldownSaveRetryTimer = null;
@@ -785,12 +791,36 @@ async function waitForHostCooldownInit() {
  * @param {string} origin
  * @returns {Object}
  */
-function pruneHostPacingStates(now = Date.now()) {
-    const isActive = state => Boolean(state) && (
+function isHostPacingStateActive(state, now = Date.now()) {
+    return Boolean(state) && (
         (state.inflight || 0) > 0 ||
         (Number(state.nextAllowedAt) || 0) > now ||
         (Number(state.penaltyLevel) || 0) > 0
     );
+}
+
+function pruneHostPacingStates(now = Date.now()) {
+    const isActive = state => isHostPacingStateActive(state, now);
+    for (const [origin, entry] of Array.from(hostPacingTargetOrigins.entries())) {
+        if (!entry || now - (Number(entry.updatedAt) || 0) >= HOST_PACING_STATE_TTL_MS) {
+            hostPacingTargetOrigins.delete(origin);
+        }
+    }
+    while (hostPacingTargetOrigins.size > HOST_PACING_MAX_ENTRIES) {
+        let oldestOrigin = '';
+        let oldestAt = Infinity;
+        for (const [origin, entry] of hostPacingTargetOrigins.entries()) {
+            // 稼働中の origin を対象から外すと、その取得だけ保護が消える。
+            if (isHostPacingStateActive(hostPacingStates.get(origin), now)) continue;
+            const at = Number(entry && entry.updatedAt) || 0;
+            if (at < oldestAt) {
+                oldestAt = at;
+                oldestOrigin = origin;
+            }
+        }
+        if (!oldestOrigin) break;
+        hostPacingTargetOrigins.delete(oldestOrigin);
+    }
     for (const [origin, state] of Array.from(hostPacingStates.entries())) {
         if (!state) {
             hostPacingStates.delete(origin);
@@ -826,6 +856,53 @@ function getHostPacingState(origin) {
     return state;
 }
 
+/**
+ * 対象ホストの interval を記録する。content がアダプター宣言
+ * （requestIntervalMs）付きで要求したときだけ呼ばれる。
+ * @param {string} origin
+ * @param {number} intervalMs
+ * @param {number} [now]
+ */
+function noteHostPacingTargetOrigin(origin, intervalMs, now = Date.now()) {
+    if (!origin) return;
+    const value = Number(intervalMs);
+    if (!Number.isFinite(value) || value < 0) return;
+    const previous = getHostPacingTargetEntry(origin, now);
+    const previousInterval = previous ? (Number(previous.intervalMs) || 0) : 0;
+    hostPacingTargetOrigins.set(origin, {
+        // 同じ origin への小さい宣言で、既存の保護を格下げしない。
+        intervalMs: Math.min(Math.max(previousInterval, value), HOST_PACING_MAX_INTERVAL_MS),
+        updatedAt: now,
+    });
+    pruneHostPacingStates(now);
+}
+
+/**
+ * 対象ホストの interval を返す。期限切れは削除して 0 を返す。
+ * @param {string} origin
+ * @param {number} [now]
+ * @returns {number}
+ */
+function getHostPacingTargetEntry(origin, now = Date.now()) {
+    const entry = hostPacingTargetOrigins.get(origin);
+    if (!entry) return null;
+    if (now - (Number(entry.updatedAt) || 0) >= HOST_PACING_STATE_TTL_MS) {
+        hostPacingTargetOrigins.delete(origin);
+        return null;
+    }
+    return entry;
+}
+
+function getHostPacingTargetIntervalMs(origin, now = Date.now()) {
+    const entry = getHostPacingTargetEntry(origin, now);
+    return entry ? Number(entry.intervalMs) || 0 : 0;
+}
+
+function isHostPacingTargetOrigin(origin, state, now = Date.now()) {
+    if (getHostPacingTargetEntry(origin, now)) return true;
+    return Boolean(state && state.penaltyLevel > 0);
+}
+
 function decayHostPacingPenalty(state, now) {
     if (!state || state.penaltyLevel <= 0) return;
     if (!Number.isFinite(state.lastPenaltyAt) || !state.lastPenaltyAt) return;
@@ -837,14 +914,17 @@ function decayHostPacingPenalty(state, now) {
 }
 
 function getHostPacingBaseIntervalMs(origin) {
-    // 実測では既定の 300ms がどの配信ホストでも安全圏だった。
-    // ホスト別の上書きが必要になった場合だけここで分岐する。
-    return HOST_PACING_DEFAULT_INTERVAL_MS;
+    // アダプターが間隔を宣言した origin だけ 300ms を適用する。
+    return getHostPacingTargetIntervalMs(origin);
 }
 
 function getHostPacingIntervalMs(state, now = Date.now(), origin = '') {
     const level = state && Number.isFinite(state.penaltyLevel) ? state.penaltyLevel : 0;
-    const base = getHostPacingBaseIntervalMs(origin);
+    const targetInterval = getHostPacingTargetIntervalMs(origin, now);
+    // 未知の host でも 429 を踏めば penalty が付き、その間だけ既定の
+    // 300ms を基準に倍化する。penalty が減衰すると間隔なしへ戻る。
+    if (targetInterval <= 0 && level <= 0) return 0;
+    const base = targetInterval > 0 ? targetInterval : HOST_PACING_DEFAULT_INTERVAL_MS;
     return Math.min(base * Math.pow(2, Math.max(0, level)), HOST_PACING_MAX_INTERVAL_MS);
 }
 
@@ -888,7 +968,10 @@ async function acquireHostPacingSlot(origin, signal) {
         decayHostPacingPenalty(state, now);
         const interval = getHostPacingIntervalMs(state, now, origin);
         const waitSpacing = Math.max(0, state.nextAllowedAt - now);
-        if (state.inflight < HOST_PACING_MAX_INFLIGHT && waitSpacing <= 0) {
+        const maxInflight = isHostPacingTargetOrigin(origin, state, now)
+            ? HOST_PACING_MAX_INFLIGHT
+            : HOST_PACING_UNPACED_MAX_INFLIGHT;
+        if (state.inflight < maxInflight && waitSpacing <= 0) {
             state.inflight += 1;
             state.nextAllowedAt = now + interval;
             state.updatedAt = now;
@@ -921,8 +1004,11 @@ function noteHostPacingResponse(origin, response, now = Date.now()) {
         const retryAfterMs = parseRetryAfterMs(response.headers?.get?.('Retry-After'));
         const resetMs = parseRateLimitResetMs(response.headers?.get?.('X-RateLimit-Reset'), now);
         const waitMs = Math.max(retryAfterMs, resetMs);
-        if (waitMs > 0) {
-            state.nextAllowedAt = Math.max(state.nextAllowedAt || 0, now + Math.min(waitMs, HOST_COOLDOWN_RETRY_AFTER_MAX_MS));
+        // Retry-After が無くても、倍化した penalty interval を次の開始まで待つ。
+        const interval = getHostPacingIntervalMs(state, now, origin);
+        const wait = Math.max(waitMs, interval);
+        if (wait > 0) {
+            state.nextAllowedAt = Math.max(state.nextAllowedAt || 0, now + Math.min(wait, HOST_COOLDOWN_RETRY_AFTER_MAX_MS));
         }
     } else if (response && response.ok) {
         state.lastSuccessAt = now;
@@ -942,6 +1028,10 @@ async function pacedFetchForHost(url, init, signal) {
     const requestInit = init || {};
     const origin = getHostPacingOrigin(url);
     if (!origin) return fetch(url, requestInit);
+    const requestContext = typeof getAnalysisContext === 'function' ? getAnalysisContext(url) : null;
+    if (requestContext && Number(requestContext.requestIntervalMs) > 0) {
+        noteHostPacingTargetOrigin(origin, requestContext.requestIntervalMs);
+    }
     const release = await acquireHostPacingSlot(origin, signal || requestInit.signal || null);
     let response;
     try {
@@ -950,7 +1040,11 @@ async function pacedFetchForHost(url, init, signal) {
         try {
             noteHostPacingResponse(origin, response);
             const finalOrigin = getHostPacingOrigin(response?.url || '');
-            if (finalOrigin && finalOrigin !== origin) noteHostPacingResponse(finalOrigin, response);
+            if (finalOrigin && finalOrigin !== origin) {
+                const targetInterval = getHostPacingTargetIntervalMs(origin);
+                if (targetInterval > 0) noteHostPacingTargetOrigin(finalOrigin, targetInterval);
+                noteHostPacingResponse(finalOrigin, response);
+            }
         } catch (_) { /* ignore */ }
         release();
     }
@@ -2939,7 +3033,11 @@ const NON_PNG_LOCAL_FILE = /\.(?:jpe?g|jfif|pjpeg|jpe|webp|gif|avif|bmp|dib|tiff
  * @param {string} imageUrl
  * @returns {Promise<Object>} - { success, format, colorType, bitDepth, hasAlpha, stealthEligible, ... }
  */
-async function probePngInfo(imageUrl) {
+async function probePngInfo(imageUrl, requestIntervalMs = 0) {
+    const pacingHint = Number(requestIntervalMs);
+    if (Number.isFinite(pacingHint) && pacingHint > 0) {
+        noteHostPacingTargetOrigin(getHostPacingOrigin(imageUrl), pacingHint);
+    }
     if (typeof imageUrl !== 'string' || imageUrl.length === 0) return { success: false };
     const cached = pngInfoProbeCacheable(imageUrl) ? readPngInfoProbe(imageUrl) : undefined;
     if (cached) return cached;
@@ -3129,7 +3227,12 @@ async function readHeadBytes(response, limit) {
 }
 
 function requestImageMetadata(imageUrl, { tabId = null, priority = ANALYSIS_PRIORITY_BATCH,
-    order = ANALYSIS_ORDER_FIFO, forceStealth = false, skipAnimatedWebp = false } = {}) {
+    order = ANALYSIS_ORDER_FIFO, forceStealth = false, skipAnimatedWebp = false,
+    requestIntervalMs = 0 } = {}) {
+    const pacingHint = Number(requestIntervalMs);
+    if (Number.isFinite(pacingHint) && pacingHint > 0) {
+        noteHostPacingTargetOrigin(getHostPacingOrigin(imageUrl), pacingHint);
+    }
     const existing = inFlightAnalyses.get(imageUrl);
     if (existing && !existing.settled && existing.signal && !existing.signal.aborted) {
         if (existing.forceStealth === forceStealth &&
@@ -3144,7 +3247,7 @@ function requestImageMetadata(imageUrl, { tabId = null, priority = ANALYSIS_PRIO
         // 進行中の解析が終わってから要求し直す。再要求の結果をそのまま
         // 呼び出し元へ返す（`finally` は戻り値を捨ててしまう）。
         return existing.promise.then(() => requestImageMetadata(imageUrl, {
-            tabId, priority, order, forceStealth, skipAnimatedWebp,
+            tabId, priority, order, forceStealth, skipAnimatedWebp, requestIntervalMs,
         }));
     }
 
@@ -3162,6 +3265,7 @@ function requestImageMetadata(imageUrl, { tabId = null, priority = ANALYSIS_PRIO
         debugForceFullFetch: settings?.debugForceFullFetch === true,
         forceStealth,
         skipAnimatedWebp,
+        requestIntervalMs: Number.isFinite(pacingHint) && pacingHint > 0 ? pacingHint : 0,
         promise: null,
     };
     inFlightAnalyses.set(imageUrl, entry);
@@ -3288,7 +3392,11 @@ function looksLikePngUrl(imageUrl) {
     }
 }
 
-function requestVideoMetadata(videoUrl, { tabId = null, fullFetch = false } = {}) {
+function requestVideoMetadata(videoUrl, { tabId = null, fullFetch = false, requestIntervalMs = 0 } = {}) {
+    const pacingHint = Number(requestIntervalMs);
+    if (Number.isFinite(pacingHint) && pacingHint > 0) {
+        noteHostPacingTargetOrigin(getHostPacingOrigin(videoUrl), pacingHint);
+    }
     const cacheUrl = videoMetadataCacheUrl(videoUrl, fullFetch);
     const existing = inFlightVideoAnalyses.get(cacheUrl);
     if (existing && !existing.settled && !existing.signal?.aborted) {
@@ -4273,6 +4381,7 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
             priority: ANALYSIS_PRIORITY_BATCH,
             order: ANALYSIS_ORDER_FIFO,
             skipAnimatedWebp: request.skipAnimatedWebp === true,
+            requestIntervalMs: request.requestIntervalMs,
         })
             .then(sendResponse)
             .catch(error => {
@@ -4287,7 +4396,7 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
 
     // PNG の IHDR だけを読む軽量 probe（Stealth 判定ボタンの表示可否）
     if (request.action === 'probePngInfo') {
-        probePngInfo(request.imageUrl)
+        probePngInfo(request.imageUrl, request.requestIntervalMs)
             .then(sendResponse)
             .catch(() => sendResponse({ success: false }));
         return true;
@@ -4305,6 +4414,7 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
             priority: ANALYSIS_PRIORITY_HOVER,
             forceStealth: true,
             skipAnimatedWebp: request.skipAnimatedWebp === true,
+            requestIntervalMs: request.requestIntervalMs,
         })
             .then(response => sendResponse({
                 success: response?.success !== false,
@@ -4355,6 +4465,7 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
         requestVideoMetadata(request.videoUrl, {
             tabId: sender?.tab?.id ?? null,
             fullFetch: settings?.debugForceFullFetch === true,
+            requestIntervalMs: request.requestIntervalMs,
         })
             .then(sendResponse)
             .catch(() => sendResponse({
@@ -4372,6 +4483,7 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
             priority: ANALYSIS_PRIORITY_VIEWPORT,
             order: ANALYSIS_ORDER_LIFO,
             skipAnimatedWebp: request.skipAnimatedWebp === true,
+            requestIntervalMs: request.requestIntervalMs,
         })
             .then(sendResponse)
             .catch(error => {
@@ -4387,6 +4499,7 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
             tabId: sender?.tab?.id ?? null,
             priority: ANALYSIS_PRIORITY_HOVER,
             order: ANALYSIS_ORDER_LIFO,
+            requestIntervalMs: request.requestIntervalMs,
         })
             .then(sendResponse)
             .catch(error => {

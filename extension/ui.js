@@ -2335,7 +2335,12 @@ function getCachedStealthProbe(imageUrl) {
 async function probePngInfoForModal(imageUrl) {
     const cached = stealthProbeCache.get(imageUrl);
     if (cached) return cached;
-    const response = await sendBackgroundMessage({ action: 'probePngInfo', imageUrl });
+    const pacingHint = getRequestPacingHint(imageUrl);
+    const response = await sendBackgroundMessage({
+        action: 'probePngInfo',
+        imageUrl,
+        ...(pacingHint > 0 ? { requestIntervalMs: pacingHint } : {}),
+    });
     if (response && response.success === true) {
         stealthProbeCache.set(imageUrl, response);
         return response;
@@ -2662,7 +2667,12 @@ function createStealthSection(imageUrl, metadata) {
             setStatus('Scanning pixel LSBs…');
             revealAtTop();
             try {
-                const response = await sendBackgroundMessage({ action: 'scanStealthMetadata', imageUrl });
+                const pacingHint = getRequestPacingHint(imageUrl);
+                const response = await sendBackgroundMessage({
+                    action: 'scanStealthMetadata',
+                    imageUrl,
+                    ...(pacingHint > 0 ? { requestIntervalMs: pacingHint } : {}),
+                });
                 if (!response || response.success !== true) {
                     setStatus('Stealth scan failed.');
                     button.disabled = false;
@@ -4224,6 +4234,16 @@ function videoAnalysisCandidates(element, url) {
  * @param {string} message
  * @param {Object} detail
  */
+function getRequestPacingHint(url) {
+    try {
+        return typeof getAdapterPacingHintForUrl === 'function'
+            ? Math.max(0, Number(getAdapterPacingHintForUrl(url)) || 0)
+            : 0;
+    } catch (_) {
+        return 0;
+    }
+}
+
 function videoDebug(message, detail) {
     try {
         if (!window.settings || window.settings.debugMode !== true) return;
@@ -4340,6 +4360,9 @@ async function runVideoAnalysis(element, url) {
     const state = { url, cancelled: false };
     activeVideoAnalysisStates.set(element, state);
     runningVideoAnalyses.add(element);
+    if (typeof rememberAdapterVideoPacingOrigins === 'function') {
+        rememberAdapterVideoPacingOrigins(element);
+    }
     const candidates = videoAnalysisCandidates(element, url);
     const cooledHostOrigins = new Set();
     videoDebug('analysis start', { tag: element.tagName, candidates: candidates.length });
@@ -4352,7 +4375,12 @@ async function runVideoAnalysis(element, url) {
                 try { return new URL(candidate).origin.toLowerCase(); } catch (_) { return ''; }
             })();
             if (candidateOrigin && cooledHostOrigins.has(candidateOrigin)) continue;
-            const response = await sendMessageToBrave({ action: 'fetchVideoMetadata', videoUrl: candidate });
+            const pacingHint = getRequestPacingHint(candidate);
+            const response = await sendMessageToBrave({
+                action: 'fetchVideoMetadata',
+                videoUrl: candidate,
+                ...(pacingHint > 0 ? { requestIntervalMs: pacingHint } : {}),
+            });
             const currentSource = getVideoMetadataSource(element);
             const sourceSame = videoSourceKey(currentSource) === videoSourceKey(url);
             if (state.cancelled || activeVideoAnalysisStates.get(element) !== state ||

@@ -118,6 +118,11 @@ function groupImagesByUrl(images) {
         const urls = resolveOriginalUrls(img);
         if (urls) {
             const urlArray = Array.isArray(urls) ? urls : [urls];
+            // 通常解析経路と同じく、解決済み URL の origin をペーシング対象として
+            // 記録する。scanner が先に取得しても宣言ホストの保護を落とさない。
+            if (typeof rememberAdapterPacingUrls === 'function') {
+                rememberAdapterPacingUrls(urlArray);
+            }
             for (const url of urlArray) {
                 if (!urlToImagesMap.has(url)) {
                     urlToImagesMap.set(url, []);
@@ -201,11 +206,16 @@ async function fetchMetadataBatch(urlsToFetch, urlToImagesMap, onProgress, isCan
         while (queue.length > 0 && !isCancelled() && !transientMessageFailure) {
             const url = queue.shift();
             uniqueFetchCount++;
+            const relatedImages = urlToImagesMap.get(url) || [];
+            const pacingHint = typeof getAdapterPacingHintForUrl === 'function'
+                ? getAdapterPacingHintForUrl(url)
+                : 0;
 
             try {
                 const response = await sendMessageToBrave({
                     action: 'fetchImageMetadata',
-                    imageUrl: url
+                    imageUrl: url,
+                    ...(pacingHint > 0 ? { requestIntervalMs: pacingHint } : {})
                 });
 
                 // 署名プローブで拾った候補は「メタデータなし確定」ではない。
@@ -251,7 +261,6 @@ async function fetchMetadataBatch(urlsToFetch, urlToImagesMap, onProgress, isCan
             }
 
             // プログレス更新
-            const relatedImages = urlToImagesMap.get(url) || [];
             processedCount += relatedImages.length;
 
             const resMeta = fetchResults.get(url);

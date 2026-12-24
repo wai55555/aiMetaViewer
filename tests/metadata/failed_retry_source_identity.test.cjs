@@ -17,6 +17,8 @@ const vm = require('node:vm');
 
 const REPO = path.resolve(__dirname, '../..');
 const contentSource = fs.readFileSync(path.join(REPO, 'extension/content.js'), 'utf8');
+const scannerCoreSource = fs.readFileSync(path.join(REPO, 'extension/scanner/core.js'), 'utf8');
+const scannerUtilsSource = fs.readFileSync(path.join(REPO, 'extension/scanner/utils.js'), 'utf8');
 
 function sliceFunction(name) {
     const start = contentSource.indexOf(`function ${name}(`);
@@ -28,6 +30,20 @@ function sliceFunction(name) {
         else if (contentSource[index] === '}') {
             depth -= 1;
             if (depth === 0) return contentSource.slice(asyncPrefix, index + 1);
+        }
+    }
+    throw new Error(`${name} is not closed`);
+}
+
+function sliceFunctionFrom(source, name) {
+    const start = source.indexOf(`function ${name}(`);
+    assert.ok(start > 0, `${name} is present`);
+    let depth = 0;
+    for (let index = source.indexOf('{', start); index < source.length; index += 1) {
+        if (source[index] === '{') depth += 1;
+        else if (source[index] === '}') {
+            depth -= 1;
+            if (depth === 0) return source.slice(start, index + 1);
         }
     }
     throw new Error(`${name} is not closed`);
@@ -177,7 +193,13 @@ function loadHarness({ storage, baseURI = 'https://example.test/page/' } = {}) {
         IMAGE_ANALYSIS_STATE_TTL_MS: STATE_TTL,
         IMAGE_ANALYSIS_STATE_FUTURE_SKEW_MS: 60 * 1000,
         imageAnalysisRetryStates,
+        adapterPacingOrigins: null,
+        ADAPTER_PACING_ORIGIN_TTL_MS: 10 * 60 * 1000,
+        ADAPTER_PACING_ORIGIN_MAX_ENTRIES: 200,
+        siteRequestIntervalMs: () => 300,
         imageAnalysisPersistentStates: new Map(),
+        imageAnalysisPersistentIdentityIndex: new Map(),
+        imageAnalysisPersistentParsedIdentities: new Map(),
         imageAnalysisPersistentSaveTimer: null,
         imageAnalysisPersistentFailureCount: 0,
         imageAnalysisPersistentLoadPromise: null,
@@ -220,6 +242,13 @@ function loadHarness({ storage, baseURI = 'https://example.test/page/' } = {}) {
     const functions = [
         'getSafeUrlId',
         'getCurrentImageSource',
+        'isLikelyAdapterMediaOrigin',
+        'getAdapterPacingOriginSet',
+        'pruneAdapterPacingOrigins',
+        'rememberAdapterPacingOrigin',
+        'rememberAdapterPacingUrls',
+        'getAdapterPacingHintForUrl',
+        'rememberAdapterVideoPacingOrigins',
         'shouldSkipUnresolvedAdapterThumbnail',
         'isImageLinkHref',
         'isThumbnailHrefForAdapters',
@@ -236,6 +265,7 @@ function loadHarness({ storage, baseURI = 'https://example.test/page/' } = {}) {
         'isCandidateSetEquivalent',
         'getImageSourceIdentity',
         'parseImageIdentity',
+        'isSameParsedImageIdentity',
         'isSameImageIdentity',
         'getCandidateOriginKey',
         'isCooledCandidateUrl',
@@ -252,6 +282,13 @@ function loadHarness({ storage, baseURI = 'https://example.test/page/' } = {}) {
         'pruneImageAnalysisPersistentStates',
         'flushImageAnalysisPersistentStates',
         'schedulePersistImageAnalysisStates',
+        'getPersistedParsedIdentity',
+        'getPersistedIdentityIndexKeys',
+        'getPersistedIdentityLookupKeys',
+        'addPersistedIdentityIndex',
+        'removePersistedIdentityIndex',
+        'rebuildImageAnalysisPersistentIdentityIndex',
+        'collectEquivalentPersistedIdentities',
         'removePersistedEntry',
         'findPersistedImageAnalysisEntry',
         'getPersistedImageAnalysisState',
@@ -1453,13 +1490,18 @@ test('resolveImageAnalysisTarget reports adapter pending and excluded skips', ()
         ignoreSizeLimits: true,
         skipAnimatedWebp: true,
         continueOnConfirmedEmpty: false,
+        requestIntervalMs: 300,
         resolve: () => 'https://example.test/original.jpg',
     }];
     const flags = resolveImageAnalysisTarget(img, img.src, false);
     assert.equal(flags.adapterIgnoresSizeLimits, true);
     assert.equal(flags.adapterSkipsAnimatedWebp, true);
     assert.equal(flags.adapterStopsOnConfirmedEmpty, true);
+    assert.equal(flags.adapterRequestIntervalMs, 300);
     assert.equal(flags.targetUrl, 'https://example.test/original.jpg');
+    context.SiteAdapters = [];
+    assert.equal(resolveImageAnalysisTarget(img, img.src, false).adapterRequestIntervalMs, 0,
+        'unmatched hosts receive no interval hint');
 });
 
 test('srcset candidate selection keeps identity while partial-overlap replacement changes it', () => {
@@ -2375,4 +2417,290 @@ test('queued elements that will skip analysis do not consume the start interval'
     assert.equal(queue.lastStartAt, 1000, 'the last start time is unchanged by a skipping element');
     assert.equal(context.__timer.ms, 299, 'only the next fetching element waits for the interval');
     assert.equal(queue.pending.size, 1, 'the fetching element stays queued while waiting');
+});
+
+test('persisted equivalent lookup uses the identity index instead of scanning every entry', () => {
+    const { context } = loadHarness();
+    const {
+        setPersistedImageAnalysisState,
+        findPersistedImageAnalysisEntry,
+        deleteEquivalentPersistedEntry,
+    } = context.__img;
+    const now = Date.now();
+    const block = hash => 'h' + String(hash).padStart(6, '0');
+    const equivalent = JSON.stringify(['img', [block(1), block(2)]]);
+    for (let index = 0; index < 499; index += 1) {
+        setPersistedImageAnalysisState(
+            JSON.stringify(['img', [block(index + 1000)]]),
+            'confirmed-empty',
+            { updatedAt: now, targetKey: '' },
+        );
+    }
+    setPersistedImageAnalysisState(equivalent, 'confirmed-empty', { updatedAt: now, targetKey: '' });
+
+    const target = JSON.stringify(['img', [block(1), block(2), block(3)]]);
+    let parseCount = 0;
+    const realParse = context.JSON.parse;
+    context.JSON.parse = function (...args) {
+        parseCount += 1;
+        return realParse.apply(this, args);
+    };
+    try {
+        const found = findPersistedImageAnalysisEntry(target, undefined, now);
+        assert.ok(found, 'a subset/superset candidate set is still found');
+        assert.equal(found.key, equivalent);
+        assert.ok(parseCount < 20, `lookup parsed only candidate identities (got ${parseCount})`);
+
+        parseCount = 0;
+        assert.equal(deleteEquivalentPersistedEntry(target, '', true), true,
+            'equivalent entries are removed through the index');
+        assert.ok(parseCount < 20, `delete parsed only candidate identities (got ${parseCount})`);
+    } finally {
+        context.JSON.parse = realParse;
+    }
+    assert.equal(context.imageAnalysisPersistentStates.has(equivalent), false);
+    assert.equal(context.imageAnalysisPersistentStates.size, 499, 'only the equivalent identity is removed');
+    const indexed = [...context.imageAnalysisPersistentIdentityIndex.values()].some(bucket => bucket.has(equivalent));
+    assert.equal(indexed, false, 'the removed identity leaves the index');
+});
+
+test('persisted identity index covers picture source, active candidate, and empty current cases', () => {
+    const { context } = loadHarness();
+    const { setPersistedImageAnalysisState, findPersistedImageAnalysisEntry } = context.__img;
+    const now = Date.now();
+    const sources = [[['source', ['media'], []]]];
+    const withCurrent = (current, active, fallback = ['f1', 'f2']) =>
+        JSON.stringify(['picture', sources, fallback, current, active]);
+    const stored = withCurrent('cur-a', 0);
+    setPersistedImageAnalysisState(stored, 'confirmed-empty', { updatedAt: now, targetKey: '' });
+
+    const sameActive = withCurrent('cur-b', 0);
+    assert.equal(findPersistedImageAnalysisEntry(sameActive, undefined, now)?.key, stored,
+        'same source descriptor and active source index match');
+    const emptyCurrent = withCurrent('', null);
+    assert.equal(findPersistedImageAnalysisEntry(emptyCurrent, undefined, now)?.key, stored,
+        'an empty current candidate matches the same sources');
+
+    const fallbackBase = withCurrent('cur-x', -1, ['f1', 'f2']);
+    setPersistedImageAnalysisState(fallbackBase, 'confirmed-empty', { updatedAt: now, targetKey: '' });
+    const fallbackSubset = withCurrent('cur-y', -1, ['f1']);
+    assert.equal(findPersistedImageAnalysisEntry(fallbackSubset, undefined, now)?.key, fallbackBase,
+        'active -1 matches equivalent fallback candidate sets');
+});
+
+test('persisted identity index stays in sync with set, delete, prune, and rebuild', () => {
+    const { context } = loadHarness();
+    const {
+        setPersistedImageAnalysisState,
+        findPersistedImageAnalysisEntry,
+        deleteEquivalentPersistedEntry,
+        pruneImageAnalysisPersistentStates,
+        rebuildImageAnalysisPersistentIdentityIndex,
+        collectEquivalentPersistedIdentities,
+    } = context.__img;
+    const now = Date.now();
+    const a = JSON.stringify(['img', ['a1']]);
+    const b = JSON.stringify(['img', ['a1', 'a2']]);
+    setPersistedImageAnalysisState(a, 'confirmed-empty', { updatedAt: now, targetKey: 't' });
+    assert.equal(findPersistedImageAnalysisEntry(b, 't', now)?.key, a);
+
+    // 置き換えで旧 identity の索引が残らない。
+    setPersistedImageAnalysisState(b, 'confirmed-empty', { updatedAt: now, targetKey: 't' });
+    assert.equal(context.imageAnalysisPersistentStates.has(a), false);
+    assert.equal([...collectEquivalentPersistedIdentities(a)].includes(a), false,
+        'the replaced identity is removed from the index');
+
+    deleteEquivalentPersistedEntry(b, 't', true);
+    assert.equal([...collectEquivalentPersistedIdentities(b)].length, 0,
+        'deleting removes the index entries');
+
+    const stale = JSON.stringify(['img', ['old']]);
+    setPersistedImageAnalysisState(stale, 'confirmed-empty', {
+        updatedAt: now - STATE_TTL - 1,
+        targetKey: '',
+    });
+    pruneImageAnalysisPersistentStates(now);
+    assert.equal(context.imageAnalysisPersistentStates.has(stale), false);
+    assert.equal([...collectEquivalentPersistedIdentities(stale)].length, 0,
+        'pruning removes the index entries');
+
+    const rebuilt = JSON.stringify(['img', ['r1', 'r2']]);
+    context.imageAnalysisPersistentStates.set(rebuilt, {
+        state: 'confirmed-empty', updatedAt: now, targetKey: '',
+    });
+    rebuildImageAnalysisPersistentIdentityIndex();
+    const lookup = JSON.stringify(['img', ['r1']]);
+    assert.equal(findPersistedImageAnalysisEntry(lookup, undefined, now)?.key, rebuilt,
+        'rebuild restores index lookups after loading or direct map updates');
+});
+
+test('exact persisted identity lookup returns before any parse or scan', () => {
+    const { context } = loadHarness();
+    const { setPersistedImageAnalysisState, findPersistedImageAnalysisEntry } = context.__img;
+    const now = Date.now();
+    const identity = JSON.stringify(['img', ['exact-hash']]);
+    setPersistedImageAnalysisState(identity, 'confirmed-empty', { updatedAt: now, targetKey: 'k' });
+
+    let parseCount = 0;
+    const realParse = context.JSON.parse;
+    context.JSON.parse = function (...args) {
+        parseCount += 1;
+        return realParse.apply(this, args);
+    };
+    try {
+        const found = findPersistedImageAnalysisEntry(identity, 'k', now);
+        assert.equal(found?.key, identity);
+        assert.equal(parseCount, 0, 'the exact path neither parses nor scans the index');
+    } finally {
+        context.JSON.parse = realParse;
+    }
+});
+
+test('pacing hints only cover adapter-resolved or adapter-recognized origins', () => {
+    const { context } = loadHarness();
+    const {
+        resolveImageAnalysisTarget,
+        getAdapterPacingHintForUrl,
+        rememberAdapterVideoPacingOrigins,
+        isLikelyAdapterMediaOrigin,
+    } = context.__img;
+    context.location = { hostname: 'page.test' };
+    const external = 'https://external.test/original.jpg';
+    const target = 'https://cdn.page.test/original.jpg';
+    const img = {
+        currentSrc: 'https://cdn.page.test/180x180/a.jpg',
+        src: 'https://cdn.page.test/180x180/a.jpg',
+        closest: selector => (selector === 'a' ? { href: external } : null),
+    };
+    const baseAdapter = {
+        match: () => true,
+        requestIntervalMs: 300,
+        resolve: () => null,
+        isThumbnailUrl: () => false,
+    };
+
+    context.SiteAdapters = [baseAdapter];
+    const fallback = resolveImageAnalysisTarget(img, img.src, false);
+    assert.equal(fallback.adapterRequestIntervalMs, 0,
+        'a parent-link fallback does not inherit the page pacing declaration');
+    assert.equal(getAdapterPacingHintForUrl(external), 0,
+        'an unrelated fallback origin is not marked for pacing');
+
+    context.SiteAdapters = [{ ...baseAdapter, resolve: () => target }];
+    const resolved = resolveImageAnalysisTarget(img, img.src, false);
+    assert.equal(resolved.adapterRequestIntervalMs, 300);
+    assert.equal(getAdapterPacingHintForUrl(target), 300,
+        'the resolved original origin keeps the declared interval');
+    assert.equal(getAdapterPacingHintForUrl('https://other.test/a.jpg'), 0,
+        'unrelated origins are not marked by a successful resolution');
+    assert.equal(getAdapterPacingHintForUrl(external), 0,
+        'a different site is not marked by a successful resolution');
+
+    context.SiteAdapters = [{
+        ...baseAdapter,
+        isThumbnailUrl: src => src.includes('/180x180/'),
+    }];
+    assert.equal(getAdapterPacingHintForUrl(img.src), 300,
+        'an adapter-recognized thumbnail origin can be paced');
+    assert.equal(getAdapterPacingHintForUrl('https://external.test/thumb.jpg'), 0);
+    const sameSite = {
+        currentSrc: 'https://cdn.page.test/180x180/same.jpg',
+        src: 'https://cdn.page.test/180x180/same.jpg',
+        closest: () => null,
+    };
+    const sameSiteResolution = resolveImageAnalysisTarget(sameSite, sameSite.src, false);
+    assert.equal(sameSiteResolution.adapterRequestIntervalMs, 300,
+        'an already-original same-site media URL keeps the declared interval');
+    assert.equal(getAdapterPacingHintForUrl(sameSite.src), 300);
+
+    const video = 'https://cdn.page.test/clip.mp4';
+    context.SiteAdapters = [{
+        ...baseAdapter,
+        videoCandidates: () => [video],
+    }];
+    rememberAdapterVideoPacingOrigins({ tagName: 'IMG' });
+    assert.equal(getAdapterPacingHintForUrl(video), 300,
+        'adapter-provided video candidates are paced');
+    assert.equal(getAdapterPacingHintForUrl('https://external.test/clip.mp4'), 0,
+        'a DOM video URL outside adapter candidates is not paced');
+
+    context.location = { hostname: 'site.co.uk' };
+    assert.equal(isLikelyAdapterMediaOrigin('https://cdn.site.co.uk/a.jpg'), true,
+        'same multi-label site domains are related');
+    assert.equal(isLikelyAdapterMediaOrigin('https://other.co.uk/a.jpg'), false,
+        'unrelated multi-label suffixes are not treated as the same site');
+});
+
+test('the parsed persistent identity cache is bounded by stored identities', () => {
+    const { context } = loadHarness();
+    const {
+        setPersistedImageAnalysisState,
+        findPersistedImageAnalysisEntry,
+    } = context.__img;
+    const now = Date.now();
+    const stored = JSON.stringify(['img', ['stored-hash']]);
+    setPersistedImageAnalysisState(stored, 'confirmed-empty', { updatedAt: now, targetKey: '' });
+    for (let index = 0; index < 200; index += 1) {
+        findPersistedImageAnalysisEntry(
+            JSON.stringify(['img', ['lookup-' + index]]),
+            undefined,
+            now,
+        );
+    }
+    assert.ok(context.imageAnalysisPersistentParsedIdentities.size <= 2,
+        'lookup-only identities are not retained in the parse cache');
+    for (const identity of context.imageAnalysisPersistentParsedIdentities.keys()) {
+        assert.equal(context.imageAnalysisPersistentStates.has(identity), true,
+            'every cached identity is a stored identity');
+    }
+});
+
+test('scanner records adapter-resolved origins before batch fetching', () => {
+    const { context } = loadHarness();
+    context.location = { hostname: 'page.test' };
+    const original = 'https://cdn.other.test/original.jpg';
+    context.SiteAdapters = [{
+        match: () => true,
+        requestIntervalMs: 300,
+        resolve: () => original,
+    }];
+    vm.runInContext(
+        `${sliceFunctionFrom(scannerUtilsSource, 'resolveOriginalUrls')}\n`
+        + `${sliceFunctionFrom(scannerCoreSource, 'groupImagesByUrl')}\n`
+        + 'globalThis.__scanner = { groupImagesByUrl };',
+        context,
+    );
+    const img = {
+        src: 'https://page.test/thumb.jpg',
+        currentSrc: '',
+        closest: () => null,
+    };
+    const grouped = context.__scanner.groupImagesByUrl([img]);
+    assert.equal(grouped.urlToImagesMap.has(original), true);
+    assert.equal(context.__img.getAdapterPacingHintForUrl(original), 300,
+        'a scanner-first original on a different registrable domain is paced');
+});
+
+test('adapter pacing origins are bounded and expire', () => {
+    const { context } = loadHarness();
+    const {
+        rememberAdapterPacingOrigin,
+        getAdapterPacingHintForUrl,
+        getAdapterPacingOriginSet,
+    } = context.__img;
+    const now = Date.now();
+    const ttl = readProductionLiteral('ADAPTER_PACING_ORIGIN_TTL_MS');
+    const max = readProductionLiteral('ADAPTER_PACING_ORIGIN_MAX_ENTRIES');
+    context.location = { hostname: 'page.test' };
+    context.SiteAdapters = [{ match: () => true, requestIntervalMs: 300, isThumbnailUrl: () => false }];
+    for (let index = 0; index < max + 50; index += 1) {
+        rememberAdapterPacingOrigin(`https://h${index}.test/a.jpg`, now);
+    }
+    assert.ok(getAdapterPacingOriginSet().size <= max, 'the origin set is bounded');
+    const origin = 'https://ttl.test/a.jpg';
+    rememberAdapterPacingOrigin(origin, now);
+    assert.equal(getAdapterPacingHintForUrl(origin, now + ttl - 1), 300,
+        'a fresh origin keeps the interval');
+    assert.equal(getAdapterPacingHintForUrl(origin, now + ttl), 0,
+        'an expired origin stops being a target');
 });

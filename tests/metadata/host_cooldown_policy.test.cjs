@@ -17,6 +17,7 @@ const REPO = path.resolve(__dirname, '../..');
 const backgroundSource = fs.readFileSync(path.join(REPO, 'extension/background.js'), 'utf8');
 const contentSource = fs.readFileSync(path.join(REPO, 'extension/content.js'), 'utf8');
 const uiSource = fs.readFileSync(path.join(REPO, 'extension/ui.js'), 'utf8');
+const scannerSource = fs.readFileSync(path.join(REPO, 'extension/scanner/core.js'), 'utf8');
 
 function sliceFunction(name) {
     const start = backgroundSource.indexOf(`function ${name}(`);
@@ -93,6 +94,7 @@ function loadHostHarness({ storage = createStorage(), now = 1_000_000 } = {}) {
         hostCooldownClearCounters: new Map(),
         hostCooldownClearSeq: 0,
         hostPacingStates: new Map(),
+        hostPacingTargetOrigins: new Map(),
         hostCooldownAlarmInFlight: new Set(),
         hostCooldownSaveTimer: null,
         hostCooldownSaveRetryTimer: null,
@@ -123,6 +125,7 @@ function loadHostHarness({ storage = createStorage(), now = 1_000_000 } = {}) {
         HOST_PACING_DEFAULT_INTERVAL_MS: readProductionLiteral('HOST_PACING_DEFAULT_INTERVAL_MS'),
         HOST_PACING_MAX_INTERVAL_MS: readProductionLiteral('HOST_PACING_MAX_INTERVAL_MS'),
         HOST_PACING_MAX_INFLIGHT: readProductionLiteral('HOST_PACING_MAX_INFLIGHT'),
+        HOST_PACING_UNPACED_MAX_INFLIGHT: readProductionLiteral('HOST_PACING_UNPACED_MAX_INFLIGHT'),
         HOST_PACING_MAX_ENTRIES: readProductionLiteral('HOST_PACING_MAX_ENTRIES'),
         HOST_PACING_STATE_TTL_MS: readProductionLiteral('HOST_PACING_STATE_TTL_MS'),
         HOST_PACING_PENALTY_DECAY_MS: readProductionLiteral('HOST_PACING_PENALTY_DECAY_MS'),
@@ -141,7 +144,12 @@ function loadHostHarness({ storage = createStorage(), now = 1_000_000 } = {}) {
         'notifyTabsHostCooldownCleared',
         'notifyTabsHostsCooldownCleared',
         'getHostPacingState',
+        'noteHostPacingTargetOrigin',
+        'getHostPacingTargetEntry',
+        'getHostPacingTargetIntervalMs',
+        'isHostPacingTargetOrigin',
         'buildImageMetadataSuccessResult',
+        'isHostPacingStateActive',
         'pruneHostPacingStates',
         'decayHostPacingPenalty',
         'getHostPacingIntervalMs',
@@ -1121,6 +1129,7 @@ test('same-origin pacing spaces requests and penalizes 429 without delaying othe
         return { ok: true, status: 200, headers: { get: () => null } };
     };
     // 実際に時間を進めるため、待機は仮想時計を進める関数を使う。
+    api.noteHostPacingTargetOrigin('https://cdn.example.test', 300, state.now);
     const realSetTimeout = context.setTimeout;
     context.setTimeout = (fn, ms) => { state.now += Number(ms) || 0; Promise.resolve().then(fn); return 1; };
     const first = await api.pacedFetch('https://cdn.example.test/a.jpg', {});
@@ -1306,13 +1315,14 @@ test('host pacing state map is bounded', () => {
 });
 
 test('pacing enforces per-origin in-flight concurrency and releases slots', async () => {
-    const { api, context } = loadHostHarness();
+    const { api, context, state } = loadHostHarness();
     // 間隔を 0 にして、上限だけが3本目を止めることを確かめる。
     context.HOST_PACING_DEFAULT_INTERVAL_MS = 0;
     const timers = [];
     context.setTimeout = (fn, ms) => { timers.push({ fn, ms }); return timers.length; };
     context.clearTimeout = () => {};
     const host = 'https://cdn.example.test';
+    api.noteHostPacingTargetOrigin(host, 0, state.now);
     const resolvers = [];
     let calls = 0;
     context.fetch = () => new Promise(resolve => {
@@ -1632,4 +1642,122 @@ test('video failure identity is hashed and success clears video failure state', 
     assert.equal(cleared[0].identity, identity);
     assert.match(uiSource, /analysis resolved'[\s\S]{0,1200}clearVideoAnalysisFailure\(element, url\)/);
     assert.match(uiSource, /analysis empty'[\s\S]{0,400}clearVideoAnalysisFailure\(element, url\)/);
+});
+
+test('pacing applies 300ms only to declared targets and adds an interval after 429 on unknown hosts', async () => {
+    const { api, context, state } = loadHostHarness();
+    context.setTimeout = (fn, ms) => { state.now += Number(ms) || 0; Promise.resolve().then(fn); return 1; };
+    context.clearTimeout = () => {};
+    const starts = [];
+    context.fetch = async url => {
+        starts.push({ url, now: state.now });
+        return { ok: true, status: 200, headers: { get: () => null } };
+    };
+    const host = 'https://pixiv.example.test';
+    await api.pacedFetch(`${host}/a.jpg`, {});
+    await api.pacedFetch(`${host}/b.jpg`, {});
+    assert.equal(starts[1].now, starts[0].now, 'undeclared origins have no start interval');
+    assert.equal(api.getHostPacingIntervalMs(api.getHostPacingState(host), state.now, host), 0,
+        'undeclared origins start with no interval');
+
+    api.noteHostPacingTargetOrigin(host, 300, state.now);
+    const before = starts.length;
+    await api.pacedFetch(`${host}/c.jpg`, {});
+    await api.pacedFetch(`${host}/d.jpg`, {});
+    assert.ok(starts[before + 1].now - starts[before].now >= 300,
+        'declared target origins keep the 300ms interval');
+
+    const unknown = 'https://unknown.example.test';
+    api.noteHostPacingResponse(unknown, {
+        status: 429,
+        ok: false,
+        headers: { get: () => null },
+    }, state.now);
+    const unknownState = api.getHostPacingState(unknown);
+    assert.ok(api.getHostPacingIntervalMs(unknownState, state.now, unknown) > 0,
+        'an unknown host gains an interval after a 429');
+    assert.ok(api.isHostPacingTargetOrigin(unknown, unknownState, state.now),
+        'a 429 origin gets target-level concurrency');
+
+    const expiry = state.now + context.HOST_PACING_STATE_TTL_MS + 1;
+    assert.equal(api.getHostPacingTargetIntervalMs(host, expiry), 0,
+        'target declarations expire so stale hints do not pin pacing forever');
+});
+
+test('pacing allows four in-flight requests for undeclared origins and two for declared targets', async () => {
+    const { api, context, state } = loadHostHarness();
+    context.HOST_PACING_DEFAULT_INTERVAL_MS = 0;
+    const timers = [];
+    context.setTimeout = (fn, ms) => { timers.push({ fn, ms }); return timers.length; };
+    context.clearTimeout = () => {};
+    const host = 'https://pixiv.example.test';
+    const resolvers = [];
+    let calls = 0;
+    context.fetch = () => new Promise(resolve => {
+        calls += 1;
+        resolvers.push(() => resolve({ ok: true, status: 200, headers: { get: () => null } }));
+    });
+    const pending = Array.from({ length: 5 }, (_, index) =>
+        api.pacedFetch(`${host}/f${index}.jpg`, {}));
+    for (let i = 0; i < 8; i += 1) await Promise.resolve();
+    assert.equal(calls, 4, 'undeclared origins use the content-level concurrency cap of four');
+    resolvers.shift()();
+    while (timers.length > 0) timers.shift().fn();
+    for (let i = 0; i < 8; i += 1) await Promise.resolve();
+    assert.equal(calls, 5, 'a released slot admits the next undeclared request');
+    while (resolvers.length > 0) resolvers.shift()();
+    await Promise.all(pending);
+
+    calls = 0;
+    resolvers.length = 0;
+    api.noteHostPacingTargetOrigin(host, 0, state.now);
+    const targeted = Array.from({ length: 3 }, (_, index) =>
+        api.pacedFetch(`${host}/t${index}.jpg`, {}));
+    for (let i = 0; i < 8; i += 1) await Promise.resolve();
+    assert.equal(calls, 2, 'declared target origins keep the two in-flight cap');
+    while (resolvers.length > 0) resolvers.shift()();
+    while (timers.length > 0) timers.shift().fn();
+    for (let i = 0; i < 8; i += 1) await Promise.resolve();
+    while (resolvers.length > 0) resolvers.shift()();
+    await Promise.all(targeted);
+});
+
+test('adapter requestIntervalMs hints flow from content messages into background pacing', () => {
+    assert.match(contentSource, /adapterRequestIntervalMs > 0 \? \{ requestIntervalMs: adapterRequestIntervalMs \}/);
+    assert.match(backgroundSource, /requestIntervalMs: request\.requestIntervalMs/);
+    assert.match(backgroundSource, /noteHostPacingTargetOrigin\(getHostPacingOrigin\(imageUrl\), pacingHint\)/);
+    assert.match(backgroundSource, /noteHostPacingTargetOrigin\(getHostPacingOrigin\(videoUrl\), pacingHint\)/);
+    assert.match(uiSource, /requestIntervalMs: pacingHint/);
+    assert.match(uiSource, /probePngInfoForModal[\s\S]*requestIntervalMs: pacingHint/);
+    assert.match(scannerSource, /getAdapterPacingHintForUrl\(url\)/);
+    assert.match(scannerSource, /requestIntervalMs: pacingHint/);
+    assert.match(backgroundSource, /HOST_PACING_UNPACED_MAX_INFLIGHT = 4/);
+});
+
+test('a 429 without Retry-After delays the next start by the penalty interval', () => {
+    const { api, context, state } = loadHostHarness();
+    const host = 'https://pixiv.example.test';
+    api.noteHostPacingResponse(host, {
+        status: 429,
+        ok: false,
+        headers: { get: () => null },
+    }, state.now);
+    const pacing = context.hostPacingStates.get(host);
+    assert.equal(pacing.penaltyLevel, 1);
+    assert.ok(pacing.nextAllowedAt >= state.now + 600,
+        'the doubled default interval is applied even without Retry-After');
+    assert.equal(api.getHostPacingIntervalMs(pacing, state.now, host), 600);
+});
+
+test('target interval hints do not downgrade an existing declaration', () => {
+    const { api, context, state } = loadHostHarness();
+    const host = 'https://cdn.example.test';
+    api.noteHostPacingTargetOrigin(host, 300, state.now);
+    api.noteHostPacingTargetOrigin(host, 100, state.now);
+    assert.equal(api.getHostPacingTargetIntervalMs(host, state.now), 300,
+        'a smaller later declaration does not remove the existing protection');
+    api.noteHostPacingTargetOrigin(host, 500, state.now);
+    assert.equal(api.getHostPacingTargetIntervalMs(host, state.now), 500,
+        'a larger declaration raises the interval');
+    assert.equal(context.hostPacingTargetOrigins.get(host).intervalMs, 500);
 });
