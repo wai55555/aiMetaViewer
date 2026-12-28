@@ -3925,7 +3925,10 @@ function rememberAdapterPacingOrigin(url, now = Date.now()) {
     if (typeof url !== 'string' || !url) return;
     const origin = getCandidateOriginKey(url);
     if (!origin) return;
-    getAdapterPacingOriginSet().set(origin, now);
+    const origins = getAdapterPacingOriginSet();
+    // 再記録した origin は末尾へ移し、TTL 失効や eviction の対象にならないようにする。
+    origins.delete(origin);
+    origins.set(origin, now);
     pruneAdapterPacingOrigins(now);
 }
 

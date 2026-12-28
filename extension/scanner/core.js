@@ -115,13 +115,22 @@ function groupImagesByUrl(images) {
             continue;
         }
 
-        const urls = resolveOriginalUrls(img);
+        const resolution = resolveOriginalUrls(img, { detailed: true });
+        const hasResolutionDetail = resolution && typeof resolution === 'object' &&
+            !Array.isArray(resolution) && Object.prototype.hasOwnProperty.call(resolution, 'urls');
+        const urls = hasResolutionDetail ? resolution.urls : resolution;
         if (urls) {
             const urlArray = Array.isArray(urls) ? urls : [urls];
-            // 通常解析経路と同じく、解決済み URL の origin をペーシング対象として
-            // 記録する。scanner が先に取得しても宣言ホストの保護を落とさない。
+            // 通常解析経路と同じく、アダプター解決済み URL の origin をペーシング
+            // 対象として記録する。フォールバック URL はページと同一サイトの
+            // 配信先だけに限り、外部 origin を過剰登録しない。
             if (typeof rememberAdapterPacingUrls === 'function') {
-                rememberAdapterPacingUrls(urlArray);
+                const source = hasResolutionDetail ? resolution.source : '';
+                const pacingUrls = !hasResolutionDetail || source === 'adapter'
+                    ? urlArray
+                    : urlArray.filter(url => typeof isLikelyAdapterMediaOrigin === 'function'
+                        && isLikelyAdapterMediaOrigin(url));
+                if (pacingUrls.length > 0) rememberAdapterPacingUrls(pacingUrls);
             }
             for (const url of urlArray) {
                 if (!urlToImagesMap.has(url)) {
