@@ -2484,9 +2484,10 @@ function handleHostCooldownStartedNotification(request) {
 function hideHostCooldownNotice(host) {
     // UI がまだ読み込まれていないなら通知も無い。ここで遅延注入はしない。
     const safeHost = typeof host === 'string' ? host.replace(/^https?:\/\//i, '') : '';
+    const origin = typeof host === 'string' && /^https?:\/\//i.test(host) ? host.toLowerCase() : '';
     try {
         if (typeof window !== 'undefined' && typeof window.hideHostCooldownNotice === 'function') {
-            window.hideHostCooldownNotice(safeHost);
+            window.hideHostCooldownNotice(safeHost, origin ? { origin } : undefined);
         }
     } catch (_) { /* ignore */ }
 }
@@ -2514,7 +2515,8 @@ function showHostCooldownNotice(host, retryAfterMs) {
                 : 0;
             if (!(remaining > 0)) return;
             if (typeof window.showHostCooldownNotice === 'function') {
-                window.showHostCooldownNotice(safeHost, remaining);
+                const origin = typeof host === 'string' && /^https?:\/\//i.test(host) ? host.toLowerCase() : '';
+                window.showHostCooldownNotice(safeHost, remaining, origin ? { origin } : undefined);
             }
         } catch (_) { /* 表示できなくても解析は止めない */ }
     };

@@ -368,12 +368,12 @@ function renderSiteStatusText(element, message, onDismiss) {
  */
 function showSiteStatusWait(untilMs, label = '') {
     const key = String(label || '');
-    if (siteStatusShownWaitKeys.has(key)) return;
     if (!(Number(untilMs) - Date.now() > 0)) {
-        // 既に期限切れの待機はラベルを消費せず、表示中の状態だけを閉じる。
-        if (siteStatusElement) hideSiteStatus();
+        // 既に期限切れの待機はラベルを消費せず、自分が表示中のときだけ閉じる。
+        if (siteStatusElement && siteStatusActiveWaitKey === key) hideSiteStatus();
         return;
     }
+    if (siteStatusShownWaitKeys.has(key)) return;
     const element = ensureSiteStatusElement();
     if (!element) return;
     siteStatusShownWaitKeys.add(key);
@@ -514,17 +514,22 @@ function updateBadgeInPlace(badge, metadata, originalUrl, mediaType, postId, ful
 let residentNotice = null;
 let residentNoticeTimer = null;
 let residentNoticeShownAt = 0;
+let residentNoticeResetMessage = null;
 const residentNoticeShownMessages = new Set();
 const RESIDENT_NOTICE_MAX_MS = 10000;
 
 function forgetResidentNotificationMessage(message) {
     if (typeof message !== 'string' || !message) return;
     residentNoticeShownMessages.delete(message);
+    // 次のユーザー起点の再表示では要素寿命もリセットする。
+    residentNoticeResetMessage = message;
 }
 
 function showResidentNotification(message, durationMs) {
     if (!document.body || typeof document.createElement !== 'function') return null;
     const text = typeof message === 'string' && message ? message : 'Something went wrong.';
+    const explicitRepeat = residentNoticeResetMessage === text;
+    if (residentNoticeResetMessage !== null) residentNoticeResetMessage = null;
     if (residentNoticeShownMessages.has(text)) {
         return residentNotice && residentNotice.isConnected !== false ? residentNotice : null;
     }
@@ -539,6 +544,7 @@ function showResidentNotification(message, durationMs) {
         if (existing) {
             notice = residentNotice;
             notice.textContent = text;
+            if (explicitRepeat) residentNoticeShownAt = Date.now();
         } else {
             notice = document.createElement('div');
             notice.className = 'ai-meta-resident-notice';
@@ -562,7 +568,7 @@ function showResidentNotification(message, durationMs) {
         }
         if (typeof notice.appendChild === 'function') notice.appendChild(closeButton);
         let remaining = lifetime;
-        if (existing) {
+        if (existing && !explicitRepeat) {
             const elapsed = residentNoticeShownAt > 0 ? Math.max(0, Date.now() - residentNoticeShownAt) : 0;
             remaining = Math.max(0, Math.min(lifetime, RESIDENT_NOTICE_MAX_MS - elapsed));
         }

@@ -414,6 +414,26 @@ test('a user retry after a failed click shows the resident notice again', async 
     assert.match(notices()[1].textContent, /Could not open the metadata window/);
 });
 
+test('a user retry near the notice limit resets the resident notice lifespan', async () => {
+    const { context, created, timers } = loadBadgeController();
+    let clock = 1_000_000;
+    context.Date = { now: () => clock };
+    const invalidated = new Error('Extension context invalidated');
+    invalidated.code = 'transient-extension-context';
+    const { click } = clickBadgeWithError(context, invalidated);
+    await click();
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(timers[timers.length - 1].ms, 10_000, 'the first notice has the full lifetime');
+
+    clock += 9_500;
+    await click();
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(created.filter(node => node.className === 'ai-meta-resident-notice').length, 1,
+        'the same notice element is reused');
+    assert.equal(timers[timers.length - 1].ms, 10_000,
+        'a user retry near the limit receives the full display lifetime again');
+});
+
 test('a user retry after a failed click shows the UI error notice again', async () => {
     const { context } = loadBadgeController();
     const notified = [];

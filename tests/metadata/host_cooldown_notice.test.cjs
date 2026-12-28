@@ -152,16 +152,17 @@ function loadNoticeApi() {
 }
 
 function loadContentNoticeBridge() {
-    const calls = { show: [], hide: [] };
+    const calls = { show: [], hide: [], hideOptions: [] };
     let releaseUi = () => {};
     let uiReady = Promise.resolve();
     const context = {
         window: {
-            showHostCooldownNotice(host, retryAfterMs) {
-                calls.show.push({ host, retryAfterMs });
+            showHostCooldownNotice(host, retryAfterMs, options) {
+                calls.show.push({ host, retryAfterMs, options });
             },
-            hideHostCooldownNotice(host) {
+            hideHostCooldownNotice(host, options) {
                 calls.hide.push(host);
+                calls.hideOptions.push(options);
             },
         },
         Promise,
@@ -264,12 +265,44 @@ test('host spelling with and without a scheme refers to the same notice', () => 
         'the clear path matches regardless of the host spelling');
 });
 
+test('a different scheme origin does not clear the displayed notice', () => {
+    const { api, document } = loadNoticeApi();
+    api.showHostCooldownNotice('www.sega.jp', 60_000, { origin: 'https://www.sega.jp' });
+    const notice = document.getElementById('ai-meta-host-cooldown-notice');
+    assert.ok(notice);
+    assert.equal(notice.dataset.origin, 'https://www.sega.jp');
+
+    api.hideHostCooldownNotice('www.sega.jp', { origin: 'http://www.sega.jp' });
+    assert.ok(document.getElementById('ai-meta-host-cooldown-notice'),
+        'a clear for another scheme origin leaves the displayed notice intact');
+
+    api.hideHostCooldownNotice('www.sega.jp', { origin: 'https://www.sega.jp' });
+    assert.equal(document.getElementById('ai-meta-host-cooldown-notice'), null,
+        'a clear for the displayed origin removes the notice');
+});
+
+test('a stale element is cleaned before the same-host suppression check', () => {
+    const { api, document, timers, setNow } = loadNoticeApi();
+    setNow(1_000);
+    api.showHostCooldownNotice('stale.example.test', 60_000);
+    assert.ok(document.getElementById('ai-meta-host-cooldown-notice'));
+
+    // タイマーが遅延して10秒を過ぎても要素が残っている状態で同じホストが再通知する。
+    setNow(12_000);
+    api.showHostCooldownNotice('stale.example.test', 60_000);
+    assert.equal(document.getElementById('ai-meta-host-cooldown-notice'), null,
+        'the expired element is removed even though the host was already recorded');
+    assert.equal(timers[0].cleared, true, 'the stale timer is cleared');
+});
+
 test('content clear calls the UI with a scheme-less host', () => {
     const { api, calls, startedHosts } = loadContentNoticeBridge();
     startedHosts.set('https://www.sega.jp', { cooldownUntil: Date.now() + 60_000, retryAfterMs: 60_000 });
     api.hideHostCooldownNotice('https://www.sega.jp');
     assert.deepEqual(calls.hide, ['www.sega.jp'],
         'the content clear path passes the same host spelling used for display');
+    assert.equal(calls.hideOptions[0]?.origin, 'https://www.sega.jp',
+        'the content clear path carries the origin for scheme-specific matching');
     api.hideAllHostCooldownNotices();
     assert.deepEqual(calls.hide, ['www.sega.jp', undefined], 'clear-all keeps calling without a host filter');
 });
@@ -301,6 +334,8 @@ test('a delayed injection shows the current remaining cooldown when it is still 
     await new Promise(resolve => setImmediate(resolve));
     assert.equal(calls.show.length, 1);
     assert.equal(calls.show[0].host, 'www.sega.jp');
+    assert.equal(calls.show[0].options?.origin, 'https://www.sega.jp',
+        'the display call carries the origin for later scheme-specific clearing');
     assert.ok(calls.show[0].retryAfterMs > 0 && calls.show[0].retryAfterMs <= 4_000,
         'the current remaining time is passed instead of the stale initial value');
 });

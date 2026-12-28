@@ -172,7 +172,7 @@ test('the site status shows a countdown and clears itself', async () => {
     assert.match(element.textContent, /retrying in 1:\d\d$/, 'the remaining time is shown');
 
     // 終了時刻を過ぎたら消える。
-    context.__aiMetaViewerSiteStatus.waiting(Date.now() - 1, 'api');
+    context.__aiMetaViewerSiteStatus.waiting(Date.now() - 1, 'post pages');
     assert.equal(body.children.length, 0, 'it disappears when the wait ends');
     void timers;
 });

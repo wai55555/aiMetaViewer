@@ -3597,18 +3597,19 @@ function showNotification(message, type = 'success') {
  * ホスト冷却の残り時間を画面に表示する。
  * 同一ページ内で同じホストの通知は一度だけ出す（冷却解除後の再冷却でも再表示しない）。
  * 表示は最大10秒で、閉じるボタンでも即座に消せる。
- * ホスト表記はスキームの有無を問わず同じものとして扱う。
+ * ホスト表記はスキームの有無を問わず同じものとして扱い、表示中 origin の
+ * 情報があれば解除は同じ origin のときだけ行う。
  * @param {string} host
  * @param {number} retryAfterMs
+ * @param {Object} [options] - { origin: 'https://example.test' }
  */
-function showHostCooldownNotice(host, retryAfterMs) {
+function showHostCooldownNotice(host, retryAfterMs, options) {
     const normalizedHost = typeof host === 'string' ? host.replace(/^https?:\/\//i, '') : '';
     if (!normalizedHost || !(retryAfterMs > 0) || typeof document === 'undefined' || !document.body) return;
     const memo = typeof window !== 'undefined' ? window : globalThis;
     if (!(memo.__aiMetaViewerCooldownNoticeHosts instanceof Set)) {
         memo.__aiMetaViewerCooldownNoticeHosts = new Set();
     }
-    if (memo.__aiMetaViewerCooldownNoticeHosts.has(normalizedHost)) return;
     const now = Date.now();
     const maxDisplayMs = 10000;
     const id = 'ai-meta-host-cooldown-notice';
@@ -3621,7 +3622,14 @@ function showHostCooldownNotice(host, retryAfterMs) {
             notice = null;
         }
     }
+    if (memo.__aiMetaViewerCooldownNoticeHosts.has(normalizedHost)) return;
     memo.__aiMetaViewerCooldownNoticeHosts.add(normalizedHost);
+    const rawOrigin = options && typeof options.origin === 'string'
+        ? options.origin.trim().toLowerCase()
+        : '';
+    const origin = rawOrigin && /^https?:\/\//i.test(rawOrigin)
+        ? rawOrigin
+        : (typeof host === 'string' && /^https?:\/\//i.test(host) ? host.toLowerCase() : '');
     if (!notice) {
         notice = document.createElement('div');
         notice.id = id;
@@ -3633,6 +3641,8 @@ function showHostCooldownNotice(host, retryAfterMs) {
         notice._aiMetaViewerShownAt = now;
     }
     notice.dataset.host = normalizedHost;
+    if (origin) notice.dataset.origin = origin;
+    else delete notice.dataset.origin;
     const seconds = Math.max(1, Math.ceil(retryAfterMs / 1000));
     notice.textContent = `AI Meta Viewer: ${normalizedHost} is temporarily rate limited (retry in ${seconds}s)`;
     const closeButton = document.createElement('button');
@@ -3643,7 +3653,7 @@ function showHostCooldownNotice(host, retryAfterMs) {
     closeButton.style.cssText = 'padding:0 4px;border:none;background:transparent;color:#fff;font-size:14px;line-height:1;cursor:pointer;';
     closeButton.addEventListener('click', event => {
         if (event && typeof event.stopPropagation === 'function') event.stopPropagation();
-        hideHostCooldownNotice(normalizedHost);
+        hideHostCooldownNotice(normalizedHost, origin ? { origin } : undefined);
     });
     notice.appendChild(closeButton);
     if (notice._aiMetaViewerTimer) clearTimeout(notice._aiMetaViewerTimer);
@@ -3654,11 +3664,18 @@ function showHostCooldownNotice(host, retryAfterMs) {
     }, Math.min(retryAfterMs + 1000, maxDisplayMs, remainingElementMs));
 }
 
-function hideHostCooldownNotice(host) {
+function hideHostCooldownNotice(host, options) {
     if (typeof document === 'undefined') return;
     const normalizedHost = typeof host === 'string' ? host.replace(/^https?:\/\//i, '') : '';
+    const rawOrigin = options && typeof options.origin === 'string'
+        ? options.origin.trim().toLowerCase()
+        : '';
+    const origin = rawOrigin && /^https?:\/\//i.test(rawOrigin)
+        ? rawOrigin
+        : (typeof host === 'string' && /^https?:\/\//i.test(host) ? host.toLowerCase() : '');
     const notice = document.getElementById('ai-meta-host-cooldown-notice');
     if (!notice) return;
+    if (origin && notice.dataset.origin && notice.dataset.origin !== origin) return;
     if (normalizedHost && notice.dataset.host && notice.dataset.host !== normalizedHost) return;
     if (notice._aiMetaViewerTimer) clearTimeout(notice._aiMetaViewerTimer);
     if (notice.parentNode) notice.parentNode.removeChild(notice);

@@ -314,6 +314,17 @@ test('an already-expired site status wait does not consume its label', () => {
         'a label is not consumed by a wait that was already expired');
 });
 
+test('an expired wait for another label does not hide the active status', () => {
+    const { context, document } = loadBadgeController();
+    const status = context.__aiMetaViewerSiteStatus;
+    status.waiting(Date.now() + 60_000, 'post pages');
+    assert.equal(document.body.children.length, 1);
+    status.waiting(Date.now() - 1, 'api');
+    assert.equal(document.body.children.length, 1,
+        'the active wait for a different label remains visible');
+    assert.match(document.body.children[0].textContent, /\(post pages\)/);
+});
+
 test('the site status busy notice has a bounded display and can be closed', () => {
     const { context, document, timers } = loadBadgeController();
     const status = context.__aiMetaViewerSiteStatus;
