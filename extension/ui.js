@@ -87,28 +87,69 @@ function updateBadge(badge, metadata, isError = false) {
 
 /**
  * エラー通知を表示（設定で有効な場合のみ）
+ * 同一ページ内で同じ文面は一度だけ出し、表示は最大10秒・閉じるボタンで即時消去する。
  * @param {string} message - エラーメッセージ
+ * @param {number} durationMs - 表示時間（上限 10 秒）
  */
 function showErrorNotification(message, durationMs) {
     if (!document.body) return;
+    const memo = typeof window !== 'undefined' ? window : globalThis;
+    if (!(memo.__aiMetaViewerShownErrorNotifications instanceof Set)) {
+        memo.__aiMetaViewerShownErrorNotifications = new Set();
+    }
+    const shown = memo.__aiMetaViewerShownErrorNotifications;
+    if (shown.has(message)) return;
+    shown.add(message);
+    while (shown.size > 50) shown.delete(shown.values().next().value);
+    if (typeof memo.__aiMetaViewerDismissErrorNotification === 'function') {
+        memo.__aiMetaViewerDismissErrorNotification();
+    }
 
-    // 設定で無効な場合は何もしない（呼び出し元で制御するが念のため）
     const notification = document.createElement('div');
     notification.className = 'ai-meta-error-notification';
+    notification.style.display = 'flex';
+    notification.style.alignItems = 'center';
+    notification.style.gap = '8px';
     notification.textContent = message;
+
+    const dismiss = () => {
+        if (notification._aiMetaViewerTimer) clearTimeout(notification._aiMetaViewerTimer);
+        if (notification._aiMetaViewerFadeTimer) clearTimeout(notification._aiMetaViewerFadeTimer);
+        notification._aiMetaViewerTimer = null;
+        notification._aiMetaViewerFadeTimer = null;
+        if (notification.parentNode) notification.parentNode.removeChild(notification);
+        if (memo.__aiMetaViewerDismissErrorNotification === dismiss) {
+            memo.__aiMetaViewerDismissErrorNotification = null;
+        }
+    };
+    memo.__aiMetaViewerDismissErrorNotification = dismiss;
+
+    const closeButton = document.createElement('button');
+    closeButton.type = 'button';
+    closeButton.className = 'ai-meta-error-notification-close';
+    closeButton.textContent = '×';
+    closeButton.setAttribute('aria-label', 'Dismiss');
+    closeButton.style.cssText = 'padding:0 4px;border:none;background:transparent;color:#fff;font-size:14px;line-height:1;cursor:pointer;';
+    if (typeof closeButton.addEventListener === 'function') {
+        closeButton.addEventListener('click', event => {
+            if (event && typeof event.stopPropagation === 'function') event.stopPropagation();
+            dismiss();
+        });
+    }
+    if (typeof notification.appendChild === 'function') notification.appendChild(closeButton);
 
     document.body.appendChild(notification);
 
     // 既定は 3 秒。長めに読ませたい案内は呼び出し側が durationMs を渡す。
-    const lifetime = Number(durationMs) > 0 ? Number(durationMs) : 3000;
-    setTimeout(() => {
+    // transitionend が来ない環境でも必ず消えるよう、フォールバックのタイマーで削除する。
+    const lifetime = Number(durationMs) > 0 ? Math.min(Number(durationMs), 10000) : 3000;
+    notification._aiMetaViewerTimer = setTimeout(() => {
         notification.style.opacity = '0';
         notification.style.transform = 'translateY(10px)';
-        notification.addEventListener('transitionend', () => {
-            if (notification.parentNode) {
-                notification.parentNode.removeChild(notification);
-            }
-        });
+        if (typeof notification.addEventListener === 'function') {
+            notification.addEventListener('transitionend', dismiss);
+        }
+        notification._aiMetaViewerFadeTimer = setTimeout(dismiss, 500);
     }, lifetime);
 }
 
