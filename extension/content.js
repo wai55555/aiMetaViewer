@@ -2483,9 +2483,11 @@ function handleHostCooldownStartedNotification(request) {
  */
 function hideHostCooldownNotice(host) {
     // UI がまだ読み込まれていないなら通知も無い。ここで遅延注入はしない。
+    const safeHost = typeof host === 'string' ? host.replace(/^https?:\/\//i, '') : '';
+    const origin = typeof host === 'string' && /^https?:\/\//i.test(host) ? host.toLowerCase() : '';
     try {
         if (typeof window !== 'undefined' && typeof window.hideHostCooldownNotice === 'function') {
-            window.hideHostCooldownNotice(host || '');
+            window.hideHostCooldownNotice(safeHost, origin ? { origin } : undefined);
         }
     } catch (_) { /* ignore */ }
 }
@@ -2503,8 +2505,18 @@ function showHostCooldownNotice(host, retryAfterMs) {
     const safeHost = String(host).replace(/^https?:\/\//i, '');
     const render = () => {
         try {
+            // 遅延注入の間に冷却が解除・更新されている可能性があるため、
+            // 表示直前に現在の残量を確認する。
+            if (typeof hostCooldownStartedHosts === 'undefined' ||
+                typeof hostCooldownStartedHosts.get !== 'function') return;
+            const started = hostCooldownStartedHosts.get(host);
+            const remaining = started && Number.isFinite(started.cooldownUntil)
+                ? started.cooldownUntil - Date.now()
+                : 0;
+            if (!(remaining > 0)) return;
             if (typeof window.showHostCooldownNotice === 'function') {
-                window.showHostCooldownNotice(safeHost, retryAfterMs);
+                const origin = typeof host === 'string' && /^https?:\/\//i.test(host) ? host.toLowerCase() : '';
+                window.showHostCooldownNotice(safeHost, remaining, origin ? { origin } : undefined);
             }
         } catch (_) { /* 表示できなくても解析は止めない */ }
     };
@@ -3925,7 +3937,10 @@ function rememberAdapterPacingOrigin(url, now = Date.now()) {
     if (typeof url !== 'string' || !url) return;
     const origin = getCandidateOriginKey(url);
     if (!origin) return;
-    getAdapterPacingOriginSet().set(origin, now);
+    const origins = getAdapterPacingOriginSet();
+    // 再記録した origin は末尾へ移し、TTL 失効や eviction の対象にならないようにする。
+    origins.delete(origin);
+    origins.set(origin, now);
     pruneAdapterPacingOrigins(now);
 }
 

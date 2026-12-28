@@ -295,6 +295,13 @@ function postIdFromElement(element) {
  */
 let siteStatusElement = null;
 let siteStatusTimer = null;
+let siteStatusMaxTimer = null;
+let siteStatusShownAt = 0;
+let siteStatusActiveWaitKey = null;
+let siteStatusBusyActive = false;
+let siteStatusBusySuppressed = false;
+const siteStatusShownWaitKeys = new Set();
+const SITE_STATUS_MAX_DISPLAY_MS = 10000;
 
 function ensureSiteStatusElement() {
     if (siteStatusElement && siteStatusElement.isConnected) return siteStatusElement;
@@ -305,6 +312,7 @@ function ensureSiteStatusElement() {
     element.setAttribute('aria-live', 'polite');
     document.body.appendChild(element);
     siteStatusElement = element;
+    siteStatusShownAt = Date.now();
     return element;
 }
 
@@ -315,15 +323,64 @@ function clearSiteStatusTimer() {
     }
 }
 
+function scheduleSiteStatusMaxHide() {
+    if (siteStatusMaxTimer !== null) return;
+    const elapsed = siteStatusShownAt > 0 ? Math.max(0, Date.now() - siteStatusShownAt) : 0;
+    const remaining = Math.max(0, SITE_STATUS_MAX_DISPLAY_MS - elapsed);
+    siteStatusMaxTimer = setTimeout(() => {
+        siteStatusMaxTimer = null;
+        if (siteStatusActiveWaitKey) siteStatusShownWaitKeys.add(siteStatusActiveWaitKey);
+        if (siteStatusBusyActive) siteStatusBusySuppressed = true;
+        hideSiteStatus();
+    }, remaining);
+}
+
+/**
+ * サイト状態の本文と閉じるボタンを描画する。
+ * 本文更新でボタンが入れ替わっても、現在の対象を閉じられるようにする。
+ */
+function renderSiteStatusText(element, message, onDismiss) {
+    element._aiMetaViewerSiteStatusDismiss = onDismiss;
+    element.textContent = message;
+    if (typeof element.appendChild !== 'function') return;
+    const closeButton = document.createElement('button');
+    closeButton.type = 'button';
+    closeButton.className = 'ai-meta-site-status-close';
+    closeButton.textContent = '×';
+    closeButton.setAttribute('aria-label', 'Dismiss');
+    closeButton.style.cssText = 'pointer-events:auto;margin-left:6px;padding:0 3px;border:none;background:transparent;color:#e8e8e8;font-size:12px;line-height:1;cursor:pointer;';
+    if (typeof closeButton.addEventListener === 'function') {
+        closeButton.addEventListener('click', event => {
+            if (event && typeof event.stopPropagation === 'function') event.stopPropagation();
+            if (typeof element._aiMetaViewerSiteStatusDismiss === 'function') {
+                element._aiMetaViewerSiteStatusDismiss();
+            }
+        });
+    }
+    element.appendChild(closeButton);
+}
+
 /**
  * 「待機中」を表示する。終了時刻を過ぎたら自動で消える。
+ * 同一ページ内で同じ待機表示は一度だけ出し、表示は最大10秒・閉じるボタンで即時消去する。
  * @param {number} untilMs - 待機が明ける時刻（Date.now() 基準）
  * @param {string} label - 短い理由（例: 'post pages'）
  */
 function showSiteStatusWait(untilMs, label = '') {
+    const key = String(label || '');
+    if (!(Number(untilMs) - Date.now() > 0)) {
+        // 既に期限切れの待機はラベルを消費せず、自分が表示中のときだけ閉じる。
+        if (siteStatusElement && siteStatusActiveWaitKey === key) hideSiteStatus();
+        return;
+    }
+    if (siteStatusShownWaitKeys.has(key)) return;
     const element = ensureSiteStatusElement();
     if (!element) return;
+    siteStatusShownWaitKeys.add(key);
+    siteStatusActiveWaitKey = key;
+    siteStatusBusyActive = false;
     const render = () => {
+        if (siteStatusElement !== element) return;
         const remaining = Math.max(0, Number(untilMs) - Date.now());
         if (remaining <= 0) {
             hideSiteStatus();
@@ -332,20 +389,37 @@ function showSiteStatusWait(untilMs, label = '') {
         const minutes = Math.floor(remaining / 60000);
         const seconds = Math.floor((remaining % 60000) / 1000);
         const clock = minutes > 0 ? `${minutes}:${String(seconds).padStart(2, '0')}` : `${seconds}s`;
-        element.textContent = `AI Meta Viewer · analysis paused${label ? ` (${label})` : ''} · retrying in ${clock}`;
+        renderSiteStatusText(
+            element,
+            `AI Meta Viewer · analysis paused${label ? ` (${label})` : ''} · retrying in ${clock}`,
+            () => {
+                siteStatusShownWaitKeys.add(key);
+                hideSiteStatus();
+            },
+        );
         element.style.opacity = '0.75';
     };
     clearSiteStatusTimer();
     render();
-    siteStatusTimer = setInterval(render, 1000);
+    if (siteStatusElement === element && siteStatusActiveWaitKey === key) {
+        siteStatusTimer = setInterval(render, 1000);
+        scheduleSiteStatusMaxHide();
+    }
 }
 
 function hideSiteStatus() {
     clearSiteStatusTimer();
+    if (siteStatusMaxTimer !== null) {
+        clearTimeout(siteStatusMaxTimer);
+        siteStatusMaxTimer = null;
+    }
     if (siteStatusElement) {
         siteStatusElement.remove();
         siteStatusElement = null;
     }
+    siteStatusShownAt = 0;
+    siteStatusActiveWaitKey = null;
+    siteStatusBusyActive = false;
 }
 
 /**
@@ -357,12 +431,18 @@ function showSiteStatusBusy(message) {
         hideSiteStatus();
         return;
     }
-    const element = ensureSiteStatusElement();
-    if (!element) return;
     // 429 の待機カウントダウン表示中は上書きしない（待機が消えて見える）。
     if (siteStatusTimer != null) return;
-    clearSiteStatusTimer();
-    element.textContent = message;
+    if (siteStatusBusySuppressed) return;
+    const element = ensureSiteStatusElement();
+    if (!element) return;
+    siteStatusActiveWaitKey = null;
+    siteStatusBusyActive = true;
+    renderSiteStatusText(element, message, () => {
+        siteStatusBusySuppressed = true;
+        hideSiteStatus();
+    });
+    scheduleSiteStatusMaxHide();
     element.style.opacity = '0.6';
 }
 
@@ -430,29 +510,70 @@ function updateBadgeInPlace(badge, metadata, originalUrl, mediaType, postId, ful
  * @param {string} message
  */
 // 表示中の常駐通知（同じ文面が短時間に重なっても 1 枚に収める）。
+// 追加の失敗でタイマーを延ばし続けず、初回から最大10秒で消す。
 let residentNotice = null;
 let residentNoticeTimer = null;
+let residentNoticeShownAt = 0;
+let residentNoticeResetMessage = null;
+const residentNoticeShownMessages = new Set();
+const RESIDENT_NOTICE_MAX_MS = 10000;
+
+function forgetResidentNotificationMessage(message) {
+    if (typeof message !== 'string' || !message) return;
+    residentNoticeShownMessages.delete(message);
+    // 次のユーザー起点の再表示では要素寿命もリセットする。
+    residentNoticeResetMessage = message;
+}
 
 function showResidentNotification(message, durationMs) {
     if (!document.body || typeof document.createElement !== 'function') return null;
     const text = typeof message === 'string' && message ? message : 'Something went wrong.';
-    const lifetime = Number(durationMs) > 0 ? Number(durationMs) : 4000;
+    const explicitRepeat = residentNoticeResetMessage === text;
+    if (residentNoticeResetMessage !== null) residentNoticeResetMessage = null;
+    if (residentNoticeShownMessages.has(text)) {
+        return residentNotice && residentNotice.isConnected !== false ? residentNotice : null;
+    }
+    residentNoticeShownMessages.add(text);
+    while (residentNoticeShownMessages.size > 50) {
+        residentNoticeShownMessages.delete(residentNoticeShownMessages.values().next().value);
+    }
+    const lifetime = Math.min(Number(durationMs) > 0 ? Number(durationMs) : 4000, RESIDENT_NOTICE_MAX_MS);
     try {
-        // 既に出ている通知は使い回し、消えるタイマーだけ延ばす。
-        if (residentNotice && residentNotice.isConnected !== false) {
-            residentNotice.textContent = text;
-            if (residentNoticeTimer !== null) clearTimeout(residentNoticeTimer);
-            residentNoticeTimer = setTimeout(hideResidentNotification, lifetime);
-            return residentNotice;
+        const existing = residentNotice && residentNotice.isConnected !== false;
+        let notice;
+        if (existing) {
+            notice = residentNotice;
+            notice.textContent = text;
+            if (explicitRepeat) residentNoticeShownAt = Date.now();
+        } else {
+            notice = document.createElement('div');
+            notice.className = 'ai-meta-resident-notice';
+            notice.setAttribute('role', 'status');
+            notice.textContent = text;
+            document.body.appendChild(notice);
+            residentNotice = notice;
+            residentNoticeShownAt = Date.now();
         }
-        const notice = document.createElement('div');
-        notice.className = 'ai-meta-resident-notice';
-        notice.setAttribute('role', 'status');
-        notice.textContent = text;
-        document.body.appendChild(notice);
-        residentNotice = notice;
+        const closeButton = document.createElement('button');
+        closeButton.type = 'button';
+        closeButton.className = 'ai-meta-resident-notice-close';
+        closeButton.textContent = '×';
+        closeButton.setAttribute('aria-label', 'Dismiss');
+        closeButton.style.cssText = 'pointer-events:auto;margin-left:8px;padding:0 4px;border:none;background:transparent;color:#fff;font-size:14px;line-height:1;cursor:pointer;';
+        if (typeof closeButton.addEventListener === 'function') {
+            closeButton.addEventListener('click', event => {
+                if (event && typeof event.stopPropagation === 'function') event.stopPropagation();
+                hideResidentNotification();
+            });
+        }
+        if (typeof notice.appendChild === 'function') notice.appendChild(closeButton);
+        let remaining = lifetime;
+        if (existing && !explicitRepeat) {
+            const elapsed = residentNoticeShownAt > 0 ? Math.max(0, Date.now() - residentNoticeShownAt) : 0;
+            remaining = Math.max(0, Math.min(lifetime, RESIDENT_NOTICE_MAX_MS - elapsed));
+        }
         if (residentNoticeTimer !== null) clearTimeout(residentNoticeTimer);
-        residentNoticeTimer = setTimeout(hideResidentNotification, lifetime);
+        residentNoticeTimer = setTimeout(hideResidentNotification, remaining);
         return notice;
     } catch (error) {
         return null;
@@ -532,7 +653,11 @@ function describeModalOpenFailure(error) {
 }
 
 function hideResidentNotification() {
-    residentNoticeTimer = null;
+    if (residentNoticeTimer !== null) {
+        clearTimeout(residentNoticeTimer);
+        residentNoticeTimer = null;
+    }
+    residentNoticeShownAt = 0;
     const notice = residentNotice;
     residentNotice = null;
     if (!notice) return;
@@ -668,8 +793,12 @@ function attachBadgeClickHandler(badge) {
                     : { reason: failure.code });
             }
             if (typeof window.showErrorNotification === 'function') {
-                try { window.showErrorNotification(failure.message, failure.durationMs); } catch (_) { /* ignore */ }
+                try {
+                    window.showErrorNotification(failure.message, failure.durationMs, { allowRepeat: true });
+                } catch (_) { /* ignore */ }
             } else {
+                // ユーザーが再クリックして同じ失敗をしたときは、同じ文面でも再表示する。
+                forgetResidentNotificationMessage(failure.message);
                 showResidentNotification(failure.message, failure.durationMs);
             }
         } finally {

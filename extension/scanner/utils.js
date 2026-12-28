@@ -34,11 +34,15 @@
  * 画像要素から元のURLを解決
  * SiteAdapters を使用してサイト別の解決ロジックを適用
  * @param {HTMLImageElement} img - 画像要素
- * @returns {string|string[]|null} 解決されたURL、複数URL、またはnull
+ * @param {Object} [options] - { detailed: true } で取得元の種別も返す
+ * @returns {string|string[]|null|{urls:string|string[]|null, source:string}}
+ *   解決されたURL、複数URL、またはnull。detailed 指定時は取得元の種別付き
  */
-function resolveOriginalUrls(img) {
+function resolveOriginalUrls(img, options) {
+    const detailed = Boolean(options && options.detailed === true);
+    const withSource = (urls, source) => (detailed ? { urls, source } : urls);
     if (!img || typeof img !== 'object') {
-        return null;
+        return withSource(null, 'none');
     }
 
     // SiteAdapters が定義されているかチェック
@@ -48,9 +52,9 @@ function resolveOriginalUrls(img) {
         const parentLink = img.closest?.('a');
         const href = parentLink?.href;
         if (href && /\.(png|jpg|jpeg|webp|avif|gif)$/i.test(href.split('?')[0])) {
-            return href;
+            return withSource(href, 'link-fallback');
         }
-        return img.src || img.currentSrc || null;
+        return withSource(img.src || img.currentSrc || null, 'src-fallback');
     }
 
     // マッチするアダプターを探す
@@ -60,7 +64,7 @@ function resolveOriginalUrls(img) {
                 try {
                     const resolved = adapter.resolve(img);
                     if (resolved) {
-                        return resolved;
+                        return withSource(resolved, 'adapter');
                     }
                 } catch (e) {
                     console.error('[AI Meta Viewer] Adapter resolve error:', e);
@@ -71,7 +75,7 @@ function resolveOriginalUrls(img) {
     }
 
     // アダプターで解決できない場合はフォールバック
-    return img.src || img.currentSrc || null;
+    return withSource(img.src || img.currentSrc || null, 'src-fallback');
 }
 
 /**
