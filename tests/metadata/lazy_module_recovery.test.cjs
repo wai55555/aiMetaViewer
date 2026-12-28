@@ -398,6 +398,39 @@ test('rapid failures keep a single resident notice', async () => {
     assert.match(notices()[0].textContent, /Could not open the metadata window/);
 });
 
+test('a user retry after a failed click shows the resident notice again', async () => {
+    const { context, created } = loadBadgeController();
+    const notices = () => created.filter(node => node.className === 'ai-meta-resident-notice');
+    const { click } = clickHarness(context, { failure: true });
+    await click();
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(notices().length, 1, 'the first failure is shown');
+
+    context.hideResidentNotification();
+    await click();
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(notices().length, 2,
+        'the same failure after a user retry is shown again instead of being suppressed forever');
+    assert.match(notices()[1].textContent, /Could not open the metadata window/);
+});
+
+test('a user retry after a failed click shows the UI error notice again', async () => {
+    const { context } = loadBadgeController();
+    const notified = [];
+    const { click } = clickHarness(context, {
+        failure: true,
+        uiNotification: (...args) => notified.push(args),
+    });
+    await click();
+    await new Promise(resolve => setImmediate(resolve));
+    await click();
+    await new Promise(resolve => setImmediate(resolve));
+
+    assert.equal(notified.length, 2, 'the UI error notice is requested on each user retry');
+    assert.equal(notified[0][2]?.allowRepeat, true);
+    assert.equal(notified[1][2]?.allowRepeat, true);
+});
+
 /* ------------------------------------------- ライフサイクル棚卸しの分離（P3-2） */
 
 test('a throwing queue health check does not skip the lazy client check', () => {

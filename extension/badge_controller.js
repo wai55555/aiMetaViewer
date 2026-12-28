@@ -369,6 +369,11 @@ function renderSiteStatusText(element, message, onDismiss) {
 function showSiteStatusWait(untilMs, label = '') {
     const key = String(label || '');
     if (siteStatusShownWaitKeys.has(key)) return;
+    if (!(Number(untilMs) - Date.now() > 0)) {
+        // 既に期限切れの待機はラベルを消費せず、表示中の状態だけを閉じる。
+        if (siteStatusElement) hideSiteStatus();
+        return;
+    }
     const element = ensureSiteStatusElement();
     if (!element) return;
     siteStatusShownWaitKeys.add(key);
@@ -511,6 +516,11 @@ let residentNoticeTimer = null;
 let residentNoticeShownAt = 0;
 const residentNoticeShownMessages = new Set();
 const RESIDENT_NOTICE_MAX_MS = 10000;
+
+function forgetResidentNotificationMessage(message) {
+    if (typeof message !== 'string' || !message) return;
+    residentNoticeShownMessages.delete(message);
+}
 
 function showResidentNotification(message, durationMs) {
     if (!document.body || typeof document.createElement !== 'function') return null;
@@ -777,8 +787,12 @@ function attachBadgeClickHandler(badge) {
                     : { reason: failure.code });
             }
             if (typeof window.showErrorNotification === 'function') {
-                try { window.showErrorNotification(failure.message, failure.durationMs); } catch (_) { /* ignore */ }
+                try {
+                    window.showErrorNotification(failure.message, failure.durationMs, { allowRepeat: true });
+                } catch (_) { /* ignore */ }
             } else {
+                // ユーザーが再クリックして同じ失敗をしたときは、同じ文面でも再表示する。
+                forgetResidentNotificationMessage(failure.message);
                 showResidentNotification(failure.message, failure.durationMs);
             }
         } finally {

@@ -2483,9 +2483,10 @@ function handleHostCooldownStartedNotification(request) {
  */
 function hideHostCooldownNotice(host) {
     // UI がまだ読み込まれていないなら通知も無い。ここで遅延注入はしない。
+    const safeHost = typeof host === 'string' ? host.replace(/^https?:\/\//i, '') : '';
     try {
         if (typeof window !== 'undefined' && typeof window.hideHostCooldownNotice === 'function') {
-            window.hideHostCooldownNotice(host || '');
+            window.hideHostCooldownNotice(safeHost);
         }
     } catch (_) { /* ignore */ }
 }
@@ -2503,8 +2504,17 @@ function showHostCooldownNotice(host, retryAfterMs) {
     const safeHost = String(host).replace(/^https?:\/\//i, '');
     const render = () => {
         try {
+            // 遅延注入の間に冷却が解除・更新されている可能性があるため、
+            // 表示直前に現在の残量を確認する。
+            if (typeof hostCooldownStartedHosts === 'undefined' ||
+                typeof hostCooldownStartedHosts.get !== 'function') return;
+            const started = hostCooldownStartedHosts.get(host);
+            const remaining = started && Number.isFinite(started.cooldownUntil)
+                ? started.cooldownUntil - Date.now()
+                : 0;
+            if (!(remaining > 0)) return;
             if (typeof window.showHostCooldownNotice === 'function') {
-                window.showHostCooldownNotice(safeHost, retryAfterMs);
+                window.showHostCooldownNotice(safeHost, remaining);
             }
         } catch (_) { /* 表示できなくても解析は止めない */ }
     };

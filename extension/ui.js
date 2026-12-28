@@ -88,19 +88,25 @@ function updateBadge(badge, metadata, isError = false) {
 /**
  * エラー通知を表示（設定で有効な場合のみ）
  * 同一ページ内で同じ文面は一度だけ出し、表示は最大10秒・閉じるボタンで即時消去する。
+ * ユーザー起点の再試行など、同じ文面を明示的に再表示したい場合は
+ * options.allowRepeat を true にすると一度だけ抑止を迂回する。
  * @param {string} message - エラーメッセージ
  * @param {number} durationMs - 表示時間（上限 10 秒）
+ * @param {Object} [options] - { allowRepeat: true } で同一文面の再表示を許可
  */
-function showErrorNotification(message, durationMs) {
+function showErrorNotification(message, durationMs, options) {
     if (!document.body) return;
+    const allowRepeat = Boolean(options && options.allowRepeat === true);
     const memo = typeof window !== 'undefined' ? window : globalThis;
     if (!(memo.__aiMetaViewerShownErrorNotifications instanceof Set)) {
         memo.__aiMetaViewerShownErrorNotifications = new Set();
     }
     const shown = memo.__aiMetaViewerShownErrorNotifications;
-    if (shown.has(message)) return;
-    shown.add(message);
-    while (shown.size > 50) shown.delete(shown.values().next().value);
+    if (!allowRepeat && shown.has(message)) return;
+    if (!shown.has(message)) {
+        shown.add(message);
+        while (shown.size > 50) shown.delete(shown.values().next().value);
+    }
     if (typeof memo.__aiMetaViewerDismissErrorNotification === 'function') {
         memo.__aiMetaViewerDismissErrorNotification();
     }
@@ -3591,29 +3597,44 @@ function showNotification(message, type = 'success') {
  * ホスト冷却の残り時間を画面に表示する。
  * 同一ページ内で同じホストの通知は一度だけ出す（冷却解除後の再冷却でも再表示しない）。
  * 表示は最大10秒で、閉じるボタンでも即座に消せる。
+ * ホスト表記はスキームの有無を問わず同じものとして扱う。
  * @param {string} host
  * @param {number} retryAfterMs
  */
 function showHostCooldownNotice(host, retryAfterMs) {
-    if (!host || !(retryAfterMs > 0) || typeof document === 'undefined' || !document.body) return;
+    const normalizedHost = typeof host === 'string' ? host.replace(/^https?:\/\//i, '') : '';
+    if (!normalizedHost || !(retryAfterMs > 0) || typeof document === 'undefined' || !document.body) return;
     const memo = typeof window !== 'undefined' ? window : globalThis;
     if (!(memo.__aiMetaViewerCooldownNoticeHosts instanceof Set)) {
         memo.__aiMetaViewerCooldownNoticeHosts = new Set();
     }
-    if (memo.__aiMetaViewerCooldownNoticeHosts.has(host)) return;
-    memo.__aiMetaViewerCooldownNoticeHosts.add(host);
+    if (memo.__aiMetaViewerCooldownNoticeHosts.has(normalizedHost)) return;
+    const now = Date.now();
+    const maxDisplayMs = 10000;
     const id = 'ai-meta-host-cooldown-notice';
     let notice = document.getElementById(id);
+    if (notice && notice._aiMetaViewerShownAt) {
+        const elapsed = now - notice._aiMetaViewerShownAt;
+        if (elapsed >= maxDisplayMs) {
+            if (notice._aiMetaViewerTimer) clearTimeout(notice._aiMetaViewerTimer);
+            if (notice.parentNode) notice.parentNode.removeChild(notice);
+            notice = null;
+        }
+    }
+    memo.__aiMetaViewerCooldownNoticeHosts.add(normalizedHost);
     if (!notice) {
         notice = document.createElement('div');
         notice.id = id;
         notice.className = 'ai-meta-host-cooldown-notice';
         notice.style.cssText = 'position:fixed;right:16px;bottom:16px;z-index:2147483646;padding:8px 12px;border-radius:6px;background:#7a3e00;color:#fff;font-size:12px;box-shadow:0 2px 8px rgba(0,0,0,.35);display:flex;align-items:center;gap:8px;';
+        notice._aiMetaViewerShownAt = now;
         document.body.appendChild(notice);
+    } else if (!notice._aiMetaViewerShownAt) {
+        notice._aiMetaViewerShownAt = now;
     }
-    notice.dataset.host = host;
+    notice.dataset.host = normalizedHost;
     const seconds = Math.max(1, Math.ceil(retryAfterMs / 1000));
-    notice.textContent = `AI Meta Viewer: ${host} is temporarily rate limited (retry in ${seconds}s)`;
+    notice.textContent = `AI Meta Viewer: ${normalizedHost} is temporarily rate limited (retry in ${seconds}s)`;
     const closeButton = document.createElement('button');
     closeButton.type = 'button';
     closeButton.className = 'ai-meta-host-cooldown-close';
@@ -3622,20 +3643,23 @@ function showHostCooldownNotice(host, retryAfterMs) {
     closeButton.style.cssText = 'padding:0 4px;border:none;background:transparent;color:#fff;font-size:14px;line-height:1;cursor:pointer;';
     closeButton.addEventListener('click', event => {
         if (event && typeof event.stopPropagation === 'function') event.stopPropagation();
-        hideHostCooldownNotice(host);
+        hideHostCooldownNotice(normalizedHost);
     });
     notice.appendChild(closeButton);
     if (notice._aiMetaViewerTimer) clearTimeout(notice._aiMetaViewerTimer);
+    const elapsed = Math.max(0, now - (notice._aiMetaViewerShownAt || now));
+    const remainingElementMs = Math.max(0, maxDisplayMs - elapsed);
     notice._aiMetaViewerTimer = setTimeout(() => {
         if (notice.parentNode) notice.parentNode.removeChild(notice);
-    }, Math.min(retryAfterMs + 1000, 10000));
+    }, Math.min(retryAfterMs + 1000, maxDisplayMs, remainingElementMs));
 }
 
 function hideHostCooldownNotice(host) {
     if (typeof document === 'undefined') return;
+    const normalizedHost = typeof host === 'string' ? host.replace(/^https?:\/\//i, '') : '';
     const notice = document.getElementById('ai-meta-host-cooldown-notice');
     if (!notice) return;
-    if (host && notice.dataset.host && notice.dataset.host !== host) return;
+    if (normalizedHost && notice.dataset.host && notice.dataset.host !== normalizedHost) return;
     if (notice._aiMetaViewerTimer) clearTimeout(notice._aiMetaViewerTimer);
     if (notice.parentNode) notice.parentNode.removeChild(notice);
 }

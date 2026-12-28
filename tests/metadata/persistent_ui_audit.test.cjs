@@ -212,6 +212,30 @@ test('the error notification close button removes it immediately and suppresses 
     assert.equal(document.body.children.length, 0, 'a closed message is not shown again');
 });
 
+test('an explicit repeat can show the same error notification again', () => {
+    const { context, document } = loadErrorNotificationApi();
+    const api = context.__errorNoticeApi;
+    api.showErrorNotification('retry me', 3000);
+    const first = document.body.children[0];
+    const closeFirst = first.children.find(
+        child => child.className === 'ai-meta-error-notification-close',
+    );
+    closeFirst.dispatch('click', { stopPropagation() {} });
+    assert.equal(document.body.children.length, 0);
+
+    api.showErrorNotification('retry me', 3000, { allowRepeat: true });
+    assert.equal(document.body.children.length, 1,
+        'an explicit repeat bypasses the once-per-message suppression');
+    const second = document.body.children[0];
+    const closeSecond = second.children.find(
+        child => child.className === 'ai-meta-error-notification-close',
+    );
+    closeSecond.dispatch('click', { stopPropagation() {} });
+    api.showErrorNotification('retry me', 3000, { allowRepeat: true });
+    assert.equal(document.body.children.length, 1,
+        'each explicit repeat is shown again');
+});
+
 test('the resident notice does not extend forever and has a close button', () => {
     const { context, document, timers } = loadBadgeController();
 
@@ -278,6 +302,16 @@ test('the site status waiting notice disappears after its maximum display time',
 
     status.waiting(Date.now() + 90_000, 'api');
     assert.equal(document.body.children.length, 0, 'the label does not reappear after the cap');
+});
+
+test('an already-expired site status wait does not consume its label', () => {
+    const { context, document } = loadBadgeController();
+    const status = context.__aiMetaViewerSiteStatus;
+    status.waiting(Date.now() - 1, 'api');
+    assert.equal(document.body.children.length, 0);
+    status.waiting(Date.now() + 60_000, 'api');
+    assert.equal(document.body.children.length, 1,
+        'a label is not consumed by a wait that was already expired');
 });
 
 test('the site status busy notice has a bounded display and can be closed', () => {

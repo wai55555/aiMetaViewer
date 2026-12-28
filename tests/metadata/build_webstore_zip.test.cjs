@@ -73,11 +73,13 @@ test('manifest references are validated against the submission file set', () => 
 });
 
 test('untracked runtime files are warned and omitted from the webstore zip', async () => {
+    const JSZip = require('../../extension/jszip.min.js');
     const extensionDir = path.join(__dirname, '../../extension');
-    const runtimeFixture = path.join(extensionDir, 'untracked_runtime_fixture.js');
-    const excludedFixture = path.join(extensionDir, 'untracked_notes_fixture.md');
-    fs.writeFileSync(runtimeFixture, '// untracked runtime fixture\n');
-    fs.writeFileSync(excludedFixture, '# untracked notes fixture\n');
+    const suffix = `${process.pid}_${Date.now()}_${Math.random().toString(36).slice(2)}`;
+    const runtimeName = `zz_untracked_runtime_fixture_${suffix}.js`;
+    const excludedName = `zz_untracked_notes_fixture_${suffix}.md`;
+    const runtimeFixture = path.join(extensionDir, runtimeName);
+    const excludedFixture = path.join(extensionDir, excludedName);
 
     const warnings = [];
     const logs = [];
@@ -87,7 +89,13 @@ test('untracked runtime files are warned and omitted from the webstore zip', asy
     const originalWriteFileSync = fs.writeFileSync;
     let writtenPath = '';
     let zipBuffer = null;
+    let runtimeCreated = false;
+    let excludedCreated = false;
     try {
+        fs.writeFileSync(runtimeFixture, '// untracked runtime fixture\n', { flag: 'wx' });
+        runtimeCreated = true;
+        fs.writeFileSync(excludedFixture, '# untracked notes fixture\n', { flag: 'wx' });
+        excludedCreated = true;
         console.warn = (...args) => warnings.push(args.join(' '));
         console.log = (...args) => logs.push(args.join(' '));
         fs.mkdirSync = () => {};
@@ -101,18 +109,25 @@ test('untracked runtime files are warned and omitted from the webstore zip', asy
         console.log = originalLog;
         fs.mkdirSync = originalMkdirSync;
         fs.writeFileSync = originalWriteFileSync;
-        fs.unlinkSync(runtimeFixture);
-        fs.unlinkSync(excludedFixture);
+        for (const [file, created] of [[runtimeFixture, runtimeCreated], [excludedFixture, excludedCreated]]) {
+            if (!created) continue;
+            try { fs.unlinkSync(file); } catch (_) { /* cleanup failure must not hide the test error */ }
+        }
     }
 
+    assert.equal(fs.existsSync(runtimeFixture), false, 'the runtime fixture is cleaned up');
+    assert.equal(fs.existsSync(excludedFixture), false, 'the excluded fixture is cleaned up');
     assert.ok(warnings.some(line => line.includes('WARNING:') && line.includes('untracked extension file')),
         'a warning is emitted when untracked runtime files are omitted');
-    assert.ok(warnings.includes('  - untracked_runtime_fixture.js'),
+    assert.ok(warnings.includes(`  - ${runtimeName}`),
         'the warning lists the omitted relative path');
-    assert.equal(warnings.some(line => line.includes('untracked_notes_fixture.md')), false,
+    assert.equal(warnings.some(line => line.includes(excludedName)), false,
         'excluded untracked files are not reported');
-    assert.equal(logs.some(line => line.includes('untracked_runtime_fixture.js')), false,
+    assert.equal(logs.some(line => line.includes(runtimeName)), false,
         'the untracked runtime file is not listed as included');
     assert.match(writtenPath, /aiMetaViewer-[^-]+-webstore\.zip$/);
     assert.ok(Buffer.isBuffer(zipBuffer), 'the zip is generated in memory');
+    const archive = await JSZip.loadAsync(zipBuffer);
+    assert.equal(archive.file(runtimeName), null, 'the untracked runtime file is not in the zip');
+    assert.equal(archive.file(excludedName), null, 'the excluded untracked file is not in the zip');
 });

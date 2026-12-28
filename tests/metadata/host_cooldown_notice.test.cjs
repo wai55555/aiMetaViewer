@@ -18,6 +18,7 @@ const vm = require('node:vm');
 
 const REPO = path.resolve(__dirname, '../..');
 const uiSource = fs.readFileSync(path.join(REPO, 'extension/ui.js'), 'utf8');
+const contentSource = fs.readFileSync(path.join(REPO, 'extension/content.js'), 'utf8');
 
 function sliceUiFunction(name) {
     const start = uiSource.indexOf(`function ${name}(`);
@@ -78,6 +79,20 @@ function createNode(tagName, document) {
     return node;
 }
 
+function sliceContentFunction(name) {
+    const start = contentSource.indexOf(`function ${name}(`);
+    assert.ok(start > 0, `${name} exists in content.js`);
+    let depth = 0;
+    for (let index = contentSource.indexOf('{', start); index < contentSource.length; index += 1) {
+        if (contentSource[index] === '{') depth += 1;
+        else if (contentSource[index] === '}') {
+            depth -= 1;
+            if (depth === 0) return contentSource.slice(start, index + 1);
+        }
+    }
+    throw new Error(`${name} unclosed`);
+}
+
 function loadNoticeApi() {
     const document = {
         _nodesById: new Map(),
@@ -93,8 +108,10 @@ function loadNoticeApi() {
 
     const timers = [];
     const cleared = [];
+    let now = 1_000_000;
     const context = {
         document,
+        Date: { now: () => now },
         setTimeout(fn, ms) {
             const id = timers.length + 1;
             timers.push({ id, fn, ms, cleared: false });
@@ -126,10 +143,54 @@ function loadNoticeApi() {
         document,
         timers,
         cleared,
+        setNow(value) { now = value; },
         runTimer(index) {
             const timer = timers[index];
             if (timer && !timer.cleared) timer.fn();
         },
+    };
+}
+
+function loadContentNoticeBridge() {
+    const calls = { show: [], hide: [] };
+    let releaseUi = () => {};
+    let uiReady = Promise.resolve();
+    const context = {
+        window: {
+            showHostCooldownNotice(host, retryAfterMs) {
+                calls.show.push({ host, retryAfterMs });
+            },
+            hideHostCooldownNotice(host) {
+                calls.hide.push(host);
+            },
+        },
+        Promise,
+        String,
+        Number,
+        Date,
+        console,
+        hostCooldownStartedHosts: new Map(),
+        ensureLazyUiModule() { return uiReady; },
+    };
+    context.globalThis = context;
+    vm.createContext(context);
+    vm.runInContext(
+        [
+            sliceContentFunction('showHostCooldownNotice'),
+            sliceContentFunction('hideHostCooldownNotice'),
+            sliceContentFunction('hideAllHostCooldownNotices'),
+        ].join('\n') + '\nglobalThis.__contentNoticeBridge = { showHostCooldownNotice, hideHostCooldownNotice, hideAllHostCooldownNotices };',
+        context,
+        { filename: 'content-host-cooldown-bridge.js' },
+    );
+    return {
+        api: context.__contentNoticeBridge,
+        calls,
+        startedHosts: context.hostCooldownStartedHosts,
+        deferUi() {
+            uiReady = new Promise(resolve => { releaseUi = resolve; });
+        },
+        releaseUi() { releaseUi(); },
     };
 }
 
@@ -183,4 +244,76 @@ test('the close button removes the notice immediately and prevents re-showing fo
     api.showHostCooldownNotice('www.sega.jp', 60_000);
     assert.equal(document.getElementById('ai-meta-host-cooldown-notice'), null,
         'a closed host is not shown again on the same page');
+});
+
+test('host spelling with and without a scheme refers to the same notice', () => {
+    const { api, document } = loadNoticeApi();
+    api.showHostCooldownNotice('https://www.sega.jp', 60_000);
+    const notice = document.getElementById('ai-meta-host-cooldown-notice');
+    assert.ok(notice);
+    assert.equal(notice.dataset.host, 'www.sega.jp', 'the displayed host is stored without a scheme');
+    assert.match(notice.textContent, /www\.sega\.jp is temporarily rate limited/);
+
+    api.hideHostCooldownNotice('https://www.sega.jp');
+    assert.equal(document.getElementById('ai-meta-host-cooldown-notice'), null,
+        'a scheme-bearing clear hides the scheme-less notice immediately');
+
+    api.showHostCooldownNotice('cdn.example.test', 60_000);
+    api.hideHostCooldownNotice('https://cdn.example.test');
+    assert.equal(document.getElementById('ai-meta-host-cooldown-notice'), null,
+        'the clear path matches regardless of the host spelling');
+});
+
+test('content clear calls the UI with a scheme-less host', () => {
+    const { api, calls, startedHosts } = loadContentNoticeBridge();
+    startedHosts.set('https://www.sega.jp', { cooldownUntil: Date.now() + 60_000, retryAfterMs: 60_000 });
+    api.hideHostCooldownNotice('https://www.sega.jp');
+    assert.deepEqual(calls.hide, ['www.sega.jp'],
+        'the content clear path passes the same host spelling used for display');
+    api.hideAllHostCooldownNotices();
+    assert.deepEqual(calls.hide, ['www.sega.jp', undefined], 'clear-all keeps calling without a host filter');
+});
+
+test('a delayed injection does not show a notice after the cooldown is cleared', async () => {
+    const { api, calls, startedHosts, deferUi, releaseUi } = loadContentNoticeBridge();
+    const host = 'https://www.sega.jp';
+    startedHosts.set(host, { cooldownUntil: Date.now() + 60_000, retryAfterMs: 60_000 });
+    deferUi();
+    api.showHostCooldownNotice(host, 60_000);
+
+    // UI 注入の完了前に冷却が解除された。
+    startedHosts.delete(host);
+    releaseUi();
+    await new Promise(resolve => setImmediate(resolve));
+    assert.deepEqual(calls.show, [], 'a cleared cooldown is not shown from the stale pending display');
+});
+
+test('a delayed injection shows the current remaining cooldown when it is still active', async () => {
+    const { api, calls, startedHosts, deferUi, releaseUi } = loadContentNoticeBridge();
+    const host = 'https://www.sega.jp';
+    const updatedUntil = Date.now() + 4_000;
+    startedHosts.set(host, { cooldownUntil: Date.now() + 60_000, retryAfterMs: 60_000 });
+    deferUi();
+    api.showHostCooldownNotice(host, 60_000);
+
+    startedHosts.set(host, { cooldownUntil: updatedUntil, retryAfterMs: 4_000 });
+    releaseUi();
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(calls.show.length, 1);
+    assert.equal(calls.show[0].host, 'www.sega.jp');
+    assert.ok(calls.show[0].retryAfterMs > 0 && calls.show[0].retryAfterMs <= 4_000,
+        'the current remaining time is passed instead of the stale initial value');
+});
+
+test('a chain of hosts keeps the single notice element bounded to 10 seconds', () => {
+    const { api, document, timers, setNow } = loadNoticeApi();
+    setNow(1_000);
+    api.showHostCooldownNotice('first.example.test', 60_000);
+    assert.equal(timers[0].ms, 10_000);
+
+    setNow(9_000);
+    api.showHostCooldownNotice('second.example.test', 60_000);
+    assert.ok(document.getElementById('ai-meta-host-cooldown-notice'));
+    assert.equal(timers[1].ms, 2_000,
+        'replacing the host keeps the remaining lifetime of the existing element');
 });
