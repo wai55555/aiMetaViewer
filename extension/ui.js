@@ -3548,27 +3548,46 @@ function showNotification(message, type = 'success') {
 
 /**
  * ホスト冷却の残り時間を画面に表示する。
+ * 同一ページ内で同じホストの通知は一度だけ出す（冷却解除後の再冷却でも再表示しない）。
+ * 表示は最大10秒で、閉じるボタンでも即座に消せる。
  * @param {string} host
  * @param {number} retryAfterMs
  */
 function showHostCooldownNotice(host, retryAfterMs) {
     if (!host || !(retryAfterMs > 0) || typeof document === 'undefined' || !document.body) return;
+    const memo = typeof window !== 'undefined' ? window : globalThis;
+    if (!(memo.__aiMetaViewerCooldownNoticeHosts instanceof Set)) {
+        memo.__aiMetaViewerCooldownNoticeHosts = new Set();
+    }
+    if (memo.__aiMetaViewerCooldownNoticeHosts.has(host)) return;
+    memo.__aiMetaViewerCooldownNoticeHosts.add(host);
     const id = 'ai-meta-host-cooldown-notice';
     let notice = document.getElementById(id);
     if (!notice) {
         notice = document.createElement('div');
         notice.id = id;
         notice.className = 'ai-meta-host-cooldown-notice';
-        notice.style.cssText = 'position:fixed;right:16px;bottom:16px;z-index:2147483646;padding:8px 12px;border-radius:6px;background:#7a3e00;color:#fff;font-size:12px;box-shadow:0 2px 8px rgba(0,0,0,.35);';
+        notice.style.cssText = 'position:fixed;right:16px;bottom:16px;z-index:2147483646;padding:8px 12px;border-radius:6px;background:#7a3e00;color:#fff;font-size:12px;box-shadow:0 2px 8px rgba(0,0,0,.35);display:flex;align-items:center;gap:8px;';
         document.body.appendChild(notice);
     }
     notice.dataset.host = host;
     const seconds = Math.max(1, Math.ceil(retryAfterMs / 1000));
     notice.textContent = `AI Meta Viewer: ${host} is temporarily rate limited (retry in ${seconds}s)`;
+    const closeButton = document.createElement('button');
+    closeButton.type = 'button';
+    closeButton.className = 'ai-meta-host-cooldown-close';
+    closeButton.textContent = '×';
+    closeButton.setAttribute('aria-label', 'Dismiss');
+    closeButton.style.cssText = 'padding:0 4px;border:none;background:transparent;color:#fff;font-size:14px;line-height:1;cursor:pointer;';
+    closeButton.addEventListener('click', event => {
+        if (event && typeof event.stopPropagation === 'function') event.stopPropagation();
+        hideHostCooldownNotice(host);
+    });
+    notice.appendChild(closeButton);
     if (notice._aiMetaViewerTimer) clearTimeout(notice._aiMetaViewerTimer);
     notice._aiMetaViewerTimer = setTimeout(() => {
         if (notice.parentNode) notice.parentNode.removeChild(notice);
-    }, retryAfterMs + 1000);
+    }, Math.min(retryAfterMs + 1000, 10000));
 }
 
 function hideHostCooldownNotice(host) {
