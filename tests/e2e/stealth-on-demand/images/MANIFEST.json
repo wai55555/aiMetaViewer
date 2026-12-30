@@ -1,5 +1,5 @@
 {
-  "purpose": "Manual E2E image set for the on-demand Stealth LSB check (docs/stealth-on-demand-e2e.md §2).",
+  "purpose": "Manual E2E image set for the on-demand Stealth LSB check.",
   "generatedBy": "node tests/e2e/stealth-on-demand/build.cjs",
   "size": "640x640",
   "images": [

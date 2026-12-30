@@ -1,7 +1,7 @@
 /*
  * Phase 0 baseline measurement helpers.
  *
- * This file is test-only tooling for docs/perf-baseline-1.8.md. It does not
+ * This file is test-only baseline measurement tooling. It does not
  * modify or import product state other than the existing extension scripts.
  * Run with: node tests/phase0/measure_baseline.cjs
  */

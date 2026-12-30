@@ -1,6 +1,5 @@
 /*
- * Build + verify the manual E2E image set for the Stealth on-demand button
- * (docs/stealth-on-demand-e2e.md).
+ * Build + verify the manual E2E image set for the Stealth on-demand button.
  *
  * Every image is generated here, so the set is reproducible on any machine and
  * carries no third-party artwork. Each case declares the behaviour the browser
@@ -408,7 +407,7 @@ function main() {
     }
 
     const manifest = {
-        purpose: 'Manual E2E image set for the on-demand Stealth LSB check (docs/stealth-on-demand-e2e.md §2).',
+        purpose: 'Manual E2E image set for the on-demand Stealth LSB check.',
         generatedBy: 'node tests/e2e/stealth-on-demand/build.cjs',
         size: `${SIZE}x${SIZE}`,
         images: entries,

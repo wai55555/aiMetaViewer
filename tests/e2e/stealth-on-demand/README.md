@@ -1,18 +1,18 @@
-# Stealth オンデマンド走査 — Windows Chrome 実機チェックリスト
+# Stealth オンデマンド走査 — ブラウザ実機チェックリスト
 
-- 対象実装: `extension/ui.js` / `background.js` / `png_metadata_scanner.js` / `parser.js`
-- 仕様: `docs/stealth-on-demand.md`（本ファイルはその §7 を実機用に展開したもの）
+- 対象実装: `extension/ui.js` / `extension/background.js` / `extension/png_metadata_scanner.js` / `extension/parser.js`
+- 設計: `docs/stealth-on-demand.md`
 - 画像セット: `tests/e2e/stealth-on-demand/images/`
   （生成 + 検証: `node tests/e2e/stealth-on-demand/build.cjs`。`MANIFEST.json` が期待値の一次情報）
-- 実施環境: **Windows 側の Chrome**（WSL の Chrome ではない）。拡張は unpacked で読み込む。
+- 実施環境: Windows 側の Chrome（WSL の Chrome ではない）。拡張は unpacked で読み込む。
 
-## 0. 前提（2026-11-27 の実測で判明した点）
+## 0. 前提
 
-- **バッジは画像サイズで決まる**。`minPixelCount`（既定 250,000 = 500×500）未満の画像は
+- バッジは画像サイズで決まる。`minPixelCount`（既定 250,000 = 500×500）未満の画像は
   通常モードで解析自体がスキップされ、バッジが出ない（デバッグの全検知モードはこの制限を外す）。
-  そのため本セットは **640×640（409,600 px）** で生成している。
+  そのため本セットは 640×640（409,600 px）で生成している。
   設定で `minPixelCount` を上げている場合は、バッジが出ないので戻してから実施する。
-- **メタデータが空の PNG はバッジが出ない**（`confirmed-empty` はバッジを付けない仕様）。
+- メタデータが空の PNG はバッジが出ない（`confirmed-empty` はバッジを付けない仕様）。
   そのため `03-no-metadata-alpha.png` は「バッジが出ないこと」を確認する負のコントロールであり、
   オンデマンドボタンの対象外。メタデータが無い画像では通常スキャンが最初から LSB を見るので、
   そもそもオンデマンド判定は不要（`05` がその実例）。
@@ -29,7 +29,12 @@
    python -m http.server 8765
    ```
 
-   WSL 側から起動する場合は `cd /mnt/c/github/aimetaviewer/tests/e2e/stealth-on-demand/images && python3 -m http.server 8765`。
+   macOS / Linux / WSL 側から起動する場合:
+
+   ```bash
+   cd tests/e2e/stealth-on-demand/images
+   python3 -m http.server 8765
+   ```
 
 2. Chrome で `chrome://extensions` → デベロッパーモード ON → 「パッケージ化されていない拡張機能を読み込む」で
    リポジトリの `extension/` を指定。
@@ -57,7 +62,7 @@
 
 補足:
 
-- #4 は ComfyUI の P0 解決結果も同時に確認する。期待値は
+- #4 は ComfyUI の発端解決結果も同時に確認する。期待値は
   positive = `masterpiece, best quality, 1girl, solo, soft lighting`（JPS 連結 + populated_text 優先）、
   negative = `bad quality, worst quality`、LoRA = `style.safetensors (0.7)`。
 - #1 / #8 は「通常メタデータがあるため通常スキャンでは LSB を見ていない」画像。
@@ -149,20 +154,9 @@
 - 動画・PNG 以外の形式ではセクション自体を出さない。
 - 通常スキャンで既に Stealth を検出済みの画像ではボタンを出さない。
 
-## 6. 自動化の状況
+## 6. 自動テスト
 
-- ユニット/統合: `node --test tests/metadata/*.test.cjs` → **750 pass / 0 fail**
-  （`stealth_on_demand.test.cjs` 5 件、`stealth_modal.test.cjs` 10 件、ComfyUI P0 19 件を含む）。
-
-> 追記（2026-12-12）: 現在のスイートは **806 pass / 0 fail**（ComfyUI プロンプト抽出規則の追加分を含む）。過去の記録は当時の値のまま残す。
-> 追記（2026-12-13）: 現在のスイートは **826 pass / 0 fail**。過去の記録は当時の値のまま残す。
-
-- ブラウザ E2E の自動化: **未実施**。WSL2 から Windows Chrome の CDP ポートへ到達できないため
-  （`docs/stealth-on-demand.md` §7 と同じ制約）。到達できない場合の代替は 2 つ:
-  1. Windows 側の Node から `--remote-debugging-port=9222` の Chrome に接続して自動化する。
-  2. 本チェックリストを手動で実施する（推奨）。
-
-  最後に試行した日時と結果はリポジトリの当該セッション報告に記録する。
+ユニット/統合テストは `node --test tests/metadata/*.test.cjs` で実行する。ブラウザ E2E の自動化は未実施のため、本チェックリストを手動で実施する。
 
 ## 7. 付録: 画像セットの再生成
 
