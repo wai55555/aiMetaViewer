@@ -143,7 +143,7 @@ test('conditioning inputs combined from separate output slots are both retained'
             [6, 5, 0, 6, 0, 'IMAGE'],
         ],
     } });
-    // ConditioningCombine は入力順に区切りなしで連結する（D-A2）。
+    // ConditioningCombine は入力順に区切りなしで連結する。
     assert.deepEqual(result.positive.map(entry => entry.text), ['brightblurry']);
 });
 

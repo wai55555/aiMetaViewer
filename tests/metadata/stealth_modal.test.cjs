@@ -345,7 +345,7 @@ test('a failed PNG header probe is reported and can be retried', async () => {
 test('the modal wires the result to the top and the trigger into the footer row', () => {
     // Placement is decided inside createModal (a 700-line DOM builder that this
     // file does not assemble), so pin the two call sites. The visual order is
-    // checked in docs/stealth-on-demand-e2e.md step 1.3.
+    // checked by the manual browser checklist.
     assert.match(
         uiSource,
         /stealthBlock = createStealthSection\(imageUrl, metadata\);[\s\S]{0,200}content\.appendChild\(stealthBlock\.section\)/,

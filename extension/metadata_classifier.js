@@ -10,7 +10,7 @@
  * carried a generation record. This module is the single place that answers
  * that question, and every caller asks it here.
  *
- * The four classes (spec §1 原則2):
+ * The four classes:
  *
  *   generation   a generation record (prompt, sampler settings, platform record)
  *   workflow     a structured graph (ComfyUI API prompt / UI workflow, ...)
@@ -26,7 +26,7 @@
  * - Linear in the number of entries, and no JSON.parse: each value is inspected
  *   by shape only (first non-space character, line markers). Most images and
  *   videos carry no metadata at all, and the gate must not add real work to
- *   that path (spec §1 原則4).
+ *   that path.
  * - Never drops anything: classification is a view over the extracted entries,
  *   the extraction layer keeps its keys.
  */
@@ -90,7 +90,7 @@
         'guidance', 'denoise', 'denoisingstrength', 'lora', 'loras', 'lorahashes',
         'vae', 'vaename', 'clipskip', 'strength', 'adetailer',
         // `model` / `model_name` は入れない。カメラ EXIF の Model と区別できず、
-        // 帰属（モデル名）単独は生成記録ではない（追補4）。
+        // 帰属（モデル名）単独は生成記録ではない。
     ]);
 
     // Provenance: encoder / muxer / converter / container structure / tooling.
@@ -106,7 +106,7 @@
         'streams', 'moov', 'mdat', 'uuid', 'keys', 'ilst', 'mdta', 'ilstdata',
     ]);
 
-    /** Keys whose values are date/time stamps (REQ-G4). */
+    /** Keys whose values are date/time stamps. */
     const DATE_KEY_EXACT = new Set([
         'date', 'time', 'timestamp', 'datetime', 'created', 'modified',
         'creation', 'modification', 'lastmodified', 'lastwrite', 'lastwritetime',
@@ -125,10 +125,10 @@
         '(?:Z|[+-]\\d{2}:?\\d{2})?$',                              // optional zone
     ].join(''), 'i');
 
-    /** `Signature: ...` / `Hash: ...` and friends (REQ-G7). */
+    /** `Signature: ...` / `Hash: ...` and friends. */
     const AUTHENTICITY_LABEL = /^(?:signature|hash|checksum|md5|sha-?1|sha-?256|certificate|cert|pgp|gpg|signed)\s*[:=]/i;
 
-    /** A long run without a single space, e.g. an embedded Base64 image (REQ-G7). */
+    /** A long run without a single space, e.g. an embedded Base64 image. */
     const OPAQUE_CHARSET = /^[A-Za-z0-9+/=_\-.~]+$/;
     const OPAQUE_MIN_LENGTH = 96;
 
@@ -137,7 +137,7 @@
     const MIDJOURNEY_TEXT = /Job ID:|\s--(?:ar|v|seed|stylize|chaos|quality|no|sref|cref|profile|style|weird|tile)\b/i;
 
     // JSON の生成記録形。強い固有キーは単独で昇格させる。弱いキー（seed／steps／
-    // 汎用 prompt 等）は単独では昇格させず、2 つ以上の一致を要求する（D3）。
+    // 汎用 prompt 等）は単独では昇格させず、2 つ以上の一致を要求する。
     // 例: `{"prompt":"a cat"}` だけの散文はキャプションであって記録ではない。
     const STRONG_JSON_SPELLINGS = [
         'class_type', 'widgets_values', 'nodes', 'links',
@@ -181,7 +181,7 @@
     const WEAK_JSON_TEXT = WEAK_JSON_SPELLINGS.map(spelling => new RegExp(`"${escapeRegExp(spelling)}"\\s*:`));
 
     /**
-     * JSON の生成記録形か（D3）。
+     * JSON の生成記録形か。
      * 強い固有キーは単独で昇格、弱いキーは 2 つ以上の一致を要求する。
      * パース済みの値も同じ規則で見る（形だけで無条件に生成扱いにしない）。
      * @param {*} value - 文字列（JSON テキスト）またはオブジェクト
@@ -210,7 +210,7 @@
     }
 
     /**
-     * 日時キーか（REQ-G4）。
+     * 日時キーか。
      * @param {*} key
      * @returns {boolean}
      */
@@ -223,7 +223,7 @@
     }
 
     /**
-     * 値が日時形式か（REQ-G4）。
+     * 値が日時形式か。
      * @param {*} value
      * @returns {boolean}
      */
@@ -233,7 +233,7 @@
     }
 
     /**
-     * 空白なしの長大な不透明トークンか（REQ-G7）。
+     * 空白なしの長大な不透明トークンか。
      * Base64 の埋め込み画像や署名ブロックが該当する。
      * @param {*} value
      * @returns {boolean}
@@ -246,7 +246,7 @@
     }
 
     /**
-     * 真正性主張のラベル付きか（REQ-G7）。
+     * 真正性主張のラベル付きか。
      * @param {*} value
      * @returns {string} - 見つかったラベル。無ければ空文字
      */
@@ -342,7 +342,7 @@
     }
 
     /**
-     * 散文が生成記録の様式に一致するか（REQ-G5 / D3）。
+     * 散文が生成記録の様式に一致するか。
      * 言語や文面のブラックリストは作らない。既知の生成様式に当たるかだけを見る。
      * @param {*} value
      * @returns {boolean}
@@ -359,7 +359,7 @@
     }
 
     /**
-     * Software の値を解釈する（REQ-G3）。
+     * Software の値を解釈する。
      * 名前を持つ値だけを来歴として能動化する。UUID や版番号のみの値は不活性。
      * @param {*} value
      * @returns {{active:boolean, toolName:string, reason:string}}
@@ -410,7 +410,7 @@
             ...(extra || {}),
         });
 
-        // REQ-G2: the `Video Tag:` bucket holds whatever the video parser could
+        // the `Video Tag:` bucket holds whatever the video parser could
         // not interpret. It never establishes a display, whatever the key says.
         if (/^video\s*tag\s*:/i.test(rawKey)) {
             return entry(CATEGORY.PROVENANCE, 'uninterpreted-video-tag');
@@ -423,7 +423,7 @@
         }
 
         // 生成元の帰属（`generator`／`Generator`）は来歴。単独では生成記録ではなく、
-        // 実際のシグナルは prompt／workflow 側が持つ（D3）。
+        // 実際のシグナルは prompt／workflow 側が持つ。
         if (normalized === 'generator') return entry(CATEGORY.PROVENANCE, 'generator-attribution');
 
         // Stealth payloads are generation records only when the payload itself is
@@ -442,7 +442,7 @@
             return entry(CATEGORY.PROVENANCE, 'stealth-payload-uninterpreted');
         }
 
-        // REQ-G3: Software is provenance, never a generation signal.
+        // Software is provenance, never a generation signal.
         if (normalized === 'software') {
             const software = classifySoftware(value);
             return entry(CATEGORY.PROVENANCE, software.reason, {
@@ -451,14 +451,14 @@
             });
         }
 
-        // REQ-G4: dates are provenance, and are not "metadata" for Stealth.
+        // dates are provenance, and are not "metadata" for Stealth.
         if (isDateKey(rawKey) && (isDateValue(value) || typeof value === 'number')) {
             return entry(CATEGORY.PROVENANCE, 'date');
         }
 
         if (GRAPH_CARRIER_KEYS.has(normalized)) {
             if (normalized === 'parameters') {
-                // REQ-C1: a graph embedded in `parameters` is a workflow, not prose.
+                // a graph embedded in `parameters` is a workflow, not prose.
                 if (!looksStructured(value)) return entry(CATEGORY.GENERATION, 'parameters');
                 // サンプラーとパラメータが揃ったグラフは生成記録として扱う
                 // （プロンプト本文を持たない条件付けでも表示の根拠になる）。
@@ -480,14 +480,14 @@
             return entry(CATEGORY.GENERATION, 'platform-record');
         }
 
-        // REQ-G7: 真正性主張・読み解けない不透明レコードは来歴。
+        // 真正性主張・読み解けない不透明レコードは来歴。
         // 担体キー（prompt／uc／記録）の**後**で見る。順序を逆にすると、本物の
         // プロンプトが空白なしの長い1トークンや `Hash:` 始まりのときに落ちる。
         const label = authenticityLabel(value);
         if (label) return entry(CATEGORY.PROVENANCE, `signature:${label}`);
         if (isOpaqueToken(value)) return entry(CATEGORY.PROVENANCE, 'opaque-token');
 
-        // REQ-G5: prose is promoted only by its content.
+        // prose is promoted only by its content.
         if (PROSE_KEYS.has(normalized)) {
             return hasGenerationText(value)
                 ? entry(CATEGORY.GENERATION, 'generation-text')
@@ -506,8 +506,8 @@
             return entry(CATEGORY.PROVENANCE, 'provenance-key');
         }
 
-        // REQ-G7 / 原則3: anything the tables do not know is kept, but it is
-        // never a reason to show a badge. (U-1: a key name alone is not a signal.)
+        // anything the tables do not know is kept, but it is
+        // never a reason to show a badge. (a key name alone is not a signal.)
         return entry(CATEGORY.PROVENANCE, 'unclassified');
     }
 
@@ -560,11 +560,11 @@
             hasGeneration,
             hasWorkflow,
             hasDisplaySignal: hasGeneration || hasWorkflow,
-            // U-5 (Stealth suppression) works on the carrier keys themselves:
+            // (Stealth suppression) works on the carrier keys themselves:
             // an A1111 `parameters` block suppresses the pixel scan even when it
             // is only `Version: ComfyUI`, and a `Description`/`Comment` counts
             // because the decided rule lists it. Dates, Software, encoder tags
-            // and container structure do not (REQ-G4).
+            // and container structure do not.
             // 空の値は担体ではない（`{parameters: ''}` で画素走査を止めない）。
             hasGenerationCarrier: entries.some(entry => entry.reason !== 'empty' && isStealthCarrierKey(entry.key)),
             toolNames,
@@ -572,7 +572,7 @@
     }
 
     /**
-     * Stealth 抑制の対象キーか（U-5 の列挙）。
+     * Stealth 抑制の対象キーか（列挙）。
      * @param {string} key
      * @returns {boolean}
      */
@@ -588,7 +588,7 @@
 
     /**
      * 表示（バッジ／一覧／モーダル）を成立させるシグナルがあるか。
-     * 原則1: 生成シグナルか workflow シグナルのどちらかがある場合に限る。
+     * 生成シグナルか workflow シグナルのどちらかがある場合に限る。
      * @param {Object|null} metadata
      * @returns {boolean}
      */
@@ -600,7 +600,7 @@
     }
 
     /**
-     * Stealth を抑制してよいか（U-5 / REQ-G6）。
+     * Stealth を抑制してよいか。
      * @param {Object|null} metadata
      * @returns {boolean}
      */

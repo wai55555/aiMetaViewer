@@ -1,11 +1,9 @@
 /*
- * 残件（PR 本文の「既知の制限」に挙げた項目）の回帰テスト。
+ * 分類と UI 表示の回帰テスト。
  *
- * バッチ1（純ロジック）: R1 分類器の判定順序 / R2 帰属の誤り / R4 REQ-C3 の留保 /
- * R5 WebM 同名判定 / R6・R7 S1 の到達可能性。
- * バッチ2（共有ファイル）: R3 帰属の限定接続 / R11 解析中バッジのタイマー /
- * R12 listing prime の整理 / R13 revealResult の範囲 / R14 直接表示の親要素 /
- * R16 分類器不在の診断。
+ * 判定順序 / 帰属の誤り / 留保 / WebM 同名判定 / 到達可能性。
+ * 帰属の限定接続 / 解析中バッジのタイマー / listing prime の整理 /
+ * revealResult の範囲 / 直接表示の親要素 / 分類器不在の診断。
  */
 'use strict';
 
@@ -33,10 +31,10 @@ function loadUiApi() {
 }
 
 // ---------------------------------------------------------------------------
-// R1: 分類器の判定順序（担体キーが真正性・不透明トークンより先）
+// 分類器の判定順序（担体キーが真正性・不透明トークンより先）
 // ---------------------------------------------------------------------------
 
-test('R1: a long whitespace-free prompt is still a prompt', () => {
+test('a long whitespace-free prompt is still a prompt', () => {
     const token = 'A'.repeat(140);
     const promptEntry = classifier.classifyMetadata({ prompt: token }).entries[0];
     assert.equal(promptEntry.category, classifier.CATEGORY.GENERATION);
@@ -46,14 +44,14 @@ test('R1: a long whitespace-free prompt is still a prompt', () => {
     assert.equal(ucEntry.category, classifier.CATEGORY.GENERATION);
 });
 
-test('R1: a prompt carrier that starts with an authenticity label stays a prompt', () => {
+test('a prompt carrier that starts with an authenticity label stays a prompt', () => {
     const metadata = { prompt: 'Hash: 9f2c1a\nNegative prompt: blurry\nSteps: 20' };
     assert.equal(classifier.hasDisplaySignal(metadata), true);
     assert.equal(classifier.classifyMetadata(metadata).entries[0].reason, 'prompt-carrier');
 });
 
-test('R1: prose and unknown keys still fall to provenance when they look like a signature', () => {
-    // REQ-G7 は散文・未知キーに対して維持する。
+test('prose and unknown keys still fall to provenance when they look like a signature', () => {
+    // 散文・未知キーに対して維持する。
     for (const value of ['Signature: MEUCIQD', 'Hash: 9f2c1a', 'A'.repeat(140)]) {
         const prose = classifier.classifyMetadata({ Description: value }).entries[0];
         assert.equal(prose.category, classifier.CATEGORY.PROVENANCE, value);
@@ -62,10 +60,10 @@ test('R1: prose and unknown keys still fall to provenance when they look like a 
 });
 
 // ---------------------------------------------------------------------------
-// R2: `"comfyui":` を含む担体を SwarmUI と誤帰属しない
+// `"comfyui":` を含む担体を SwarmUI と誤帰属しない
 // ---------------------------------------------------------------------------
 
-test('R2: a carrier with a comfyui key is not attributed to SwarmUI', () => {
+test('a carrier with a comfyui key is not attributed to SwarmUI', () => {
     const ui = loadUiApi();
     const carrier = JSON.stringify({ comfyui: { version: '0.3' }, prompt: 'a fox' });
     assert.notEqual(ui.detectGenerator({ Description: carrier }), 'SwarmUI');
@@ -75,10 +73,10 @@ test('R2: a carrier with a comfyui key is not attributed to SwarmUI', () => {
 });
 
 // ---------------------------------------------------------------------------
-// R4: REQ-C3 の留保（トップレベル記録キー / 記録内のグラフ形の値）
+// 留保（トップレベル記録キー / 記録内のグラフ形の値）
 // ---------------------------------------------------------------------------
 
-test('R4: top-level invokeai_metadata and sui_image_params are records', () => {
+test('top-level invokeai_metadata and sui_image_params are records', () => {
     const invoke = ComfyUIParser.parsePlatformRecord({ prompt: 'invoke prompt', steps: 28, seed: 3 });
     assert.ok(invoke);
     const fromKey = ComfyUIParser.summarize({
@@ -94,7 +92,7 @@ test('R4: top-level invokeai_metadata and sui_image_params are records', () => {
     assert.deepEqual(swarm.positive.map(entry => entry.text), ['swarm prompt']);
 });
 
-test('R4: one graph-shaped value inside a record does not discard the record', () => {
+test('one graph-shaped value inside a record does not discard the record', () => {
     const record = ComfyUIParser.parsePlatformRecord({
         prompt: 'top level prompt',
         negativePrompt: 'top level negative',
@@ -104,7 +102,7 @@ test('R4: one graph-shaped value inside a record does not discard the record', (
     assert.equal(record.positive, 'top level prompt');
 });
 
-test('R4: an API prompt (all top-level values are nodes) is still a graph, not a record', () => {
+test('an API prompt (all top-level values are nodes) is still a graph, not a record', () => {
     assert.equal(ComfyUIParser.parsePlatformRecord({
         '1': { class_type: 'CLIPTextEncode', inputs: { text: 'x' } },
         '2': { class_type: 'KSampler', inputs: {} },
@@ -112,10 +110,10 @@ test('R4: an API prompt (all top-level values are nodes) is still a graph, not a
 });
 
 // ---------------------------------------------------------------------------
-// R5: WebM の同名判定は大文字小文字を区別しない
+// WebM の同名判定は大文字小文字を区別しない
 // ---------------------------------------------------------------------------
 
-test('R5: PROMPT and prompt are deduplicated', () => {
+test('PROMPT and prompt are deduplicated', () => {
     const metadata = extractWebmVideoMetadata(webmFile([
         ['PROMPT', 'a fox under snow'],
         ['prompt', 'a second prompt line with words'],
@@ -133,10 +131,10 @@ test('R5: PROMPT and prompt are deduplicated', () => {
 });
 
 // ---------------------------------------------------------------------------
-// R6 / R7: S1 の到達可能性
+// 到達可能性
 // ---------------------------------------------------------------------------
 
-test('R6: a text encoder linked into a dead branch is still reported as Unconnected', () => {
+test('a text encoder linked into a dead branch is still reported as Unconnected', () => {
     const graph = {
         '1': { class_type: 'CLIPTextEncode', inputs: { text: 'wired prompt' } },
         '2': { class_type: 'KSampler', inputs: { positive: ['1', 0], seed: 1, steps: 20 } },
@@ -150,7 +148,7 @@ test('R6: a text encoder linked into a dead branch is still reported as Unconnec
     assert.deepEqual(summary.unconnected.map(entry => entry.text), ['dead branch prompt']);
 });
 
-test('R7: without an output node only verified text carriers are scanned', () => {
+test('without an output node only verified text carriers are scanned', () => {
     // 出力（Save/Preview/Sampler）が無いグラフ。以前は全ノードを到達扱いにしていた。
     const graph = {
         '1': { class_type: 'SomeProcessorNode', inputs: { text: 'generic text that is not a carrier' } },
@@ -160,7 +158,7 @@ test('R7: without an output node only verified text carriers are scanned', () =>
     assert.deepEqual(summary.unconnected.map(entry => entry.text), ['real prompt node']);
 });
 
-test('R7: generic text guessing stays limited to nodes upstream of an output', () => {
+test('generic text guessing stays limited to nodes upstream of an output', () => {
     // 出力の下流に付いた未知ノードの text は拾わない（上流のみ）。
     const graph = {
         '1': { class_type: 'CLIPTextEncode', inputs: { text: 'real prompt' } },
@@ -173,10 +171,10 @@ test('R7: generic text guessing stays limited to nodes upstream of an output', (
 });
 
 // ---------------------------------------------------------------------------
-// バッチ2: R3 / R11 / R12 / R13 / R14 / R16
+// 分類と UI 表示の回帰
 // ---------------------------------------------------------------------------
 
-test('R3: Software names attribution only when there is no generator evidence', () => {
+test('Software names attribution only when there is no generator evidence', () => {
     const ui = loadUiApi();
     assert.equal(typeof ui.attributionLabel, 'function');
     // 生成元の根拠があれば従来どおり。
@@ -188,7 +186,7 @@ test('R3: Software names attribution only when there is no generator evidence', 
     assert.equal(ui.attributionLabel({}), '');
 });
 
-test('R11: an old pending timer cannot clear a newer badge', () => {
+test('an old pending timer cannot clear a newer badge', () => {
     // 保留表示の見張りは、状態を引き取った時点で止める。後から始まった解析の
     // バッジを、古いタイマーが消さないための仕組み。
     const keeperStart = contentSource.indexOf('function takePendingAnalyzingBadge(img)');
@@ -203,7 +201,7 @@ test('R11: an old pending timer cannot clear a newer badge', () => {
     assert.match(clear, /removeAnalyzingBadge\(state\.badge\)/);
 });
 
-test('R12: the listing prime asks the keyset endpoint only', () => {
+test('the listing prime asks the keyset endpoint only', () => {
     // ページ引数のフォールバック（200 で空配列を返すことがある）は残さない。
     const prime = adaptersSource.slice(
         adaptersSource.indexOf('function mediaBoardPrimeListing()'),
@@ -214,7 +212,7 @@ test('R12: the listing prime asks the keyset endpoint only', () => {
     assert.match(prime, /\/keyset\?\$\{keyset\.toString\(\)\}/);
 });
 
-test('R13: revealResult stops at the modal boundary', () => {
+test('revealResult stops at the modal boundary', () => {
     const start = uiSource.indexOf('const revealResult = () => {');
     const end = uiSource.indexOf('const revealAtTop = () => {', start);
     const block = uiSource.slice(start, end);
@@ -222,14 +220,14 @@ test('R13: revealResult stops at the modal boundary', () => {
     assert.equal(/node !== document\.body && node !== document\.documentElement/.test(block), false);
 });
 
-test('R14: the direct-image badge no longer rewrites the parent position', () => {
+test('the direct-image badge no longer rewrites the parent position', () => {
     const start = badgeSource.indexOf('function attachBadgeToDirectImage');
     const block = badgeSource.slice(start, start + 1200);
     assert.equal(block.includes("parent.style.position = 'relative'"), false);
     assert.match(block, /badge\.style\.position = 'fixed';/);
 });
 
-test('R16: a missing classifier is reported once by the service worker', () => {
+test('a missing classifier is reported once by the service worker', () => {
     assert.match(backgroundSource, /classifier-missing/);
 });
 

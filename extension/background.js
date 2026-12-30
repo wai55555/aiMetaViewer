@@ -286,7 +286,7 @@ try {
 }
 
 // 分類器が読めなかった場合、表示ゲートは旧述語（キーの有無）へ退避する。
-// 静かに劣化させず、診断ログに 1 回だけ残す（R16）。
+// 静かに劣化させず、診断ログに 1 回だけ残す。
 if (typeof MetadataClassifier === 'undefined') {
     debugLog('[AI Meta Viewer] classifier-missing: metadata_classifier.js was not loaded; the display gate falls back to key presence.');
 }
@@ -1778,7 +1778,7 @@ class PersistentLRUCache {
             } catch (e) {
                 debugLog('Cache index save error', e);
             }
-        }, 500); // R1-c: デバウンス短縮（2000ms→500ms）でonSuspend前に保存される確率を向上
+        }, 500); // デバウンス短縮（2000ms→500ms）でonSuspend前に保存される確率を向上
     }
 
     async get(url) {
@@ -2745,7 +2745,7 @@ const PNG_STREAM_PROBE_TAP_BYTES = 1024 * 1024;
 
 /**
  * stream の先頭 bytes を上限付きで控えるラッパー。
- * 署名プローブ（追補5 A'）は、既に流れている先頭 bytes だけで判定する。
+ * 署名プローブは、既に流れている先頭 bytes だけで判定する。
  * 追加の取得は行わず、上限を超えた分は捨てる。
  * @param {Object} stream
  * @param {number} limit
@@ -3625,7 +3625,7 @@ function hasMetadataPayload(metadata) {
 
 /**
  * 抽出結果に表示の根拠（生成シグナル／workflow シグナル）があるか。
- * 分類は metadata_classifier.js が唯一の正（原則2）。分類器が読めていない
+ * 分類は metadata_classifier.js が唯一の正。分類器が読めていない
  * 場合だけ従来の「キーが1つでもあれば有る」へ退避する。
  * @param {Object|null} metadata
  * @returns {boolean}
@@ -3639,7 +3639,7 @@ function hasDisplayableMetadata(metadata) {
 }
 
 /**
- * 表示ゲート（原則1 / REQ-G1〜G7）。
+ * 表示ゲート。
  * 来歴・日時・署名・Software だけの結果は「メタデータなし」と同じ契約へ
  * 落とす。抽出そのものは変えない: キャッシュには生のメタデータが残るので、
  * 取得済みのデータを捨てずに表示だけを止める。
@@ -3681,7 +3681,7 @@ function applyMetadataDisplayGate(result) {
     // 途中までしか読めていない結果は、表示可否ではなく取得継続の話。
     if (metadata.metadataPartial === true || result.metadataPartial === true) return result;
     if (hasDisplayableMetadata(metadata)) return result;
-    // 追補5 A': 画素 LSB の署名だけを確認できた PNG は、生成記録ではないが
+    // 画素 LSB の署名だけを確認できた PNG は、生成記録ではないが
     // stealth 全文抽出への導線として表示を成立させる。来歴は Other に残す。
     if (result.stealthCandidate === true) return result;
 
@@ -4071,7 +4071,7 @@ chrome.runtime.onInstalled.addListener(async (details) => {
 /**
  * Content Scriptからのメッセージを処理
  */
-// --- 遅延注入（Phase 1） ---
+// --- 遅延注入 ---
 // module の値はこの固定対応表のキーとしてのみ解釈する。
 // リクエスト内のファイル名・パスは一切使用しない。
 const LAZY_MODULE_FILES = Object.freeze({
@@ -7161,7 +7161,7 @@ async function handleFetchImageMetadata(imageUrl) {
                     animatedWebp: false,
                 });
             }
-            // 追補5 A': 通常抽出で生成／workflow シグナルが得られなかった PNG に
+            // 通常抽出で生成／workflow シグナルが得られなかった PNG に
             // 限り、既に取得済みのヘッドバイトだけで stealth 署名を確認する。
             // 追加の取得はせず、判定できなければ何もしない。
             const probeBytes = buffer || scanResult.streamHead || null;
@@ -7233,7 +7233,7 @@ async function handleFetchImageMetadata(imageUrl) {
                 if (analysisSignal?.aborted) throw createAnalysisAbortError();
                 // 署名プローブが一致した場合は、通常メタデータは無いが画素 LSB に
                 // stealth がある。バッジを出してモーダル経由の全文抽出へ繋ぐ
-                // （追補5 A'）。負キャッシュは書かない（バッジの再現性のため）。
+                // 負キャッシュは書かない（バッジの再現性のため）。
                 if (stealthCandidate) {
                     // 候補は「なし確定」ではない。キャッシュにも候補として残し、
                     // 2 回目以降の表示でバッジが消えないようにする。

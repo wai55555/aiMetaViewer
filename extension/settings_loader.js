@@ -11,7 +11,7 @@ window.DEFAULT_SETTINGS = {
     showAnalyzingBadge: true,
     analyzeEverywhere: false,
     excludedSites: [],
-    // ベンダー抑制の既定は持たない（REQ-2.1）。生成記録を持つ画像を
+    // ベンダー抑制の既定は持たない。生成記録を持つ画像を
     // 書き出したソフトで落とさないため、リストはユーザーが明示的に
     // 追加したときだけ効く。
     ignoredMetadataKeys: [],

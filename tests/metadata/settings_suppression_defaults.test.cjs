@@ -1,5 +1,5 @@
 /*
- * Suppression defaults (spec REQ-2.1).
+ * Suppression defaults.
  *
  * The extension ships without a vendor suppression list: a PNG re-saved by
  * Paint.NET (or any other editor) still carries its generation record and must

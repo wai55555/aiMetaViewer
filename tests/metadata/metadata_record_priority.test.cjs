@@ -1,9 +1,9 @@
 /*
- * Carrier-shape interpretation and record priority (spec 文書1 §3〜§5).
+ * Carrier-shape interpretation and record priority.
  *
- * REQ-C1 parameters に埋め込まれたグラフ / REQ-C2 生成記録の優先とペア同一性 /
- * REQ-C3 プラットフォーム記録の形統一 / REQ-L1 経路はラベルでなく解釈可能性 /
- * REQ-L2 番兵値 / REQ-S1 Unconnected の誤分類。
+ * parameters に埋め込まれたグラフ / 生成記録の優先とペア同一性 /
+ * プラットフォーム記録の形統一 / 経路はラベルでなく解釈可能性 /
+ * 番兵値 / Unconnected の誤分類。
  *
  * 実サンプル（ケース3/5/6/7/9）の構成をそのままフィクスチャにしている。
  */
@@ -57,10 +57,10 @@ function generationGraph({ positive = 'a fox under snow', negative = 'blurry', s
 }
 
 // ---------------------------------------------------------------------------
-// REQ-C1: parameters に埋め込まれたグラフ
+// parameters に埋め込まれたグラフ
 // ---------------------------------------------------------------------------
 
-test('REQ-C1: a ComfyUI graph embedded in parameters is interpreted, not dumped', () => {
+test('a ComfyUI graph embedded in parameters is interpreted, not dumped', () => {
     // ケース3/5/7: 外側の Software が UUID でも影響させない。
     const metadata = {
         Software: '3f2a0b1c-1111-2222-3333-444455556666',
@@ -82,10 +82,10 @@ test('REQ-C1: a ComfyUI graph embedded in parameters is interpreted, not dumped'
 });
 
 // ---------------------------------------------------------------------------
-// REQ-C2: 生成記録の優先とペアの同一性
+// 生成記録の優先とペアの同一性
 // ---------------------------------------------------------------------------
 
-test('REQ-C2: sampler-connected graph wins over the platform record (case 5)', () => {
+test('sampler-connected graph wins over the platform record (case 5)', () => {
     // ケース5: グラフの seed とプラットフォーム記録の seed が 1 ずれる。
     const graph = generationGraph({ positive: 'graph positive', negative: 'graph negative', seed: 1126793481 });
     const record = {
@@ -110,7 +110,7 @@ test('REQ-C2: sampler-connected graph wins over the platform record (case 5)', (
     assert.equal(summary.grid.find(row => row.key === 'Steps').value, '20');
 });
 
-test('REQ-C2: the platform record keeps the pair together when it is authoritative', () => {
+test('the platform record keeps the pair together when it is authoritative', () => {
     const record = {
         prompt: 'record positive',
         negativePrompt: 'record negative',
@@ -134,7 +134,7 @@ test('REQ-C2: the platform record keeps the pair together when it is authoritati
     assert.equal(sectionById(sections, 'comfySummaryPositive').children[0].text, 'record positive');
 });
 
-test('REQ-C2: the graph stays available as a raw workflow section', () => {
+test('the graph stays available as a raw workflow section', () => {
     // ケース7: グラフがアップスケール鎖だけで生成記録は記録側にしかない。
     const upscaleOnlyGraph = {
         '1': { class_type: 'LoadImage', inputs: { image: 'input.png' } },
@@ -153,7 +153,7 @@ test('REQ-C2: the graph stays available as a raw workflow section', () => {
     assert.match(sectionById(sections, 'rawApiPrompt').text, /UpscaleModelLoader/);
 });
 
-test('REQ-C2: a graph without a sampler does not pretend to own the prompts', () => {
+test('a graph without a sampler does not pretend to own the prompts', () => {
     const postProcess = {
         '1': { class_type: 'LoadImage', inputs: { image: 'x.png' } },
         '2': { class_type: 'VHS_VideoCombine', inputs: { images: ['1', 0], frame_rate: 12 } },
@@ -164,10 +164,10 @@ test('REQ-C2: a graph without a sampler does not pretend to own the prompts', ()
 });
 
 // ---------------------------------------------------------------------------
-// REQ-C3: プラットフォーム記録の解釈器を形で統一する
+// プラットフォーム記録の解釈器を形で統一する
 // ---------------------------------------------------------------------------
 
-test('REQ-C3: extraMetadata and generation_data are interpreted by shape, not by name', () => {
+test('extraMetadata and generation_data are interpreted by shape, not by name', () => {
     const record = {
         prompt: 'same positive',
         negativePrompt: 'same negative',
@@ -201,7 +201,7 @@ test('REQ-C3: extraMetadata and generation_data are interpreted by shape, not by
     assert.deepEqual(fromGenerationData.models.map(entry => entry.text), ['juggernaut_xl.safetensors', 'sdxl_vae.safetensors']);
 });
 
-test('REQ-C3: the same field aliases are read from a JSON string record', () => {
+test('the same field aliases are read from a JSON string record', () => {
     const record = parsePlatformRecord('{"prompt":"p","negativePrompt":"n","sampler":"euler","cfg_scale":4.5}');
     assert.equal(record.positive, 'p');
     assert.equal(record.negative, 'n');
@@ -216,10 +216,10 @@ test('REQ-C3: the same field aliases are read from a JSON string record', () => 
 });
 
 // ---------------------------------------------------------------------------
-// REQ-L1: 経路はラベルでなく解釈可能性で決める
+// 経路はラベルでなく解釈可能性で決める
 // ---------------------------------------------------------------------------
 
-test('REQ-L1: case 9 (graph in prompt + generation_data) is not shown as a JSON dump', () => {
+test('case 9 (graph in prompt + generation_data) is not shown as a JSON dump', () => {
     const graph = generationGraph({ positive: 'graph prompt', negative: 'graph negative' });
     const metadata = {
         generation_data: { prompt: 'record prompt', negativePrompt: 'record negative', steps: 30, sampler: 'euler_a' },
@@ -242,14 +242,14 @@ test('REQ-L1: case 9 (graph in prompt + generation_data) is not shown as a JSON 
     }
 });
 
-test('REQ-L1: generation_data alone becomes the authoritative record with its origin', () => {
+test('generation_data alone becomes the authoritative record with its origin', () => {
     const metadata = { generation_data: { prompt: 'only record prompt', steps: 12 } };
     const sections = buildSections(metadata);
     assert.ok(sectionById(sections, 'comfyRecordOrigin'));
     assert.equal(sectionById(sections, 'comfySummaryPositive').children[0].text, 'only record prompt');
 });
 
-test('REQ-L1: a Tensor.art label does not hijack the route', () => {
+test('a Tensor.art label does not hijack the route', () => {
     const graph = generationGraph();
     graph['9'] = { class_type: 'ECHOCheckpointLoaderSimple', inputs: { ckpt_name: 'echo.safetensors' } };
     const metadata = {
@@ -262,17 +262,17 @@ test('REQ-L1: a Tensor.art label does not hijack the route', () => {
 });
 
 // ---------------------------------------------------------------------------
-// REQ-L2: 番兵値
+// 番兵値
 // ---------------------------------------------------------------------------
 
-test('REQ-L2: seed -1 is not displayed', () => {
+test('seed -1 is not displayed', () => {
     const summary = summarize({ prompt: JSON.stringify(generationGraph({ seed: -1 })) });
     assert.equal(summary.grid.some(row => row.key === 'Seed'), false);
     assert.equal(buildGrid({ prompt: JSON.stringify(generationGraph({ seed: -1 })) })
         .some(row => row.key === 'Seed'), false);
 });
 
-test('REQ-L2: seed -1 never overwrites another record value', () => {
+test('seed -1 never overwrites another record value', () => {
     const summary = summarize({
         prompt: JSON.stringify(generationGraph({ seed: -1 })),
         generation_data: { prompt: 'p', seed: 1234 },
@@ -286,10 +286,10 @@ test('REQ-L2: seed -1 never overwrites another record value', () => {
 });
 
 // ---------------------------------------------------------------------------
-// REQ-S1: Unconnected Prompt Nodes の誤分類
+// Unconnected Prompt Nodes の誤分類
 // ---------------------------------------------------------------------------
 
-test('REQ-S1: a post-processing graph shows raw sections and no Unconnected section', () => {
+test('a post-processing graph shows raw sections and no Unconnected section', () => {
     // ケース6: VHS_VideoCombine を出力にする後処理グラフ。数式ノードの値が
     // プロンプトのように表示されていた。
     const postProcess = {
@@ -308,7 +308,7 @@ test('REQ-S1: a post-processing graph shows raw sections and no Unconnected sect
     assert.equal(body.includes('a * b'), false);
 });
 
-test('REQ-S1: dimension math nodes in a generation graph never become prompts', () => {
+test('dimension math nodes in a generation graph never become prompts', () => {
     const graph = generationGraph({ positive: 'real prompt' });
     graph['5'] = { class_type: 'PrimitiveInt', inputs: { value: 2048 } };
     graph['6'] = { class_type: 'MathExpression', inputs: { expression: 'width * 2', value: 4096 } };
@@ -320,7 +320,7 @@ test('REQ-S1: dimension math nodes in a generation graph never become prompts', 
     assert.equal(body.includes('width * 2'), false);
 });
 
-test('REQ-S1: a disconnected text encoder is still reported as Unconnected', () => {
+test('a disconnected text encoder is still reported as Unconnected', () => {
     const graph = generationGraph({ positive: 'wired prompt' });
     graph['7'] = { class_type: 'CLIPTextEncode', inputs: { text: 'spare prompt box' } };
     const sections = buildSections({ prompt: graph });
@@ -330,7 +330,7 @@ test('REQ-S1: a disconnected text encoder is still reported as Unconnected', () 
     assert.equal(sectionById(sections, 'comfySummaryPositive').children[0].text, 'wired prompt');
 });
 
-test('REQ-S1: verified value nodes still resolve through the resolver table', () => {
+test('verified value nodes still resolve through the resolver table', () => {
     // `value` を汎用キーから外しても、検証済みの値ノードは接続経由で解決する。
     const graph = generationGraph({ positive: '' });
     graph['1'] = { class_type: 'PrimitiveString', inputs: { value: 'prompt via PrimitiveString' } };
@@ -340,7 +340,7 @@ test('REQ-S1: verified value nodes still resolve through the resolver table', ()
     assert.deepEqual(summary.positive.map(entry => entry.text), ['prompt via PrimitiveString']);
 });
 
-test('REQ-C2: the record fills a grid field the graph does not carry', () => {
+test('the record fills a grid field the graph does not carry', () => {
     // グラフは seed と steps を持つが cfg を持たない。記録の cfg で補完する。
     const summary = summarize({
         prompt: {
@@ -364,7 +364,7 @@ test('REQ-C2: the record fills a grid field the graph does not carry', () => {
     assert.equal(summary.primary, 'graph');
 });
 
-test('REQ-L2: sentinel detection covers the seed-family keys, not just seed', () => {
+test('sentinel detection covers the seed-family keys, not just seed', () => {
     assert.equal(ComfyUIParser.isSentinelValue('seed', '-1'), true);
     assert.equal(ComfyUIParser.isSentinelValue('Seed', '-1'), true, 'case does not matter');
     assert.equal(ComfyUIParser.isSentinelValue('noise_seed', -1), true);
@@ -377,7 +377,7 @@ test('REQ-L2: sentinel detection covers the seed-family keys, not just seed', ()
     assert.equal(ComfyUIParser.isSentinelValue('LoRA', '-1'), false);
 });
 
-test('REQ-S1: an image with both carriers shows exactly two raw sections', () => {
+test('an image with both carriers shows exactly two raw sections', () => {
     // API prompt と workflow を持つ後処理グラフ。生の表示は複製を作らず 2 つだけ。
     const postProcess = {
         '1': { class_type: 'LoadImage', inputs: { image: 'clip.png' } },

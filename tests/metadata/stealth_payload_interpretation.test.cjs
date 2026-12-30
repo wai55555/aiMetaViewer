@@ -112,7 +112,7 @@ function badgeLabel(metadata) {
     return badge.textContent;
 }
 
-/* ------------------------------------------------------ REQ-S1: 解釈 */
+/* ------------------------------------------------------ 解釈 */
 
 test('a fully decoded stealth payload is read like any other carrier', () => {
     const ui = loadUi();
@@ -155,7 +155,7 @@ test('partial and undecodable payloads are not treated as records', () => {
     }
 });
 
-/* -------------------------------------- REQ-S2: Level 2 のバッジ判定 */
+/* -------------------------------------- Level 2 のバッジ判定 */
 
 /** 来歴だけのテキストチャンク＋画素 LSB の Stealth（Alpha／gzip）。 */
 function stealthImage({ payload = A1111, state = 'full' } = {}) {
@@ -272,7 +272,7 @@ test('a ComfyUI graph carried only by stealth is not dumped twice', () => {
     assert.ok(rawOther && rawOther.text.includes('"parameters"'), 'an existing parameters value is kept');
 });
 
-/* ------------------- REQ-S4: チャンク集合（値が文字列だけの JSON）の展開 */
+/* ------------------- チャンク集合（値が文字列だけの JSON）の展開 */
 
 const STEALTH_CHUNK_SET = (values) => JSON.stringify(values);
 

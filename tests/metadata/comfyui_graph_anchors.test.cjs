@@ -38,7 +38,7 @@ function texts(entries) {
     return Array.from(entries || [], entry => entry.text);
 }
 
-/* ------------------------------------------------------------ REQ-R2-1 */
+/* ------------------------------------------------------------ */
 
 function anchorGraph(type, { seed = 777, steps = 22, cfg = 5.5 } = {}) {
     return {
@@ -103,7 +103,7 @@ test('a plain KSampler graph keeps its existing behaviour', () => {
     assert.equal(rows.CFG, '8');
 });
 
-/* ------------------------------------------------------------ REQ-R2-2 */
+/* ------------------------------------------------------------ */
 
 test('a sampler with parameters is a generation signal even without prompt text', () => {
     const generationGraph = {
@@ -129,7 +129,7 @@ test('a sampler with parameters is a generation signal even without prompt text'
     assert.equal(postClassified.hasDisplaySignal, true);
 });
 
-/* ------------------------------------------------------------ REQ-R2-3 */
+/* ------------------------------------------------------------ */
 
 test('a post-processing graph reports its facts instead of an empty summary', () => {
     const postProcess = {
@@ -165,7 +165,7 @@ test('a generation graph does not get post-processing facts', () => {
     assert.deepEqual(summary.facts, []);
 });
 
-/* ------------------------------------------------------------ REQ-R2-4 */
+/* ------------------------------------------------------------ */
 
 function danbooruGraph({ preview = '' } = {}) {
     return {
@@ -196,7 +196,7 @@ test('a recorded preview wins over the field texts', () => {
     assert.deepEqual(texts(result.positive), ['converted: 1girl, solo, cat ears']);
 });
 
-/* ------------------------------------------------------------ REQ-R2-5 */
+/* ------------------------------------------------------------ */
 
 test('a Director/Guide chain keeps its prompt attributed', () => {
     const graph = {
@@ -246,7 +246,7 @@ test('an unregistered relay on the guider chain is reported as unattributed', ()
     assert.ok(sections.some(section => section.id === 'comfySummaryUnattributed'));
 });
 
-/* ------------------------------------------------------------ REQ-R2-7 */
+/* ------------------------------------------------------------ */
 
 function novelAiRecord(extra = {}) {
     return {
@@ -319,7 +319,7 @@ test('a NovelAI record in parameters is not read as a platform record', () => {
     assert.equal(ComfyUIParser.parsePlatformRecord(novelAiRecord()), null);
 });
 
-/* ------------------------------------------- レビュー指摘（継ぎ目と担体の解釈） */
+/* ------------------------------------------- 継ぎ目と担体の解釈 */
 
 test('a shape anchor is recognised in a UI workflow as well as in an API prompt', () => {
     const api = summarize({ prompt: {

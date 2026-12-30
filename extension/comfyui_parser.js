@@ -13,7 +13,7 @@
     const TEXT_TYPE = /(?:CLIPTextEncode|TextEncode)/i;
     const SAMPLER_TYPE = /(?:KSampler|SamplerCustom)/i;
     const MODEL_TYPE = /(?:CheckpointLoader|UNETLoader|DiffusionModelLoader)/i;
-    // ガイダー鎖を持つグラフか（D1 のゲート）。BasicGuider 等のコアノードを含む。
+    // ガイダー鎖を持つグラフか（ゲート）。BasicGuider 等のコアノードを含む。
     const GUIDER_CHAIN_TYPE = /(?:Guider|MiniMaxH3Director)/i;
     const LORA_TYPE = /LoraLoader/i;
     const MAX_GRAPH_WORK = 100000;
@@ -192,7 +192,7 @@
 
         // --- director (MiniMaxH3) ----------------------------------------
         // プロンプトは Director ノードが持ち、Guide → BasicGuider →
-        // SamplerCustomAdvanced の条件付け鎖でサンプラーへ届く（D1）。
+        // SamplerCustomAdvanced の条件付け鎖でサンプラーへ届く。
         { type: 'MiniMaxH3Director', fields: ['prompt'], widgets: ['prompt'] },
         { type: 'MiniMaxH3DirectorGuide', fields: ['prompt'], widgets: ['prompt'] },
     ];
@@ -798,7 +798,7 @@
     const MAX_RESOLVED_TEXT_LENGTH = 65536;
 
     //
-    // LoRA tables (catalogue §3.10). Same rule as text: only verified
+    // LoRA tables. Same rule as text: only verified
     // class_type strings are listed, and nothing is guessed.
     //
     const LORA_RESOLVERS = new Map();
@@ -917,11 +917,11 @@
     }
     const NAMED_DELIMITERS = Object.freeze({ none: '', space: ' ', comma: ', ', newline: '\n', 'new line': '\n' });
 
-    // Keys an unknown node may use to hold prompt text (catalogue §4.1).
+    // Keys an unknown node may use to hold prompt text.
     // A bare `value` is deliberately absent: widget-value nodes (PrimitiveString,
     // PrimitiveInt, math helpers, ...) all carry their payload there, and reading
     // it as a prompt is what displayed a dimension formula as a prompt
-    // (REQ-S1). Verified value nodes are resolved by TEXT_RESOLVERS instead.
+    // Verified value nodes are resolved by TEXT_RESOLVERS instead.
     const GENERIC_TEXT_KEYS = new Set(['text', 'prompt', 'string']);
 
     // 数値リテラル（指数表記・先頭ドット・符号付きを含む）はプロンプトではない。
@@ -939,7 +939,7 @@
         return '';
     }
 
-    // D-A6: DPRandomGenerator holds a reusable template, not a generated prompt.
+    // DPRandomGenerator holds a reusable template, not a generated prompt.
     // 型は完全一致のみ（派生型は実サンプルで確認できるまで対象にしない）。
     const TEMPLATE_NODE_TYPE = 'DPRandomGenerator';
 
@@ -1115,7 +1115,7 @@
             if (!linkedNode) return '';
             if (isTemplateNode(linkedNode)) {
                 // テンプレートは本文にならないが、消費済みとして扱う（帰属不明に
-                // 二重で出さないため）。注記と別エントリは残す（D-A6）。
+                // 二重で出さないため）。注記と別エントリは残す。
                 const id = String(linkedNode.id);
                 if (ctx && ctx.consumed) ctx.consumed.add(id);
                 if (ctx && ctx.notes) ctx.notes.add('template');
@@ -1136,7 +1136,7 @@
             if (!graph.nodes.has(originId)) return '';
             const origin = graph.nodes.get(originId);
             // テンプレートは生成文ではない。パーツとしては欠けとして扱い、
-            // テンプレートである旨を注記に残す（D-A6）。
+            // テンプレートである旨を注記に残す。
             if (isTemplateNode(origin)) {
                 const id = String(origin.id);
                 if (ctx && ctx.consumed) ctx.consumed.add(id);
@@ -1155,7 +1155,7 @@
     }
 
     /**
-     * 区切りの三状態解決（D-A1 追補）。
+     * 区切りの三状態解決。
      *
      * - 入力が無い → ノード既定の区切り
      * - 空文字に解決 → 空区切り（欠けとして扱わない）
@@ -1288,7 +1288,7 @@
         const resolver = node.resolver || null;
         const fields = resolver ? null : legacyEncoderFields(node);
         if (isTemplateNode(node)) {
-            // テンプレートは生成文ではない（D-A6）。表示は帰属不明側の別エントリ。
+            // テンプレートは生成文ではない。表示は帰属不明側の別エントリ。
             if (ctx.notes) ctx.notes.add('template');
             return '';
         }
@@ -1320,7 +1320,7 @@
                 let truncated = false;
                 for (const part of resolverParts(node, resolver)) {
                     const slot = inputSlotState(graph, node, part);
-                    // キー自体が無い任意スロットは欠けに数えない（D-A1 追補）。
+                    // キー自体が無い任意スロットは欠けに数えない。
                     if (slot === 'absent') continue;
                     const resolved = resolveFieldState(graph, node, part, ctx, true);
                     if (!resolved.resolved) {
@@ -1330,7 +1330,7 @@
                     }
                     const value = resolved.text;
                     // 空リテラル・空に解決したリンク・空白のみのパーツは欠け
-                    // （D-A1 追補）。非空白パーツの境界空白は保持する。
+                    // 非空白パーツの境界空白は保持する。
                     if (!value.trim()) {
                         missing = true;
                         continue;
@@ -1492,7 +1492,7 @@
             // A generic "CONDITIONING" output can still be resolved when the
             // node's own schema is verified (ControlNetApplyAdvanced, the
             // efficiency loaders, ...). The slot table is what makes that
-            // safe; a bare link position never is (catalogue §0.3).
+            // safe; a bare link position never is.
             const declaredSlots = OUTPUT_SLOTS.get(normalizeResolverType(node?.type));
             if (declaredSlots && hasSlot &&
                 (declaredSlots[slot] === 'positive' || declaredSlots[slot] === 'negative')) {
@@ -1552,7 +1552,7 @@
         return semantic === 'positive' || semantic === 'negative' ? semantic : '';
     }
 
-    // D-A2: 条件付けの結合ノード（入力順に連結する）。入力名と順序は
+    // 条件付けの結合ノード（入力順に連結する）。入力名と順序は
     // ComfyUI core と Impact Pack の定義による。
     const CONDITIONING_COMBINE_PARTS = new Map([
         ['ConditioningConcat', ['conditioning_to', 'conditioning_from']],
@@ -1592,7 +1592,7 @@
     }
 
     /**
-     * 結合入力が「解決済みの空」かどうか（D-A2: 空エンコーダは空として連結）。
+     * 結合入力が「解決済みの空」かどうか（空エンコーダは空として連結）。
      * 空エンコーダ以外（未知ノード・リンクなし）は未解決として null を返す。
      * @returns {{missing: boolean}|null}
      */
@@ -1711,7 +1711,7 @@
             let text = '';
             let notes = null;
             if (isTemplateNode(node)) {
-                // テンプレートは生成文ではない（D-A6）。帰属不明側に注記付きで残す。
+                // テンプレートは生成文ではない。帰属不明側に注記付きで残す。
                 if (emptyKind && emptyKind !== 'template') emptyKind = 'combine';
                 else emptyKind = 'template';
                 if (!emptyNotes.includes('template')) emptyNotes.push('template');
@@ -1732,7 +1732,7 @@
                     addTemplate(template);
                 }
             } else {
-                // Catalogue §4.1: an unknown node holding prompt text in a
+                // An unknown node holding prompt text in a
                 // known key is adopted only when it was reached through a
                 // known consumer (that is how we got here).
                 text = genericTextField(node);
@@ -1749,7 +1749,7 @@
                 continue;
             }
             const zeroed = current.zeroed || /^ConditioningZeroOut$/i.test(node.type);
-            // D-A2: 条件付けの結合。同一役割で全入力が解決できたら入力順に連結し、
+            // 条件付けの結合。同一役割で全入力が解決できたら入力順に連結し、
             // 解決できない入力やゼロ化入りなら部品列挙＋(parts) に格下げする。
             const combineParts = conditioningCombineParts(node, graph);
             if (combineParts && combineParts.length > 0) {
@@ -1911,7 +1911,7 @@
                             partEntries.push({ entries: [], notes: nested.emptyNotes });
                             continue;
                         }
-                        // 空エンコーダは空として連結する（D-A2）。未知の空は未解決。
+                        // 空エンコーダは空として連結する。未知の空は未解決。
                         const empty = combinePartEmptyState(graph, link, state);
                         if (empty && empty.missing) {
                             for (const template of empty.templates || []) {
@@ -2028,7 +2028,7 @@
                     finishCombine();
                     continue;
                 }
-                // 区切りなしで連結する（追補2: 実際の生成プロンプトの形に合わせる）。
+                // 区切りなしで連結する（実際の生成プロンプトの形に合わせる）。
                 let joined = '';
                 let copyCut = false;
                 for (let index = 0; index < texts.length; index += 1) {
@@ -2355,7 +2355,7 @@
         const hasGenerationAnchor = allNodes.some(node =>
             SAMPLER_TYPE.test(node.type) || TEXT_TYPE.test(node.type) || isShapeAnchor(node, graph));
         // ガイダー鎖（Director／Guide／Guider）があるグラフだけ、サンプラーの
-        // `guider` 入力から条件付けを辿る。無いグラフではコストを増やさない（D1）。
+        // `guider` 入力から条件付けを辿る。無いグラフではコストを増やさない。
         const hasGuiderChain = allNodes.some(node => GUIDER_CHAIN_TYPE.test(node.type));
         let outputs = allNodes.filter(node => OUTPUT_TYPE.test(node.type));
         if (outputs.length === 0) outputs = allNodes.filter(node => SAMPLER_TYPE.test(node.type));
@@ -2444,7 +2444,7 @@
             const negative = [];
             const positiveSeen = new Set();
             const negativeSeen = new Set();
-            // どのサンプラーがどの本文を出したか（D-A4 の段階ラベル用）。
+            // どのサンプラーがどの本文を出したか（段階ラベル用）。
             const samplerContributions = [];
             for (const sampler of samplerSources) {
                 if (!consumeGraphWork(budget)) break;
@@ -2535,7 +2535,7 @@
             // 出力が 1 つだけのグラフは、どのノードが読んだテキストかをノード名で示す
             // （合成ノードの素材を名指しできる）。複数出力では出力名で区別する。
             const entryLabel = item => (outputs.length > 1 ? label : (item.label || label));
-            // D-A4: サンプラーが複数あり、結果が食い違う場合だけ段階が分かるよう
+            // サンプラーが複数あり、結果が食い違う場合だけ段階が分かるよう
             // サンプラーの識別（型名＋ノードID）をラベルに付ける。
             const noteSuffixOf = text => {
                 const match = String(text == null ? '' : text)
@@ -2623,7 +2623,7 @@
         }
 
         // 出力の上流（出力から到達可能な有効ノード）。グラフに残った別ワークフローの
-        // 残骸を「汎用テキスト推測」で拾わないための範囲（REQ-S1 / R7）。
+        // 残骸を「汎用テキスト推測」で拾わないための範囲。
         // 出力が無い（__all__ のフォールバック）ときは範囲を定めない。
         const reachableFromOutputs = (() => {
             const reachable = new Set();
@@ -2641,7 +2641,7 @@
         // Keep prompt nodes that do not feed a sampler's positive/negative input
         // visible, with an explicit unconnected classification in the UI.
         // 検証済みのテキスト担体（CLIPTextEncode 等）は到達性に関係なく見る
-        // （死枝にリンクされた本物のプロンプトを落とさない / R6）。
+        // （死枝にリンクされた本物のプロンプトを落とさない）。
         // 汎用テキスト推測（未知ノード）だけを「出力から到達可能」に限定する。
         // 未接続の本文は、他の未接続ノードの解決で消費されたものを出さない
         // （エンコーダとその上流の連結が同じ本文で二重に出るのを避ける）。
@@ -2651,7 +2651,7 @@
             if (!hasGenerationAnchor) break;
             if (!consumeGraphWork(budget)) break;
             if (connectedPromptIds.has(node.id)) continue;
-            // テンプレートは生成文ではないが、本文は帰属不明として残す（D-A6）。
+            // テンプレートは生成文ではないが、本文は帰属不明として残す。
             // 到達性では落とさず、素の本文としても出さない。上限で入らなくても
             // 以降の未接続本文の収集は続ける（満杯の一覧が候補の収集を止めない）。
             if (isTemplateNode(node)) {
@@ -2979,7 +2979,7 @@
     }
 
     // -----------------------------------------------------------------------
-    // Platform records (REQ-C3)
+    // Platform records
     //
     // `extraMetadata` (Tensor.art and friends) and `generation_data` (SwarmUI,
     // ComfyUI-Efficiency, ...) are the same record with different field names.
@@ -3082,13 +3082,13 @@
         return nodeLike >= 2 && nodeLike === objectEntries;
     }
 
-    // 番兵値（REQ-L2 / D4）。seed の -1 は「未設定」であり、表示もしないし、
+    // 番兵値。seed の -1 は「未設定」であり、表示もしないし、
     // 他の記録の実値を上書きしない。適用範囲は未設定を表す seed 系に限る
     // （LoRA 強度などの正当な -1 を落とさない）。
     const SENTINEL_KEYS = new Set(['seed', 'noiseseed', 'seedvalue', 'randomseed', 'initialseed', 'seednumber']);
 
     /**
-     * 番兵値か（REQ-L2 / D4）。
+     * 番兵値か。
      * @param {string} key - Grid の項目名
      * @param {*} value
      * @returns {boolean}
@@ -3263,7 +3263,7 @@
         };
 
         // (A) グラフ。`parameters` に埋め込まれたグラフも同じ解釈段へ合流させる
-        //（REQ-C1）。外側の Software 等の値は判定に影響させない。
+        // 外側の Software 等の値は判定に影響させない。
         // `parameters` は最後に回す（担体の形が graph でも、生成記録としての
         // 優先は A: グラフ → B: 記録 → C: parameters の順）。
         // 担体キーも持たせる（表示に使った担体を呼び出し側が知れるようにする）。
@@ -3283,8 +3283,8 @@
             graphs.push({ label, carrier, summary: graphSummary });
         }
 
-        // (B) プラットフォーム記録（形で判定する。REQ-C3）。
-        // REQ-C3 / 追補2: `extraMetadata` / `generation_data` に加えて、Comment や
+        // (B) プラットフォーム記録（形で判定する）。
+        // `extraMetadata` / `generation_data` に加えて、Comment や
         // Description に入った記録形 JSON も同じ解釈器へ回す（動画の WebM
         // COMMENT タグ等）。形が記録でなければ null が返る。
         const records = [];
@@ -3313,7 +3313,7 @@
             : '';
         const containerNegative = display(source.negative_prompt);
 
-        // 完全なペア（正・負の両方）を持つ記録を優先する（D2）。
+        // 完全なペア（正・負の両方）を持つ記録を優先する。
         const hasPair = item => item.summary.positive.length > 0 && item.summary.negative.length > 0;
         const graphPrimary = graphs.find(hasPair) ||
             graphs.find(item => item.summary.positive.length > 0 || item.summary.negative.length > 0) || null;
@@ -3329,7 +3329,7 @@
             appendEntries(summary.positive, entrySeen.positive, graphPrimary.summary.positive);
             appendEntries(summary.negative, entrySeen.negative, graphPrimary.summary.negative);
         } else if (recordPrimary) {
-            // (B) プラットフォーム記録が正。container の素の値より記録のペアを採る（D2）。
+            // (B) プラットフォーム記録が正。container の素の値より記録のペアを採る。
             summary.primary = 'record';
             if (recordPrimary.record.positive) {
                 appendEntries(summary.positive, entrySeen.positive, [
@@ -3366,7 +3366,7 @@
             };
         }
 
-        // Grid: 正の記録を優先し、欠けた項目だけ他記録で補完する（REQ-C2）。
+        // Grid: 正の記録を優先し、欠けた項目だけ他記録で補完する。
         const gridSeen = new Set();
         const addGridRow = row => {
             if (!row || row.key == null || row.key === '') return;
@@ -3388,7 +3388,7 @@
         for (const item of records) item.record.grid.forEach(addGridRow);
         if (a1111) a1111GridRows(source.parameters).forEach(addGridRow);
 
-        // Models / LoRAs: 正の記録を先に、記録側にしか無いものは記録から（REQ-C3）。
+        // Models / LoRAs: 正の記録を先に、記録側にしか無いものは記録から。
         if (summary.primary === 'graph') {
             appendEntries(summary.models, entrySeen.models, graphPrimary.summary.models);
             appendEntries(summary.loras, entrySeen.loras, graphPrimary.summary.loras);
@@ -3397,7 +3397,7 @@
             appendEntries(summary.loras, entrySeen.loras, recordPrimary.record.loras);
         }
         // グラフは表示対象そのものなので、正でなくても models／LoRAs を拾う。
-        // 記録側は「正の記録」だけを見る（D2）。他の記録のモデル名は混ぜない。
+        // 記録側は「正の記録」だけを見る。他の記録のモデル名は混ぜない。
         for (const item of graphs) {
             appendEntries(summary.models, entrySeen.models, item.summary.models);
             appendEntries(summary.loras, entrySeen.loras, item.summary.loras);

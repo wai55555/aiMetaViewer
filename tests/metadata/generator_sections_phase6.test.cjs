@@ -127,7 +127,7 @@ test('invalid InvokeAI/SwarmUI JSON falls back to Other without throwing', () =>
 });
 
 test('existing generator detection rules remain unchanged', () => {
-    // REQ-G5: 生成元が不明な場合の既定帰属（無条件に Stable Diffusion WebUI と
+    // 生成元が不明な場合の既定帰属（無条件に Stable Diffusion WebUI と
     // 名乗る）をやめた。自然文の Description だけでは帰属しない。
     assert.equal(detectGenerator({ Description: 'plain description' }), '');
     assert.equal(detectGenerator({ Description: 'NovelAI image' }), 'NovelAI');

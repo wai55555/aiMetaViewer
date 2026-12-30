@@ -1,5 +1,5 @@
 /**
- * scanner.js - Entry Point (Phase 1 lazy-injected scanner)
+ * scanner.js - Entry Point (lazy-injected scanner)
  *
  * The Service Worker injects this file and its dependencies only when the
  * extension action starts a page scan. The guard keeps repeated injection in

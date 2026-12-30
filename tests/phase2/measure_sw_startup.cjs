@@ -1,5 +1,5 @@
 /*
- * Phase 2 decision-gate measurement: Service Worker startup evaluation time.
+ * Service Worker startup evaluation time measurement.
  *
  * Run on Windows Node (the script launches the Playwright Chromium binary):
  *   node tests/phase2/measure_sw_startup.cjs
@@ -20,7 +20,14 @@ const WebSocket = require('ws');
 
 const REPO = path.resolve(__dirname, '../..');
 const EXT_SOURCE = path.join(REPO, 'extension');
-const CHROME = process.env.CHROME_PATH || 'C:\\Users\\y\\AppData\\Local\\ms-playwright\\chromium-1234\\chrome-win64\\chrome.exe';
+const CHROME = process.env.CHROME_PATH || (() => {
+    const localAppData = process.env.LOCALAPPDATA
+        || (process.env.HOME ? path.join(process.env.HOME, 'AppData', 'Local') : '');
+    if (!localAppData) {
+        throw new Error('CHROME_PATH must be set when LOCALAPPDATA and HOME are unavailable');
+    }
+    return path.join(localAppData, 'ms-playwright', 'chromium-1234', 'chrome-win64', 'chrome.exe');
+})();
 const BENCH_URL = process.env.BENCH_URL || 'http://127.0.0.1:8765/normal.html';
 const RUNS = Number(process.env.BENCH_RUNS || 6);
 const PORT_BASE = 9500;

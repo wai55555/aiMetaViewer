@@ -1,5 +1,5 @@
 /*
- * P0 text-resolution behaviour (catalogue §3.5 / §3.8 / §3.10 / §4.1).
+ * Text-resolution behaviour.
  *
  * Covers the rules that turn a real ComfyUI graph into labelled prompts:
  *  - concatenation chains resolve in declaration order with the node's own delimiter
@@ -187,7 +187,7 @@ test('the same LoRA behind several outputs is reported once', () => {
 });
 
 /*
- * Guards for the three P0 constraints that the table above cannot express on
+ * Guards for the three constraints that the table above cannot express on
  * its own: the WAS input count is not fixed, the Efficiency slot row belongs to
  * the non-SDXL loader only, and Inspire class_type strings end with " //Inspire".
  */
@@ -244,7 +244,7 @@ test('Inspire nodes are matched by the " //Inspire" suffix only', () => {
     const result = summarize({ prompt: {
         '1': { class_type: 'WildcardEncode //Inspire', inputs: { populated_text: 'inspire populated', wildcard_text: '__template__' } },
         '2': { class_type: 'PromptBuilder //Inspire', inputs: { text: 'inspire builder' } },
-        // The catalogue's "-Inspire" spelling is not a class_type: it must not
+        // The "-Inspire" spelling is not a class_type: it must not
         // resolve, because the wildcard keys are not generic prompt keys.
         '3': { class_type: 'WildcardEncode-Inspire', inputs: { populated_text: 'dash spelling', wildcard_text: '__template__' } },
         '4': { class_type: 'KSampler', inputs: { seed: 1, positive: ['1', 0], negative: ['2', 0] } },

@@ -7,10 +7,10 @@
 
 ## 1. なぜボタンが必要か
 
-PNG scanner は Phase 5 以降、tEXt / iTXt / zTXt / eXIf で通常メタデータが確定した時点で
-Stealth 候補を作らず、IDAT はフレーミング + CRC だけを見る（FR-STL-03）。
+PNG scanner は tEXt / iTXt / zTXt / eXIf で通常メタデータが確定した時点で
+Stealth 候補を作らず、IDAT はフレーミング + CRC だけを見る。
 そのため「`parameters` はあるが `stealth_pnginfo` も埋まっている」画像では、
-Stealth 側が通常表示に出ない。フル展開は 1024² で 70ms 級、4096² で 180ms 級かかるため、
+Stealth 側が通常表示に出ない。フル展開は画像サイズに比例して高コストになるため、
 常時判定には戻さず、明示操作のときだけ走らせる。
 
 ## 1.1 復号できた本文の扱い（表示の可否）
@@ -106,11 +106,11 @@ Stealth 側が通常表示に出ない。フル展開は 1024² で 70ms 級、4
 | --- | --- |
 | モーダルを開くだけ | **0**（自動判定は増えない） |
 | 初回の表示可否判定 | 64 bytes の Range（1 RTT）。同一 URL はセッション内メモ化 |
-| ボタン押下（Stealth なし） | IDAT の再取得＋先頭 160 行までの展開で打ち切り（FR-STL-01/04） |
+| ボタン押下（Stealth なし） | IDAT の再取得＋先頭 160 行までの展開で打ち切り |
 | ボタン押下（Stealth あり） | payload 長に応じた全展開（1MP で 70ms 級） |
 | 同一 URL の再押下 | 0（結果をメモ化） |
 
-参考実測は `docs/perf-phase5-stealth.md`。HTTP では CPU より再取得の通信が支配的。
+HTTP では CPU より再取得の通信が支配的。
 
 ## 5. 制限
 
@@ -126,49 +126,8 @@ Stealth 側が通常表示に出ない。フル展開は 1024² で 70ms 級、4
 
 ## 6. テスト
 
-- `tests/metadata/stealth_on_demand.test.cjs`（5 ケース）
-  - 通常スキャンは従来どおり抑制する
-  - `forceStealth` は `stealth` を別枠で返し、`metadata` を汚さない
-  - 未検出時は `stealth` を返さない
-  - compressed / RGB モードのフラグ
-  - `parsePngIhdrInfo` の可否判定（RGBA / Gray+Alpha / RGB8 / RGB16 / Gray / 非PNG / 短い入力）
-- `tests/metadata/stealth_modal.test.cjs`（10 ケース）
-  - 対象外 PNG はセクションを消す
-  - α PNG はボタンを出し、押下で結果を描画してボタンを消す
-  - 失敗時は再試行ボタンを残す
-  - 再表示はメモ化結果を使い、probe/scan を再送しない
-  - 検出済みメタデータではセクションを出さない
-  - ヘッダ取得失敗時の理由表示と `Retry header check`
-  - 結果表示は本文先頭へスクロールして移動する
-  - 再試行ボタンはフッター左端に置く
-  - ペイロード描画後にボタンを残さない
-  - 抽出側が読めないレイアウトの PNG は対象外としてセクションを出さない
+自動テストでは、通常スキャン時の抑制、`forceStealth` の別枠返却、未検出、モードフラグ、IHDR の可否判定、モーダル表示・再試行・メモ化を固定している。
 
-`node --test tests/metadata/*.test.cjs` → **750 pass / 0 fail**。
+## 7. 実機確認
 
-> 追記（2026-12-12）: 現在のスイートは **806 pass / 0 fail**（ComfyUI プロンプト抽出規則の追加分を含む）。過去の記録は当時の値のまま残す。
-> 追記（2026-12-13）: 現在のスイートは **826 pass / 0 fail**。過去の記録は当時の値のまま残す。
-
-- `stealth_modal.test.cjs` は「ヘッダ取得に失敗したときは黙って消さず、理由と
-  `Retry header check` を出す」ことも固定している（`file://` の取得制限を可視化するため）。
-
-## 7. 実機確認（未実施）
-
-ブラウザでの実機確認はまだ行っていない。作業環境が WSL2 で、Windows 側 Chrome の
-CDP ポート（127.0.0.1）へ到達できないため、自動の E2E は実行できなかった。
-
-手順は **`docs/stealth-on-demand-e2e.md`** に、期待結果付きのチェックリストとして分離した。
-画像セットは `tests/e2e/stealth-on-demand/images/`（`node tests/e2e/stealth-on-demand/build.cjs`
-で再生成・自己検証。8 枚、合計 約138KB（137,662 bytes））。チェックリストは次の 4 分類を必ず含む。
-
-| 分類 | 画像 | 期待 |
-| --- | --- | --- |
-| stealth + 通常メタデータ | `01-…alpha-with-metadata.png`, `08-…rgb-with-metadata.png` | セクション表示 → 押下でペイロード（Alpha / RGB 担体） |
-| 通常メタデータのみ | `02-normal-metadata-no-stealth.png` | セクション表示 → 押下で未検出 |
-| メタデータ無し（負のコントロール） | `03-no-metadata-alpha.png` | バッジが出ない。モーダルも開けない（表示ゲートで空確定になるため） |
-| ComfyUI 発端 | `04-comfyui-api-prompt.png` | ComfyUI の正負 + 押下で未検出 |
-| 非表示の分岐 | `05`（検出済み）/ `06`（Gray8）/ `07`（RGB16） | セクションを出さない |
-
-以前この節に書いていた `01_furina_1.png` の例は誤りだった。同ファイルは通常スキャンで
-`Stealth PNG Info (Alpha)` が確定する（tEXt に抑制メタデータが無い）ため、
-「既に検出済み」の規則でボタンは出ない。押下対象の例としては `test.png` を使う。
+ブラウザ E2E の自動化は未実施。手動確認の手順と画像セットは `tests/e2e/stealth-on-demand/README.md` を参照する。

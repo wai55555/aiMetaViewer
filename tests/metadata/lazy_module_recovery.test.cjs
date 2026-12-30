@@ -327,7 +327,7 @@ test('the click shows a busy label and restores it after success', async () => {
     assert.equal(badge._modalCreationInFlight, false);
 });
 
-/* ------------------------------- 処理中表示の復元と常駐通知の重複（P2-1/P3-1） */
+/* ------------------------------- 処理中表示の復元と常駐通知の重複 */
 
 test('the click watchdog restores the badge when the modal never comes back', async () => {
     const { context, timers } = loadBadgeController();
@@ -451,7 +451,7 @@ test('a user retry after a failed click shows the UI error notice again', async 
     assert.equal(notified[1][2]?.allowRepeat, true);
 });
 
-/* ------------------------------------------- ライフサイクル棚卸しの分離（P3-2） */
+/* ------------------------------------------- ライフサイクル棚卸しの分離 */
 
 test('a throwing queue health check does not skip the lazy client check', () => {
     const start = contentSource.indexOf('function runLifecycleHealthCheck(reason) {');
@@ -662,7 +662,7 @@ test('orphan detection keeps Brave contexts valid and flags invalidated ones', (
     assert.equal(run(undefined), true);
 });
 
-/* ------------- 再試行中の並行クリック・相乗り・孤立時の既存実体（P2） ------------- */
+/* ------------- 再試行中の並行クリック・相乗り・孤立時の既存実体 ------------- */
 
 function badgeClickHarness(context, { ensure } = {}) {
     const listeners = {};
@@ -844,7 +844,7 @@ test('an orphaned context without the module body guides a reload', async () => 
     assert.match(notices[0].textContent, /\(E-CONTEXT\)$/);
 });
 
-/* ---------------- 一過性エラーの切り分け・理由保持・孤立判定の境界（P3） */
+/* ---------------- 一過性エラーの切り分け・理由保持・孤立判定の境界 */
 
 test('a service worker transient error suggests retrying instead of a reload', async () => {
     const { context, created } = loadBadgeController();
