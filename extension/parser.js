@@ -705,7 +705,7 @@ function scanJpegMarkersInternal(view, debugCarriers) {
       mergeMissingMetadata(metadata, parsedXmp);
     } else if (marker === 0xE1 &&
         startsWithAscii(view, payloadStart, payloadEnd, JPEG_EXTENDED_XMP_HEADER)) {
-      // Extended XMP is intentionally ignored (CUT-05).
+      // Extended XMP is intentionally ignored.
       debugCarriers?.push({
         carrier: 'XMP-extended',
         location: 'jpeg-app1',

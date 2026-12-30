@@ -327,7 +327,7 @@ test('the click shows a busy label and restores it after success', async () => {
     assert.equal(badge._modalCreationInFlight, false);
 });
 
-/* ------------------------------- 処理中表示の復元と常駐通知の重複（P2-1/P3-1） */
+/* ------------------------------- 処理中表示の復元と常駐通知の重複 */
 
 test('the click watchdog restores the badge when the modal never comes back', async () => {
     const { context, timers } = loadBadgeController();
@@ -451,7 +451,7 @@ test('a user retry after a failed click shows the UI error notice again', async 
     assert.equal(notified[1][2]?.allowRepeat, true);
 });
 
-/* ------------------------------------------- ライフサイクル棚卸しの分離（P3-2） */
+/* ------------------------------------------- ライフサイクル棚卸しの分離 */
 
 test('a throwing queue health check does not skip the lazy client check', () => {
     const start = contentSource.indexOf('function runLifecycleHealthCheck(reason) {');

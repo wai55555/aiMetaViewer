@@ -1,5 +1,5 @@
 /*
- * 巨大メタデータの描画上限（文書2）の回帰テスト。
+ * 巨大メタデータの描画上限の回帰テスト。
  *
  * 対象:
  *   3.1 セクション描画の上限（65,536 文字）と注記
@@ -451,7 +451,7 @@ test('raw sections keep their line breaks but wrap long lines', async () => {
 });
 
 // ---------------------------------------------------------------------------
-// PR前 項目3: 上限で切り詰めたセクションは編集させない（コピーの不整合解消）
+// 上限で切り詰めたセクションは編集させない（コピーの不整合解消）
 // ---------------------------------------------------------------------------
 
 test('項目3: a display-limited section is read-only and copies the full source', async () => {
@@ -490,7 +490,7 @@ test('項目3: a normal section stays editable and copies the edited text', asyn
 });
 
 // ---------------------------------------------------------------------------
-// PR前 項目5: Other Settings も raw 表示（pre ＋横スクロール）
+// Other Settings も raw 表示（pre ＋横スクロール）
 // ---------------------------------------------------------------------------
 
 test('項目5: Other Settings renders with the raw (non-wrapping) class', async () => {
@@ -508,7 +508,7 @@ test('項目5: Other Settings renders with the raw (non-wrapping) class', async 
 });
 
 // ---------------------------------------------------------------------------
-// PR前 項目5b: Stealth 結果も上限つき描画経路を通る
+// Stealth 結果も上限つき描画経路を通る
 // ---------------------------------------------------------------------------
 
 test('項目5b: the stealth result is rendered through the bounded path', async () => {
@@ -595,7 +595,7 @@ test('未決4: an edited section is written back with the edited text', async ()
 });
 
 // ---------------------------------------------------------------------------
-// R8 / R9 / R10: 残件（描画の細部）
+// 残件（描画の細部）
 // ---------------------------------------------------------------------------
 
 test('R8: child blocks share one section budget', async () => {

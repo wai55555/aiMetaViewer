@@ -11,7 +11,7 @@ const DEFAULT_SETTINGS = {
     showAnalyzingBadge: true,
     analyzeEverywhere: false,
     excludedSites: [],
-    // ベンダー抑制の既定は持たない（REQ-2.1）。ユーザーが明示的に追加した
+    // ベンダー抑制の既定は持たない。ユーザーが明示的に追加した
     // ときだけ効かせる。
     // settings_loader.js の DEFAULT_SETTINGS と同じ値にする（両方の既定が
     // 食い違うと、初回起動とページ側で挙動が変わる）。

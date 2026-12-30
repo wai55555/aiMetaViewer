@@ -1,9 +1,9 @@
 /*
- * Carrier-shape interpretation and record priority (spec 文書1 §3〜§5).
+ * Carrier-shape interpretation and record priority.
  *
- * REQ-C1 parameters に埋め込まれたグラフ / REQ-C2 生成記録の優先とペア同一性 /
- * REQ-C3 プラットフォーム記録の形統一 / REQ-L1 経路はラベルでなく解釈可能性 /
- * REQ-L2 番兵値 / REQ-S1 Unconnected の誤分類。
+ * parameters に埋め込まれたグラフ / 生成記録の優先とペア同一性 /
+ * プラットフォーム記録の形統一 / 経路はラベルでなく解釈可能性 /
+ * 番兵値 / Unconnected の誤分類。
  *
  * 実サンプル（ケース3/5/6/7/9）の構成をそのままフィクスチャにしている。
  */
@@ -57,7 +57,7 @@ function generationGraph({ positive = 'a fox under snow', negative = 'blurry', s
 }
 
 // ---------------------------------------------------------------------------
-// REQ-C1: parameters に埋め込まれたグラフ
+// parameters に埋め込まれたグラフ
 // ---------------------------------------------------------------------------
 
 test('REQ-C1: a ComfyUI graph embedded in parameters is interpreted, not dumped', () => {
@@ -82,7 +82,7 @@ test('REQ-C1: a ComfyUI graph embedded in parameters is interpreted, not dumped'
 });
 
 // ---------------------------------------------------------------------------
-// REQ-C2: 生成記録の優先とペアの同一性
+// 生成記録の優先とペアの同一性
 // ---------------------------------------------------------------------------
 
 test('REQ-C2: sampler-connected graph wins over the platform record (case 5)', () => {
@@ -164,7 +164,7 @@ test('REQ-C2: a graph without a sampler does not pretend to own the prompts', ()
 });
 
 // ---------------------------------------------------------------------------
-// REQ-C3: プラットフォーム記録の解釈器を形で統一する
+// プラットフォーム記録の解釈器を形で統一する
 // ---------------------------------------------------------------------------
 
 test('REQ-C3: extraMetadata and generation_data are interpreted by shape, not by name', () => {
@@ -216,7 +216,7 @@ test('REQ-C3: the same field aliases are read from a JSON string record', () => 
 });
 
 // ---------------------------------------------------------------------------
-// REQ-L1: 経路はラベルでなく解釈可能性で決める
+// 経路はラベルでなく解釈可能性で決める
 // ---------------------------------------------------------------------------
 
 test('REQ-L1: case 9 (graph in prompt + generation_data) is not shown as a JSON dump', () => {
@@ -262,7 +262,7 @@ test('REQ-L1: a Tensor.art label does not hijack the route', () => {
 });
 
 // ---------------------------------------------------------------------------
-// REQ-L2: 番兵値
+// 番兵値
 // ---------------------------------------------------------------------------
 
 test('REQ-L2: seed -1 is not displayed', () => {
@@ -286,7 +286,7 @@ test('REQ-L2: seed -1 never overwrites another record value', () => {
 });
 
 // ---------------------------------------------------------------------------
-// REQ-S1: Unconnected Prompt Nodes の誤分類
+// Unconnected Prompt Nodes の誤分類
 // ---------------------------------------------------------------------------
 
 test('REQ-S1: a post-processing graph shows raw sections and no Unconnected section', () => {

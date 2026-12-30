@@ -30,7 +30,7 @@ function isoBox(type, payload, extended = false) {
     return Buffer.concat([uint32(body.length + 8), typeBytes, body]);
 }
 
-// 自然文の Description 単独では表示の根拠にならない（REQ-G5）。アトム走査や
+// 自然文の Description 単独では表示の根拠にならない。アトム走査や
 // デコードを見るテストは、生成記録として解釈できる本文（A1111 の設定行）を使う。
 const GENERATION_CAPTION = text => `${text}\nSteps: 20, Sampler: Euler a`;
 
@@ -546,7 +546,7 @@ test('WebM binary TagBinary values are recorded by size instead of decoded as te
         ebmlElement('45a3', utf8('BINARY')),
         ebmlElement('4485', Buffer.from('PROMPT\0hidden', 'latin1')),
     ]));
-    // バイナリタグ単独は来歴なので表示の根拠にならない（REQ-G1）。生成記録と
+    // バイナリタグ単独は来歴なので表示の根拠にならない。生成記録と
     // 同居させた状態で、バイナリ値がテキスト化されないことだけを見る。
     const promptTag = simpleTag('PROMPT', 'a fox under snow');
     const tags = ebmlElement('1254c367', Buffer.concat([

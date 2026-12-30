@@ -1,5 +1,5 @@
 /*
- * Display-gate regression tests (spec 文書1 §2: REQ-G1〜G7).
+ * Display-gate regression tests.
  *
  * 表示の根拠は生成シグナルと workflow シグナルだけ、という原則を
  *  - 共有分類器（metadata_classifier.js）
@@ -121,7 +121,7 @@ function extractMp4(bytes) {
 const A1111 = 'a fox under snow\nNegative prompt: blurry\nSteps: 20, Sampler: Euler a, CFG scale: 5';
 
 // ---------------------------------------------------------------------------
-// REQ-G1: 来歴だけの動画は表示しない
+// 来歴だけの動画は表示しない
 // ---------------------------------------------------------------------------
 
 test('REQ-G1: Lavf encoder tag alone never resolves a video', () => {
@@ -159,7 +159,7 @@ test('REQ-G1: incomplete input with provenance only stays unresolved (never reso
 });
 
 // ---------------------------------------------------------------------------
-// REQ-G2: `Video Tag:` バケットは表示を成立させない
+// `Video Tag:` バケットは表示を成立させない
 // ---------------------------------------------------------------------------
 
 test('REQ-G2: the Video Tag bucket alone never resolves a video', () => {
@@ -266,7 +266,7 @@ function makeWebmTags(entries) {
 }
 
 // ---------------------------------------------------------------------------
-// REQ-G3: Software は値の形で分類する
+// Software は値の形で分類する
 // ---------------------------------------------------------------------------
 
 test('REQ-G3: Software alone is never a display signal (named / version / UUID)', () => {
@@ -294,7 +294,7 @@ test('REQ-G3: Software plus a valid parameters block is displayed', () => {
 });
 
 // ---------------------------------------------------------------------------
-// REQ-G4: 日時キーは来歴
+// 日時キーは来歴
 // ---------------------------------------------------------------------------
 
 test('REQ-G4: date keys are provenance and never a display signal', () => {
@@ -332,7 +332,7 @@ test('REQ-G4: a generation key still suppresses the Stealth scan (U-5)', () => {
 });
 
 // ---------------------------------------------------------------------------
-// REQ-G5: Description の昇格は生成パターンのみ
+// Description の昇格は生成パターンのみ
 // ---------------------------------------------------------------------------
 
 test('REQ-G5: a natural-language caption is descriptive, an A1111 text is generation', () => {
@@ -369,7 +369,7 @@ test('REQ-G5: a caption next to a generation record is kept in Other Settings', 
 });
 
 // ---------------------------------------------------------------------------
-// REQ-G7: 署名・不透明レコードは来歴
+// 署名・不透明レコードは来歴
 // ---------------------------------------------------------------------------
 
 test('REQ-G7: signature / hash labels are provenance, not prompts', () => {

@@ -1,11 +1,9 @@
 /*
- * PR前修正（決定書 2026-12-03）の回帰テスト。
+ * プロンプト帰属・取得経路・Generator 判定などの回帰テスト。
  *
- * 「PR前に直すもの」1 / 1b / 1c / 1d / 2 / 2b / 4 / 6 と、
- * 「再考察で直すに変更」D1 / D2（unwrap 含む）/ D3 / D4 / D5、および
- * 動画取得の Range 検証子の種類分けを固定する。
+ * 各修正項目と、動画取得の Range 検証子の種類分けを固定する。
  *
- * 見送り項目（サブグラフ表示・Software 帰属接続・巨大 IDAT 分割展開など）は
+ * サブグラフ表示・Software 帰属接続・巨大 IDAT 分割展開などは
  * 対象外なので、ここには置かない。
  */
 'use strict';
@@ -429,7 +427,7 @@ test('項目6: a valid sub-IFD pointer is still followed', () => {
 });
 
 // ---------------------------------------------------------------------------
-// D1: Director / Guide 鎖のプロンプト帰属
+// Director / Guide 鎖のプロンプト帰属
 // ---------------------------------------------------------------------------
 
 test('D1: a Director prompt behind a guider chain is attributed to the positive side', () => {
@@ -475,7 +473,7 @@ test('D1: graphs without a guider chain keep the previous route', () => {
 });
 
 // ---------------------------------------------------------------------------
-// D2: プロンプト取得の残り（完全なペア優先 / 記録優先 / models の範囲）
+// プロンプト取得の残り（完全なペア優先 / 記録優先 / models の範囲）
 // ---------------------------------------------------------------------------
 
 test('D2: a record with a complete pair wins over one with a single side', () => {
@@ -543,7 +541,7 @@ test('D2: a double-encoded wrapper value is unwrapped', () => {
 });
 
 // ---------------------------------------------------------------------------
-// D3: Generator は来歴 / 弱いキーの JSON 昇格を止める
+// Generator は来歴 / 弱いキーの JSON 昇格を止める
 // ---------------------------------------------------------------------------
 
 test('D3: the Generator key is provenance, not a generation record', () => {
@@ -582,7 +580,7 @@ test('D3: two weak keys or one strong key promote', () => {
 });
 
 // ---------------------------------------------------------------------------
-// D4: 番兵の適用範囲 / WebM 昇格タグのサイズ
+// 番兵の適用範囲 / WebM 昇格タグのサイズ
 // ---------------------------------------------------------------------------
 
 test('D4: seed sentinels are dropped in every numeric spelling', () => {
@@ -643,7 +641,7 @@ test('D4: the ui grid routes apply the same sentinel rule', () => {
 });
 
 // ---------------------------------------------------------------------------
-// D5: 前作業分の残り
+// 前作業分の残り
 // ---------------------------------------------------------------------------
 
 test('D5: the video pending queue compares identity keys, not full URLs', () => {
@@ -864,7 +862,7 @@ function loadPngProbe(options = {}) {
 
 /**
  * adapters.js の mediaBoardStoreRecord だけを切り出して読み込む。
- * エイリアス書き込みのガード（D5）を実物で検証するため。
+ * エイリアス書き込みのガードを実物で検証するため。
  */
 function loadMediaBoardStore() {
     const source = fs.readFileSync(path.join(REPO, 'extension/adapters.js'), 'utf8');

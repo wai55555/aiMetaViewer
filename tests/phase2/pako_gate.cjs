@@ -1,5 +1,5 @@
 /*
- * FR-PAKO-01 spike: compare pako and DecompressionStream on compressed data
+ * Compare pako and DecompressionStream on compressed data
  * used by the PNG scanner paths. This is test-only tooling; it does not change
  * the extension. Run: node tests/phase2/pako_gate.cjs
  */

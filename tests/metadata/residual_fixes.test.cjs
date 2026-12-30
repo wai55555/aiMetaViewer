@@ -1,11 +1,11 @@
 /*
- * 残件（PR 本文の「既知の制限」に挙げた項目）の回帰テスト。
+ * 残件の回帰テスト。
  *
- * バッチ1（純ロジック）: R1 分類器の判定順序 / R2 帰属の誤り / R4 REQ-C3 の留保 /
- * R5 WebM 同名判定 / R6・R7 S1 の到達可能性。
- * バッチ2（共有ファイル）: R3 帰属の限定接続 / R11 解析中バッジのタイマー /
- * R12 listing prime の整理 / R13 revealResult の範囲 / R14 直接表示の親要素 /
- * R16 分類器不在の診断。
+ * バッチ1（純ロジック）: 分類器の判定順序 / 帰属の誤り / 留保 /
+ * WebM 同名判定 / 到達可能性。
+ * バッチ2（共有ファイル）: 帰属の限定接続 / 解析中バッジのタイマー /
+ * listing prime の整理 / revealResult の範囲 / 直接表示の親要素 /
+ * 分類器不在の診断。
  */
 'use strict';
 
@@ -33,7 +33,7 @@ function loadUiApi() {
 }
 
 // ---------------------------------------------------------------------------
-// R1: 分類器の判定順序（担体キーが真正性・不透明トークンより先）
+// 分類器の判定順序（担体キーが真正性・不透明トークンより先）
 // ---------------------------------------------------------------------------
 
 test('R1: a long whitespace-free prompt is still a prompt', () => {
@@ -53,7 +53,7 @@ test('R1: a prompt carrier that starts with an authenticity label stays a prompt
 });
 
 test('R1: prose and unknown keys still fall to provenance when they look like a signature', () => {
-    // REQ-G7 は散文・未知キーに対して維持する。
+    // 散文・未知キーに対して維持する。
     for (const value of ['Signature: MEUCIQD', 'Hash: 9f2c1a', 'A'.repeat(140)]) {
         const prose = classifier.classifyMetadata({ Description: value }).entries[0];
         assert.equal(prose.category, classifier.CATEGORY.PROVENANCE, value);
@@ -62,7 +62,7 @@ test('R1: prose and unknown keys still fall to provenance when they look like a 
 });
 
 // ---------------------------------------------------------------------------
-// R2: `"comfyui":` を含む担体を SwarmUI と誤帰属しない
+// `"comfyui":` を含む担体を SwarmUI と誤帰属しない
 // ---------------------------------------------------------------------------
 
 test('R2: a carrier with a comfyui key is not attributed to SwarmUI', () => {
@@ -75,7 +75,7 @@ test('R2: a carrier with a comfyui key is not attributed to SwarmUI', () => {
 });
 
 // ---------------------------------------------------------------------------
-// R4: REQ-C3 の留保（トップレベル記録キー / 記録内のグラフ形の値）
+// 留保（トップレベル記録キー / 記録内のグラフ形の値）
 // ---------------------------------------------------------------------------
 
 test('R4: top-level invokeai_metadata and sui_image_params are records', () => {
@@ -112,7 +112,7 @@ test('R4: an API prompt (all top-level values are nodes) is still a graph, not a
 });
 
 // ---------------------------------------------------------------------------
-// R5: WebM の同名判定は大文字小文字を区別しない
+// WebM の同名判定は大文字小文字を区別しない
 // ---------------------------------------------------------------------------
 
 test('R5: PROMPT and prompt are deduplicated', () => {
@@ -133,7 +133,7 @@ test('R5: PROMPT and prompt are deduplicated', () => {
 });
 
 // ---------------------------------------------------------------------------
-// R6 / R7: S1 の到達可能性
+// 到達可能性
 // ---------------------------------------------------------------------------
 
 test('R6: a text encoder linked into a dead branch is still reported as Unconnected', () => {
@@ -173,7 +173,7 @@ test('R7: generic text guessing stays limited to nodes upstream of an output', (
 });
 
 // ---------------------------------------------------------------------------
-// バッチ2: R3 / R11 / R12 / R13 / R14 / R16
+// バッチ2
 // ---------------------------------------------------------------------------
 
 test('R3: Software names attribution only when there is no generator evidence', () => {

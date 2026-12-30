@@ -142,7 +142,7 @@ test('Level 2 failures record a distinguishable reason', () => {
     assert.equal(budgets.level2LimitReason(new Error('other')), '');
 });
 
-/* --------------------------------------------- REQ-1: JPEG beyond 256KiB */
+/* --------------------------------------------- JPEG beyond 256KiB */
 
 function jpegWithDistantExif() {
     // 5 × 60KiB の COM の後に APP1 (EXIF) を置く。APP1 は 256KiB を超えた位置。
@@ -176,7 +176,7 @@ test('a JPEG whose EXIF is past 256KiB needs the Level 2 head budget', () => {
     assert.equal(full.Description, 'exif after the head budget');
 });
 
-/* ------------------------------------------- REQ-2: non-PNG 2MiB cap */
+/* ------------------------------------------- non-PNG 2MiB cap */
 
 test('a non-PNG body larger than 2MiB fits inside the Level 2 fetch cap', () => {
     const budgets = loadBudgetHelpers();
@@ -224,7 +224,7 @@ test('the Level 2 request path gates the non-PNG full body it keeps', () => {
     assert.match(backgroundSource, /if \(releaseFullFetchBody\) releaseFullFetchBody\(\);/);
 });
 
-/* ---------------------------------------- REQ-3: PNG trailing window */
+/* ---------------------------------------- PNG trailing window */
 
 function pngWithTrailingText({ fillerBytes = 0 } = {}) {
     const context = loadScannerContext();
@@ -260,7 +260,7 @@ test('trailing text beyond 1MiB after IEND is only read with the wider window', 
     assert.notEqual(debugWide.debug.limited, 'png-trailing-limit');
 });
 
-/* ------------------------------------------- REQ-4: PNG eXIf prefix */
+/* ------------------------------------------- PNG eXIf prefix */
 
 function pngWithDistantExifValue() {
     const context = loadScannerContext();

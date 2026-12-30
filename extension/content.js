@@ -3199,7 +3199,7 @@ async function checkImageMetadata(img, requestOptions = {}) {
                     }
                     if (!debugAllDetections) {
                         // 候補（画素 LSB の署名のみ）は空のメタデータでも
-                        // ページ内キャッシュで「あり」として覚える（PR前 1b）。
+                        // ページ内キャッシュで「あり」として覚える。
                         if (response?.stealthCandidate === true && metadata && typeof metadata === 'object') {
                             Object.defineProperty(metadata, 'stealthCandidate', {
                                 value: true,

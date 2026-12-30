@@ -28,7 +28,7 @@ function labels(entries) {
     return Array.from(entries || [], entry => entry.label);
 }
 
-/* ------------------------------------------------------- D-A1: CR の連結 */
+/* ------------------------------------------------------- CR の連結 */
 
 test('CR Combine Prompt joins its parts with the default separator', () => {
     const result = summarize({ prompt: {
@@ -125,7 +125,7 @@ test('CR nodes read their widgets in UI workflow format', () => {
     assert.deepEqual(texts(concat.positive), ['left-right']);
 });
 
-/* -------------------------------------------------- D-A2: 条件付けの結合 */
+/* -------------------------------------------------- 条件付けの結合 */
 
 test('ConditioningConcat joins both sides without a separator', () => {
     const result = summarize({ prompt: {
@@ -168,7 +168,7 @@ test('a combine with a zeroed input lists parts and keeps the zeroed text unconn
     );
 });
 
-/* --------------------------------------------------- D-A6: テンプレート */
+/* --------------------------------------------------- テンプレート */
 
 test('DPRandomGenerator is a template, not a generated prompt', () => {
     const result = summarize({ prompt: {
@@ -195,7 +195,7 @@ test('a template inside a concat is a missing part and is noted', () => {
     assert.deepEqual(labels(result.unattributed), ['DPRandomGenerator (template)']);
 });
 
-/* --------------------------------------------- D-A4: 複数サンプラーの段階 */
+/* --------------------------------------------- 複数サンプラーの段階 */
 
 test('multiple samplers with different prompts get a stage label', () => {
     // 多段生成: 2 つのサンプラーが同じ出力の祖先に並ぶ。
@@ -334,7 +334,7 @@ test('a nesting-limited diamond subtree does not starve later combine parts', ()
     assert.ok(elapsed < 2000, `elapsed ${elapsed}ms`);
 });
 
-/* ------------------------------------------- D-A2 の細部（空・欠け・注記） */
+/* ------------------------------------------- 細部（空・欠け・注記） */
 
 test('an empty encoder inside a combine is concatenated as empty, not as parts', () => {
     const result = summarize({ prompt: {

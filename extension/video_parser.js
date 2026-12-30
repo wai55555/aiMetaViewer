@@ -354,7 +354,7 @@ function isPromotedVideoTag(key) {
 }
 
 /**
- * `WebM Tags` の重複を整理する（追補3）。
+ * `WebM Tags` の重複を整理する。
  *
  * - 名前付きフィールド（prompt／workflow／Description 等）へ昇格したタグは、
  *   値を落として名前（とサイズ）だけを残す。生セクションと Other Settings に
@@ -377,7 +377,7 @@ function dedupeWebmTags(metadata) {
         seen.add(key);
         if (isPromotedVideoTag(tag.name) && typeof tag.value === 'string') {
             // 値は名前付きフィールド側に全文がある。ここには「どれくらいの
-            // 大きさだったか」だけを残し、二重表示を避ける（D4）。
+            // 大きさだったか」だけを残し、二重表示を避ける。
             result.push({
                 name: tag.name,
                 length: tag.value.length,
@@ -424,9 +424,9 @@ function finalizeVideoMetadata(metadata, options = {}) {
 /**
  * エンコーダタグ族だけなら中身を捨てる（「メタデータなし」と同じ扱いにする）。
  * 他の実メタデータと同居する場合は何もしない。
- * 表示の根拠は生成シグナルか workflow シグナルだけ（原則1）。来歴（エンコーダ、
+ * 表示の根拠は生成シグナルか workflow シグナルだけ。来歴（エンコーダ、
  * 編集アプリのタグ、brand、暗号化レコード、Video Tag バケット）だけの動画は
- * 「メタデータなし」と同じ状態へ落とす（REQ-G1 / REQ-G2）。
+ * 「メタデータなし」と同じ状態へ落とす。
  * @param {Object} metadata
  * @returns {boolean} 捨てた場合 true
  */

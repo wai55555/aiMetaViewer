@@ -932,7 +932,7 @@ function mediaBoardPrimeListing() {
     mediaBoardListingPromise = (async () => {
         // カーソル（keyset）だけを使う。実測で page 指定は 200 で空配列を返すことがあり
         // （同じ URL が数分後には 100 件返る）、予備取得の当てにならないため
-        // フォールバックは持たない（R12）。
+        // フォールバックは持たない。
         if (mediaBoardGate('api') > 0) return;
         const cursor = runState.next;
         const keyset = new URLSearchParams({ tags, limit: String(MEDIA_BOARD_LISTING_LIMIT) });

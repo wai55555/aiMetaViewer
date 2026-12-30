@@ -14,7 +14,7 @@ if (window.__aiMetaViewerAbortUiModule === true) {
 }
 
 /**
- * 表示ゲートの分類器（metadata_classifier.js）。原則2 の3層分類はここが唯一の正。
+ * 表示ゲートの分類器（metadata_classifier.js）。3層分類はここが唯一の正。
  * 読み込まれていない場合だけ null を返し、呼び出し側は従来判定へ退避する。
  * @returns {Object|null}
  */
@@ -435,10 +435,10 @@ function detectGenerator(metadata, allowChunkSet = true) {
     // InvokeAI / SwarmUI JSON carriers
     if (source.invokeai_metadata || source['sd-metadata']) return 'InvokeAI';
     if (source.sui_image_params) return 'SwarmUI';
-    // 追補2: 担体（Comment／Description）に入った記録形 JSON からも帰属する。
+    // 担体（Comment／Description）に入った記録形 JSON からも帰属する。
     for (const carrier of [source.Comment, source.Description]) {
         if (typeof carrier !== 'string' || carrier.indexOf('"') < 0) continue;
-        // `"comfyui":` は ComfyUI 側の目印で、SwarmUI の根拠ではない（R2）。
+        // `"comfyui":` は ComfyUI 側の目印で、SwarmUI の根拠ではない。
         if (/"sui_image_params"\s*:/i.test(carrier)) return 'SwarmUI';
         if (/"(?:invokeai_metadata|sd-metadata)"\s*:/i.test(carrier)) return 'InvokeAI';
     }
@@ -480,7 +480,7 @@ function detectGenerator(metadata, allowChunkSet = true) {
     }
 
     // Stable Diffusion WebUI 系。ここは「根拠がある場合だけ帰属を名乗る」
-    // （REQ-G5）。A1111 の本文（Negative prompt: / Steps:）を持つ parameters が
+    // A1111 の本文（Negative prompt: / Steps:）を持つ parameters が
     // あるときだけ名乗り、根拠が無ければ空文字を返す（既定帰属をしない）。
     if (typeof source.parameters === 'string' &&
         /(?:Negative prompt:|(?:^|\n)\s*Steps:\s*\d)/.test(source.parameters)) {
@@ -498,7 +498,7 @@ function detectGenerator(metadata, allowChunkSet = true) {
  * 帰属表示のラベルを作る。
  *
  * 生成元の根拠（判定層が認めたもの）があればそれを返す。無い場合は、
- * 分類器が「能動」と認めた Software 名（英字を含む名前）だけを返す（R3）。
+ * 分類器が「能動」と認めた Software 名（英字を含む名前）だけを返す。
  * UUID・版番号のみの Software は不活性なので名乗らない。
  * @param {Object|null} metadata
  * @returns {string} - 帰属ラベル。根拠が無ければ空文字
@@ -1093,7 +1093,7 @@ function looksLikeGraphPayload(value) {
 }
 
 /**
- * 解釈経路を決める（REQ-L1）。
+ * 解釈経路を決める。
  *
  * 生成元ラベル（Tensor.art、SwarmUI 等）で経路を決めない。値の形で
  * 「グラフとして解釈できるか」「プラットフォーム記録か」を先に判定し、
@@ -1107,11 +1107,11 @@ function metadataRoute(source, generatorName) {
     const structuredParameters = parametersText !== '' && /^[{[]/.test(parametersText);
     if (looksLikeGraphPayload(source.prompt)) return 'comfyui';
     if (Boolean(source.workflow)) return 'comfyui';
-    // `parameters` に入ったグラフも同じ解釈段へ合流させる（REQ-C1）。
+    // `parameters` に入ったグラフも同じ解釈段へ合流させる。
     if (structuredParameters && looksLikeGraphPayload(parametersText)) return 'comfyui';
-    // プラットフォーム記録（形で判定する。REQ-C3）。
+    // プラットフォーム記録（形で判定する）。
     if (typeof window.ComfyUIParser?.parsePlatformRecord === 'function') {
-        // 追補2: 動画の Comment／Description 担体にも形解釈を適用する。
+        // 動画の Comment／Description 担体にも形解釈を適用する。
         for (const value of [source.generation_data, source.extraMetadata, source.Comment, source.Description]) {
             if (window.ComfyUIParser.parsePlatformRecord(value)) return 'comfyui';
         }
@@ -1220,7 +1220,7 @@ function buildSectionsInternal(metadata, options = {}) {
     const structuredParameters = parametersText !== '' && /^[{[]/.test(parametersText);
     // `parameters` は A1111 の担体。本文がグラフ／JSON でなければ従来どおり
     // A1111 経路で読む（設定行の有無は問わない）。構造を持つ値はグラフ解釈段へ
-    // 回す（REQ-C1）。
+    // 回す。
     const route = metadataRoute(source, generatorName);
     if (route === 'other' && !structuredParameters &&
         (parametersText !== '' || source.parameters_settings)) {
@@ -1602,12 +1602,12 @@ function parseA1111Grid(parameters) {
         ? parser.a1111GridRows(parameters)
         : [];
     return rows
-        // seed の -1（未設定）は表示しない（D4）。
+        // seed の -1（未設定）は表示しない。
         .filter(row => row && row.key && row.value && !isSentinelGridValue(row.key, row.value));
 }
 
 /**
- * Grid 行が「未設定」を表す番兵か（D4）。
+ * Grid 行が「未設定」を表す番兵か。
  * 判定は comfyui_parser の isSentinelValue に一本化する。
  * @param {string} key
  * @param {*} value
@@ -2467,7 +2467,7 @@ function createStealthSection(imageUrl, metadata) {
     // 移した先（本文の先頭）が見えるように、スクロールも先頭へ戻す。
     const revealResult = () => {
         // モーダル内のスクロール領域だけを対象にする。モーダル境界とページ本体
-        // より上へは辿らない（モーダル外の祖先を触らない / R13）。
+        // より上へは辿らない（モーダル外の祖先を触らない）。
         const isBoundary = node => node === document.body || node === document.documentElement ||
             Boolean(node.classList && node.classList.contains('ai-meta-modal'));
         let node = section.parentNode;
@@ -2676,7 +2676,7 @@ function createStealthSection(imageUrl, metadata) {
             return;
         }
         showSection();
-        // REQ-G6: 「既にメタデータがあるので走査しなかった」と言えるのは、
+        // 「既にメタデータがあるので走査しなかった」と言えるのは、
         // 生成系キーを持つ場合だけ。来歴・日時だけなら空の画像と同じ導線にする。
         const classifier = metadataClassifier();
         // 分類器が無いときに「生成情報あり」と決めつけない。来歴だけの画像に
@@ -2751,7 +2751,7 @@ function createStealthSection(imageUrl, metadata) {
 }
 
 // ---------------------------------------------------------------------------
-// 表示描画の上限（文書2）
+// 表示描画の上限
 //
 // 巨大なメタデータ（Base64 の埋め込み画像を含む ComfyUI workflow 等）を
 // 「全文・折り返しあり」で DOM に入れるとレイアウトが破綻する。データは捨てず、
@@ -2960,7 +2960,7 @@ async function createModal(metadata, imageUrl = null, options = {}) {
     const header = document.createElement('div');
     header.className = 'ai-meta-modal-header';
     const title = document.createElement('h2');
-    // 帰属は根拠がある場合だけ名乗る（REQ-G5）。空なら種別だけを出す。
+    // 帰属は根拠がある場合だけ名乗る。空なら種別だけを出す。
     const titleSuffix = generatorName ? ` - ${generatorName}` : '';
     title.textContent = `${mediaType === 'video' ? 'Video' : 'Image'} Metadata${titleSuffix}`;
     // Stealth（画素 LSB）から復号した記録は、テキストチャンクの記録と同じ見た目に
@@ -3089,7 +3089,7 @@ async function createModal(metadata, imageUrl = null, options = {}) {
         area.aiMetaSourceText = sourceText;
         // 表示が元データより短い（切り詰め／トークン省略）場合、その本文を編集
         // させると保存・コピーが欠けた文になる。上限が効いたセクションは
-        // 読み取り専用にし、コピーは常に元データを返す（PR前 項目3）。
+        // 読み取り専用にし、コピーは常に元データを返す。
         const displayLossy = displayText !== sourceText;
         if (isRaw) area.classList.add('ai-meta-text-area-raw');
         if (highlight && displayText) appendHighlightedText(area, displayText);
@@ -3109,7 +3109,7 @@ async function createModal(metadata, imageUrl = null, options = {}) {
 
     /**
      * コピー用の本文。描画用に切り詰めた DOM ではなく、保持している元文字列を返す
-     * （文書2 3.3）。編集された場合だけ編集後の本文を使う。
+     * 編集された場合だけ編集後の本文を使う。
      * @param {HTMLElement} area
      * @returns {string}
      */
@@ -3178,7 +3178,7 @@ async function createModal(metadata, imageUrl = null, options = {}) {
         sectionHeader.appendChild(copyBtn);
 
         // コピー本文は DOM ではなく保持している元テキストから組み立てる。
-        // 描画予算で DOM を持たない子ブロックも全文がコピーされる（文書2 3.3）。
+        // 描画予算で DOM を持たない子ブロックも全文がコピーされる。
         const readSectionCopyText = () => {
             if (sectionModelItem.children && sectionModelItem.children.length > 0) {
                 return sectionModelItem.children.map((child, index) => {
@@ -4113,7 +4113,7 @@ function observeGenericSafetensorsLinks() {
     if (!document.body) {
         debugLog('[AI Meta Viewer] document.body not found, waiting for DOMContentLoaded to start safetensors observer');
         document.addEventListener('DOMContentLoaded', () => {
-            if (!document.body) return; // R5: DOMContentLoaded後もbodyがない場合（リダイレクトページ等）は中断
+            if (!document.body) return; // DOMContentLoaded後もbodyがない場合（リダイレクトページ等）は中断
             safetensorsObserver.observe(document.body, { childList: true, subtree: true });
             debugLog('[AI Meta Viewer] Generic safetensors link observer started (deferred)');
         }, { once: true });
@@ -4692,7 +4692,7 @@ window.detectGenerator = detectGenerator;
 window.buildSections = buildSections;
 window.attributionLabel = attributionLabel;
 window.buildGrid = buildGrid;
-// 文書2 の描画上限。値を1か所に定義し、テストから参照できる形にする。
+// 描画上限。値を1か所に定義し、テストから参照できる形にする。
 window.AI_META_RENDER_LIMITS = Object.freeze({
     sectionText: SECTION_TEXT_RENDER_LIMIT,
     longToken: LONG_TOKEN_RENDER_LIMIT,

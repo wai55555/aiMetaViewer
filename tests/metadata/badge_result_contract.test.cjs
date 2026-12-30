@@ -136,7 +136,7 @@ function makeBadge(metadata, { fullFetch = null } = {}) {
     return badge;
 }
 
-/* ------------------------------------------------- REQ-B1: label contract */
+/* ------------------------------------------------- label contract */
 
 test('Level 2 labels a result with a display signal as View Metadata without a caller flag', () => {
     const context = loadBadgeController({ debugForceFullFetch: true });
@@ -201,7 +201,7 @@ test('debug off leaves the badge label untouched', () => {
     assert.equal(badge.dataset.debug, undefined);
 });
 
-/* ------------------------------------------- REQ-B2: shared result helper */
+/* ------------------------------------------- shared result helper */
 
 test('the shared classifier keeps every response shape the paths relied on', () => {
     const context = loadBadgeController();
@@ -298,7 +298,7 @@ test('the adapter callback keeps the response so the Level 2 mark survives', () 
     assert.equal(vmContext.__toMetadataResponse(null), null);
 });
 
-/* ------------------------------------------------- REQ-B3: video Level 2 */
+/* ------------------------------------------------- video Level 2 */
 
 function extractConst(source, name) {
     const pattern = new RegExp(`const\\s+${name}\\s*=\\s*[^;]+;`);

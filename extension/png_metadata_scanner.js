@@ -596,7 +596,7 @@
     }
 
     const STEALTH_INFLATE_CHUNK_SIZE = 16 * 1024;
-    // 署名プローブ（追補5 A'）。ヘッド範囲にある IDAT の先頭だけを対象にする。
+    // 署名プローブ。ヘッド範囲にある IDAT の先頭だけを対象にする。
     const PROBE_MAX_COMPRESSED_BYTES = 512 * 1024;
     const PROBE_INFLATE_CHUNK_SIZE = 8 * 1024;
     // pako へは 1 回に渡す量を小さく区切り、必要な行が揃った時点で止める。
@@ -797,7 +797,7 @@
     }
 
     /**
-     * 画素 LSB の stealth 署名だけを、既に取得済みのバイトから確認する（追補5 A'）。
+     * 画素 LSB の stealth 署名だけを、既に取得済みのバイトから確認する。
      *
      * 全文抽出はしない。IDAT の先頭を署名＋長さフィールドのビットが揃う行数まで
      * 部分展開し、署名（stealth_pnginfo／stealth_pngcomp）と長さフィールドの
@@ -2021,7 +2021,7 @@
             if (this.debugEnabled || this.forceStealth) return false;
             const keys = Object.keys(this.metadata);
             if (keys.length === 0) return false;
-            // U-5 / REQ-G6: 抑制は生成系キーに限る。Software・来歴・日時の
+            // 抑制は生成系キーに限る。Software・来歴・日時の
             // 存在では抑制しない（分類は metadata_classifier.js が正）。
             const classifier = globalObject.MetadataClassifier;
             if (classifier && typeof classifier.hasStealthGenerationCarrier === 'function') {
@@ -2428,7 +2428,7 @@
             }
             if (!this.iendSeen) return { status: STATUS_INVALID, reason: 'truncated', diagnostics };
             const metadataKeys = Object.keys(this.metadata);
-            // U-5 / REQ-G6 と同じ述語で優先を決める。来歴・日時だけの画像では
+            // 同じ述語で優先を決める。来歴・日時だけの画像では
             // 通常メタデータを優先せず、画素から回収した Stealth を返す。
             const hasGenerationCarrier = metadataKeys.length > 0 && (
                 globalObject.MetadataClassifier
@@ -2628,7 +2628,7 @@
 
     globalObject.scanPngMetadataBuffer = scanPngMetadataBuffer;
     globalObject.scanPngMetadataStream = scanPngMetadataStream;
-    // 追補5 A': 署名だけを見る軽量プローブ（background から使う）。
+    // 署名だけを見る軽量プローブ（background から使う）。
     globalObject.probeStealthSignature = probeStealthSignature;
     globalObject.PNG_METADATA_SCANNER_CONSTANTS = Object.freeze({
         MAX_PNG_DIMENSION,
