@@ -662,7 +662,7 @@ test('orphan detection keeps Brave contexts valid and flags invalidated ones', (
     assert.equal(run(undefined), true);
 });
 
-/* ------------- 再試行中の並行クリック・相乗り・孤立時の既存実体（P2） ------------- */
+/* ------------- 再試行中の並行クリック・相乗り・孤立時の既存実体 ------------- */
 
 function badgeClickHarness(context, { ensure } = {}) {
     const listeners = {};
@@ -844,7 +844,7 @@ test('an orphaned context without the module body guides a reload', async () => 
     assert.match(notices[0].textContent, /\(E-CONTEXT\)$/);
 });
 
-/* ---------------- 一過性エラーの切り分け・理由保持・孤立判定の境界（P3） */
+/* ---------------- 一過性エラーの切り分け・理由保持・孤立判定の境界 */
 
 test('a service worker transient error suggests retrying instead of a reload', async () => {
     const { context, created } = loadBadgeController();

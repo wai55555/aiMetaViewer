@@ -53,7 +53,7 @@ function loadBackgroundGate() {
     };
 }
 
-/** stream の先頭バイトを控えるラッパー（項目1）。 */
+/** stream の先頭バイトを控えるラッパー。 */
 function loadHeadTap() {
     const start = backgroundSource.indexOf('// stealth 署名プローブ用に控える先頭バイトの上限');
     const end = backgroundSource.indexOf('/**\n * 全body stream の PNG 解析を集約ゲート配下で実行する。', start);
@@ -113,10 +113,10 @@ function loadCache() {
 }
 
 // ---------------------------------------------------------------------------
-// 項目1: stealth 署名プローブが stream 経路でも発動する
+// stealth 署名プローブが stream 経路でも発動する
 // ---------------------------------------------------------------------------
 
-test('項目1: the stream tap keeps a bounded copy of the leading bytes', async () => {
+test('the stream tap keeps a bounded copy of the leading bytes', async () => {
     const { createHeadTapStream, capacity } = loadHeadTap();
     assert.equal(capacity, 1024 * 1024);
     const first = new Uint8Array(capacity).fill(0x41);
@@ -147,7 +147,7 @@ test('項目1: the stream tap keeps a bounded copy of the leading bytes', async 
     assert.equal(head[0], 0x41);
 });
 
-test('項目1: the probe matches a head captured from a streamed body', async () => {
+test('the probe matches a head captured from a streamed body', async () => {
     const context = loadScannerContext();
     const png = stealthPng(context, '{"prompt":"stream path"}');
     const { createHeadTapStream, capacity } = loadHeadTap();
@@ -174,7 +174,7 @@ test('項目1: the probe matches a head captured from a streamed body', async ()
     assert.equal(probe.signature, 'stealth_pnginfo');
 });
 
-test('項目1: the PNG stream scan passes the tapped head to the probe and drops it again', () => {
+test('the PNG stream scan passes the tapped head to the probe and drops it again', () => {
     assert.match(backgroundSource, /const tap = createHeadTapStream\(stream, PNG_STREAM_PROBE_TAP_BYTES\);/);
     assert.match(backgroundSource, /result\.streamHead = tap\.headBytes\(\);/);
     assert.match(backgroundSource, /const probeBytes = buffer \|\| scanResult\.streamHead \|\| null;/);
@@ -183,10 +183,10 @@ test('項目1: the PNG stream scan passes the tapped head to the probe and drops
 });
 
 // ---------------------------------------------------------------------------
-// 項目1b / 1d / 2 / 2b: 候補の永続化と版上げ
+// 候補の永続化と版上げ
 // ---------------------------------------------------------------------------
 
-test('項目1b: the candidate state survives a persistent cache round-trip', async () => {
+test('the candidate state survives a persistent cache round-trip', async () => {
     const { PersistentLRUCache, store } = loadCache();
     const cache = new PersistentLRUCache();
     await cache.set('https://example.test/a.png', {}, { parserState: 'stealth-candidate' });
@@ -195,7 +195,7 @@ test('項目1b: the candidate state survives a persistent cache round-trip', asy
     assert.equal(cached.cacheEntryState, 'stealth-candidate');
 });
 
-test('項目1b: the handler returns a candidate hit as a resolved candidate', () => {
+test('the handler returns a candidate hit as a resolved candidate', () => {
     // キャッシュヒットで candidate を empty に潰すと、2 回目以降の表示で
     // バッジが消える。ヒット経路で候補として返すこと。
     assert.match(backgroundSource, /const STEALTH_CANDIDATE_STATE = 'stealth-candidate';/);
@@ -208,24 +208,24 @@ test('項目1b: the handler returns a candidate hit as a resolved candidate', ()
     assert.match(backgroundSource, /parserState: STEALTH_CANDIDATE_STATE,/);
 });
 
-test('項目1b: the content page cache keeps the candidate flag', () => {
+test('the content page cache keeps the candidate flag', () => {
     assert.match(contentSource, /Object\.defineProperty\(metadata, 'stealthCandidate', \{/);
     assert.match(contentSource, /cachedMetadata\.stealthCandidate === true/);
 });
 
-test('項目1d: the scan list treats a candidate as present, not as confirmed-empty', () => {
+test('the scan list treats a candidate as present, not as confirmed-empty', () => {
     assert.match(scannerSource, /const stealthCandidate = response\?\.success === true && response\?\.stealthCandidate === true;/);
     assert.match(scannerSource, /const verifiedNotFound = !stealthCandidate/);
     assert.match(scannerSource, /meta\.stealthCandidate === true/);
 });
 
-test('項目2 / 2b: cache versions are bumped for the new gate rules', () => {
+test('cache versions are bumped for the new gate rules', () => {
     assert.match(backgroundSource, /const VIDEO_PARSER_CACHE_VERSION = 'video-parser-v3';/);
     assert.match(backgroundSource, /const PNG_SCANNER_CACHE_VERSION = 'png-scanner-v6';/);
     assert.match(backgroundSource, /const PARSER_CACHE_VERSION = 'parser-v4';/);
 });
 
-test('項目2: an entry saved by the old version is not reused', async () => {
+test('an entry saved by the old version is not reused', async () => {
     const { PersistentLRUCache, store } = loadCache();
     const cache = new PersistentLRUCache();
     await cache.set('https://example.test/old.mp4', { 'Video Tag: \u00A9too': 'Lavf60' }, {
@@ -236,16 +236,16 @@ test('項目2: an entry saved by the old version is not reused', async () => {
 });
 
 // ---------------------------------------------------------------------------
-// 項目1c: 旧 InvokeAI の `Dream` キー
+// 旧 InvokeAI の `Dream` キー
 // ---------------------------------------------------------------------------
 
-test('項目1c: Dream is a platform record key and reaches the classifier', () => {
+test('Dream is a platform record key and reaches the classifier', () => {
     assert.equal(classifier.hasDisplaySignal({ Dream: 'a fox\nSteps: 20, Sampler: Euler a' }), true);
     const entry = classifier.classifyMetadata({ Dream: 'a fox' }).entries[0];
     assert.equal(entry.category, classifier.CATEGORY.GENERATION);
 });
 
-test('項目1c: a zTXt Dream chunk is decompressed and kept', () => {
+test('a zTXt Dream chunk is decompressed and kept', () => {
     const context = loadScannerContext();
     const png = makePng(context, {
         width: 8,
@@ -260,7 +260,7 @@ test('項目1c: a zTXt Dream chunk is decompressed and kept', () => {
     assert.equal(classifier.hasDisplaySignal(result.metadata), true);
 });
 
-test('項目1c: the Dream record is interpreted by the record reader', () => {
+test('the Dream record is interpreted by the record reader', () => {
     const record = ComfyUIParser.parsePlatformRecord({ prompt: 'old invokeai prompt', steps: 20, seed: 5 });
     assert.ok(record);
     assert.equal(record.positive, 'old invokeai prompt');
@@ -339,7 +339,7 @@ test('the analysis primes the probe cache for every non-PNG format', () => {
 });
 
 // ---------------------------------------------------------------------------
-// 未決2: プローブの展開は 4KB ずつ区切り、必要行に達したら止める
+// プローブの展開は 4KB ずつ区切り、必要行に達したら止める
 // ---------------------------------------------------------------------------
 
 test('the probe feeds pako in small slices and stops once the rows are read', () => {
@@ -363,10 +363,10 @@ test('the probe feeds pako in small slices and stops once the rows are read', ()
 });
 
 // ---------------------------------------------------------------------------
-// 項目4: WebM の未完了時の状態
+// WebM の未完了時の状態
 // ---------------------------------------------------------------------------
 
-test('項目4: an incomplete WebM with provenance only stays unresolved', async () => {
+test('an incomplete WebM with provenance only stays unresolved', async () => {
     const bytes = webmFile([['ENCODER', 'Lavf60.16.100'], ['DURATION', '10.125']], { declareSegmentSize: 4096 });
     const bufferResult = extractWebmVideoMetadata(bytes, { inputComplete: false });
     assert.equal(bufferResult.parserState, 'unresolved');
@@ -377,7 +377,7 @@ test('項目4: an incomplete WebM with provenance only stays unresolved', async 
     assert.equal(streamResult.parserState, 'unresolved');
 });
 
-test('項目4: a complete WebM with provenance only confirms empty', async () => {
+test('a complete WebM with provenance only confirms empty', async () => {
     const bytes = webmFile([['ENCODER', 'Lavf60.16.100'], ['DURATION', '10.125']]);
     assert.equal(extractWebmVideoMetadata(bytes, { inputComplete: true }).parserState, 'empty-confirmed');
     const streamResult = await scanWebmVideoMetadata(
@@ -387,7 +387,7 @@ test('項目4: a complete WebM with provenance only confirms empty', async () =>
     assert.equal(streamResult.parserState, 'empty-confirmed');
 });
 
-test('項目4: a real prompt still resolves in both paths', async () => {
+test('a real prompt still resolves in both paths', async () => {
     const bytes = webmFile([['PROMPT', 'a fox under snow'], ['ENCODER', 'Lavf60.16.100']]);
     const bufferResult = extractWebmVideoMetadata(bytes, { inputComplete: false });
     assert.equal(bufferResult.parserState, 'resolved');
@@ -400,10 +400,10 @@ test('項目4: a real prompt still resolves in both paths', async () => {
 });
 
 // ---------------------------------------------------------------------------
-// 項目6: EXIF のサブIFDポインタ検証
+// EXIF のサブIFDポインタ検証
 // ---------------------------------------------------------------------------
 
-test('項目6: a bogus sub-IFD pointer that is the only path is not treated as normal', () => {
+test('a bogus sub-IFD pointer that is the only path is not treated as normal', () => {
     const extract = loadExif();
     const bogus = extract(tiffWithSubIfdPointer({ pointer: 0x4000 }));
     assert.notEqual(bogus.parserState, 'empty-confirmed');
@@ -412,14 +412,14 @@ test('項目6: a bogus sub-IFD pointer that is the only path is not treated as n
     assert.equal(bogus.parserReason, 'invalid-ifd-pointer-range');
 });
 
-test('項目6: a bogus pointer after a readable IFD is ignored', () => {
+test('a bogus pointer after a readable IFD is ignored', () => {
     const extract = loadExif();
     const result = extract(tiffWithSubIfdPointer({ pointer: 0x4000, description: 'a quiet forest' }));
     assert.equal(result.parserState, 'resolved');
     assert.equal(result.Description, 'a quiet forest');
 });
 
-test('項目6: a valid sub-IFD pointer is still followed', () => {
+test('a valid sub-IFD pointer is still followed', () => {
     const extract = loadExif();
     const result = extract(tiffWithSubIfdPointer({ pointer: null, subIfdDescription: 'nested description' }));
     assert.equal(result.parserState, 'resolved');
@@ -430,7 +430,7 @@ test('項目6: a valid sub-IFD pointer is still followed', () => {
 // Director / Guide 鎖のプロンプト帰属
 // ---------------------------------------------------------------------------
 
-test('D1: a Director prompt behind a guider chain is attributed to the positive side', () => {
+test('a Director prompt behind a guider chain is attributed to the positive side', () => {
     const graph = {
         '1': { class_type: 'MiniMaxH3Director', inputs: { prompt: 'integrated_multimodal_description:\na fox under snow' } },
         '2': { class_type: 'MiniMaxH3DirectorGuide', inputs: { conditioning: ['1', 0], image: ['5', 0] } },
@@ -447,7 +447,7 @@ test('D1: a Director prompt behind a guider chain is attributed to the positive 
     assert.deepEqual(summary.unconnected, []);
 });
 
-test('D1: a guider chain with explicit positive/negative keeps both sides', () => {
+test('a guider chain with explicit positive/negative keeps both sides', () => {
     const graph = {
         '1': { class_type: 'CLIPTextEncode', inputs: { text: 'positive prompt' } },
         '2': { class_type: 'CLIPTextEncode', inputs: { text: 'negative prompt' } },
@@ -462,7 +462,7 @@ test('D1: a guider chain with explicit positive/negative keeps both sides', () =
     assert.deepEqual(summary.negative.map(entry => entry.text), ['negative prompt']);
 });
 
-test('D1: graphs without a guider chain keep the previous route', () => {
+test('graphs without a guider chain keep the previous route', () => {
     const graph = {
         '1': { class_type: 'CLIPTextEncode', inputs: { text: 'plain prompt' } },
         '2': { class_type: 'KSampler', inputs: { positive: ['1', 0], seed: 1, steps: 20 } },
@@ -476,7 +476,7 @@ test('D1: graphs without a guider chain keep the previous route', () => {
 // プロンプト取得の残り（完全なペア優先 / 記録優先 / models の範囲）
 // ---------------------------------------------------------------------------
 
-test('D2: a record with a complete pair wins over one with a single side', () => {
+test('a record with a complete pair wins over one with a single side', () => {
     const summary = ComfyUIParser.summarize({
         extraMetadata: { prompt: 'single side only', seed: 1 },
         generation_data: { prompt: 'pair positive', negativePrompt: 'pair negative', seed: 2 },
@@ -487,7 +487,7 @@ test('D2: a record with a complete pair wins over one with a single side', () =>
     assert.equal(summary.platform.source, 'generation_data');
 });
 
-test('D2: a record pair beats a container prompt when both exist', () => {
+test('a record pair beats a container prompt when both exist', () => {
     const summary = ComfyUIParser.summarize({
         prompt: 'container prompt',
         generation_data: { prompt: 'record positive', negativePrompt: 'record negative' },
@@ -497,7 +497,7 @@ test('D2: a record pair beats a container prompt when both exist', () => {
     assert.deepEqual(summary.negative.map(entry => entry.text), ['record negative']);
 });
 
-test('D2: models and LoRAs come from the authoritative record and graphs only', () => {
+test('models and LoRAs come from the authoritative record and graphs only', () => {
     const summary = ComfyUIParser.summarize({
         generation_data: {
             prompt: 'record positive',
@@ -521,7 +521,7 @@ test('D2: models and LoRAs come from the authoritative record and graphs only', 
     assert.deepEqual(loras, ['record-lora.safetensors']);
 });
 
-test('D2: the platform wrapper is not unwrapped when the top level has record fields', () => {
+test('the platform wrapper is not unwrapped when the top level has record fields', () => {
     const record = ComfyUIParser.parsePlatformRecord({
         prompt: 'top level prompt',
         negativePrompt: 'top level negative',
@@ -531,7 +531,7 @@ test('D2: the platform wrapper is not unwrapped when the top level has record fi
     assert.equal(record.positive, 'top level prompt');
 });
 
-test('D2: a double-encoded wrapper value is unwrapped', () => {
+test('a double-encoded wrapper value is unwrapped', () => {
     const record = ComfyUIParser.parsePlatformRecord({
         sui_image_params: JSON.stringify({ prompt: 'double encoded', negativeprompt: 'neg', steps: 12 }),
     });
@@ -544,14 +544,14 @@ test('D2: a double-encoded wrapper value is unwrapped', () => {
 // Generator は来歴 / 弱いキーの JSON 昇格を止める
 // ---------------------------------------------------------------------------
 
-test('D3: the Generator key is provenance, not a generation record', () => {
+test('the Generator key is provenance, not a generation record', () => {
     const entry = classifier.classifyMetadata({ Generator: 'Stable Diffusion' }).entries[0];
     assert.equal(entry.category, classifier.CATEGORY.PROVENANCE);
     assert.equal(classifier.hasDisplaySignal({ Generator: 'Stable Diffusion' }), false);
     assert.equal(classifier.hasDisplaySignal({ Generator: 'Stable Diffusion', prompt: 'a fox' }), true);
 });
 
-test('D3: a single weak JSON key never promotes a caption', () => {
+test('a single weak JSON key never promotes a caption', () => {
     for (const value of [
         '{"prompt":"a cat on a sofa"}',
         '{"seed":1234}',
@@ -563,7 +563,7 @@ test('D3: a single weak JSON key never promotes a caption', () => {
     assert.equal(classifier.hasGenerationText({ prompt: 'a cat on a sofa' }), false);
 });
 
-test('D3: two weak keys or one strong key promote', () => {
+test('two weak keys or one strong key promote', () => {
     assert.equal(classifier.hasGenerationText('{"prompt":"a cat","steps":20}'), true);
     assert.equal(classifier.hasGenerationText('{"seed":1,"sampler":"euler"}'), true);
     for (const value of [
@@ -583,26 +583,26 @@ test('D3: two weak keys or one strong key promote', () => {
 // 番兵の適用範囲 / WebM 昇格タグのサイズ
 // ---------------------------------------------------------------------------
 
-test('D4: seed sentinels are dropped in every numeric spelling', () => {
+test('seed sentinels are dropped in every numeric spelling', () => {
     for (const value of [-1, '-1', '-1.0', '-1.00']) {
         assert.equal(ComfyUIParser.isSentinelValue('Seed', value), true, String(value));
     }
     assert.equal(ComfyUIParser.isSentinelValue('Seed', 1234), false);
 });
 
-test('D4: negative values of other fields are kept', () => {
+test('negative values of other fields are kept', () => {
     // LoRA 強度などの正当な -1 は落とさない。
     assert.equal(ComfyUIParser.isSentinelValue('LoRA', '-1'), false);
     assert.equal(ComfyUIParser.isSentinelValue('Denoise', '-1'), false);
     assert.equal(ComfyUIParser.isSentinelValue('CFG', '-1'), false);
 });
 
-test('D4: a seed sentinel never reaches the grid', () => {
+test('a seed sentinel never reaches the grid', () => {
     const summary = ComfyUIParser.summarize({ parameters: 'a fox\nSteps: 20, Sampler: Euler a, Seed: -1.00' });
     assert.equal(summary.grid.some(row => row.key === 'Seed'), false);
 });
 
-test('D4: a promoted WebM tag keeps its size instead of the duplicated value', () => {
+test('a promoted WebM tag keeps its size instead of the duplicated value', () => {
     // 実サンプル同様、空白を含む本文（空白なし1トークンは既知の制限で来歴に落ちる）。
     const prompt = 'a fox under snow '.repeat(18).trim();
     const bytes = webmFile([['PROMPT', prompt]]);
@@ -614,7 +614,7 @@ test('D4: a promoted WebM tag keeps its size instead of the duplicated value', (
     assert.equal(metadata.prompt, prompt);
 });
 
-test('D4: the ui grid routes apply the same sentinel rule', () => {
+test('the ui grid routes apply the same sentinel rule', () => {
     const ui = fs.readFileSync(path.join(REPO, 'extension/ui.js'), 'utf8');
     const context = vm.createContext({
         console,
@@ -644,7 +644,7 @@ test('D4: the ui grid routes apply the same sentinel rule', () => {
 // 前作業分の残り
 // ---------------------------------------------------------------------------
 
-test('D5: the video pending queue compares identity keys, not full URLs', () => {
+test('the video pending queue compares identity keys, not full URLs', () => {
     const ui = fs.readFileSync(path.join(REPO, 'extension/ui.js'), 'utf8');
     const drain = ui.slice(ui.indexOf('function drainVideoAnalyses()'), ui.indexOf('function videoAnalysisCandidates'));
     assert.equal(drain.includes('videoSelectedSources.get(element) !== entry.url'), false);
@@ -652,7 +652,7 @@ test('D5: the video pending queue compares identity keys, not full URLs', () => 
     assert.equal(drain.includes('videoSourceKey(videoSelectedSources.get(element)) === videoSourceKey(entry.url)'), true);
 });
 
-test('D5: the media board alias writes are guarded like the primary key', () => {
+test('the media board alias writes are guarded like the primary key', () => {
     const { store, cache } = loadMediaBoardStore();
     const md5 = 'a'.repeat(32);
     const now = Date.now();
@@ -670,17 +670,17 @@ test('D5: the media board alias writes are guarded like the primary key', () => 
     assert.equal(freshCache.cache.get(`md5:${md5}`), first, 'the alias keeps the live record');
 });
 
-test('D5: the analysis-pending state does not stick while the API is rate limited', () => {
+test('the analysis-pending state does not stick while the API is rate limited', () => {
     const adapters = fs.readFileSync(path.join(REPO, 'extension/adapters.js'), 'utf8');
     assert.match(adapters, /mediaBoardDebug\('api gated', \{ key, waitMs: mediaBoardGate\('api'\) \}\);/);
 });
 
-test('D5: the permanent diagnostics logging is gone', () => {
+test('the permanent diagnostics logging is gone', () => {
     assert.equal(contentSource.includes('diag-v2'), false);
     assert.equal(contentSource.includes('[AI Meta Viewer] file response'), false);
 });
 
-test('D5: the range validator keeps its kind and compares the matching header', () => {
+test('the range validator keeps its kind and compares the matching header', () => {
     assert.match(backgroundSource, /rangeValidator = \{ kind: 'etag', value: strongEtag \};/);
     assert.match(backgroundSource, /rangeValidator = \{ kind: 'last-modified', value: dateValidator \};/);
     assert.match(backgroundSource, /const observedValidator = response\.headers\.get\(rangeValidator\.kind\);/);

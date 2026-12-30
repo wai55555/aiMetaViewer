@@ -124,13 +124,13 @@ const A1111 = 'a fox under snow\nNegative prompt: blurry\nSteps: 20, Sampler: Eu
 // 来歴だけの動画は表示しない
 // ---------------------------------------------------------------------------
 
-test('REQ-G1: Lavf encoder tag alone never resolves a video', () => {
+test('Lavf encoder tag alone never resolves a video', () => {
     const metadata = extractMp4(makeMdtaMp4([['\u00A9too', 'Lavf62.12.103']]));
     assert.equal(metadata.parserState, 'empty-confirmed');
     assert.deepEqual(Object.keys(metadata), []);
 });
 
-test('REQ-G1: editing-app encode settings (bitrate/maxrate/hw flag) never resolve a video', () => {
+test('editing-app encode settings (bitrate/maxrate/hw flag) never resolve a video', () => {
     // ケース1/11: 編集アプリが書き残すエンコード設定だけの動画。
     const metadata = extractMp4(makeMdtaMp4([
         ['bitrate', '12000k'],
@@ -142,7 +142,7 @@ test('REQ-G1: editing-app encode settings (bitrate/maxrate/hw flag) never resolv
     assert.deepEqual(Object.keys(metadata), []);
 });
 
-test('REQ-G1: an editing-app internal-state JSON caption is provenance, not a record', () => {
+test('an editing-app internal-state JSON caption is provenance, not a record', () => {
     const metadata = extractMp4(makeMdtaMp4([
         ['description', '{"project":"timeline.prproj","sequence":4,"export":"h264"}'],
         ['\u00A9too', 'Lavf60.3.100'],
@@ -151,7 +151,7 @@ test('REQ-G1: an editing-app internal-state JSON caption is provenance, not a re
     assert.deepEqual(Object.keys(metadata), []);
 });
 
-test('REQ-G1: incomplete input with provenance only stays unresolved (never resolved)', async () => {
+test('incomplete input with provenance only stays unresolved (never resolved)', async () => {
     const bytes = makeMdtaMp4([['\u00A9too', 'Lavf58.45.100']]);
     const partial = extractVideoMetadata(bytes, { inputComplete: false, totalSize: bytes.length + 4096 });
     assert.notEqual(partial.parserState, 'resolved');
@@ -162,7 +162,7 @@ test('REQ-G1: incomplete input with provenance only stays unresolved (never reso
 // `Video Tag:` バケットは表示を成立させない
 // ---------------------------------------------------------------------------
 
-test('REQ-G2: the Video Tag bucket alone never resolves a video', () => {
+test('the Video Tag bucket alone never resolves a video', () => {
     // `model`/`description` のように解釈済みの葉へ落ちるキーではなく、
     // 解釈できない残りだけの動画（未解釈バケット）を使う。
     const metadata = extractMp4(makeMdtaMp4([
@@ -173,7 +173,7 @@ test('REQ-G2: the Video Tag bucket alone never resolves a video', () => {
     assert.deepEqual(Object.keys(metadata), []);
 });
 
-test('REQ-G2: case19 shape (brands + encrypted records + encoder) is not displayed', () => {
+test('case19 shape (brands + encrypted records + encoder) is not displayed', () => {
     // ケース19: ftyp の構造フィールドが mdta へ複写され、復号できない
     // 暗号化レコードが同居する動画。
     const metadata = extractMp4(makeMdtaMp4([
@@ -188,7 +188,7 @@ test('REQ-G2: case19 shape (brands + encrypted records + encoder) is not display
     assert.deepEqual(Object.keys(metadata), []);
 });
 
-test('REQ-G2: case20 (six editor-specific Video Tags) is the same bucket, so no display', () => {
+test('case20 (six editor-specific Video Tags) is the same bucket, so no display', () => {
     // ケース20: vicut 系の編集アプリが書き残す6件。キー名の列挙では際限がない
     // ため、バケット単位で扱う。
     const metadata = extractMp4(makeMdtaMp4([
@@ -203,7 +203,7 @@ test('REQ-G2: case20 (six editor-specific Video Tags) is the same bucket, so no 
     assert.deepEqual(Object.keys(metadata), []);
 });
 
-test('REQ-G2: a real prompt next to the Video Tag bucket keeps both entries', () => {
+test('a real prompt next to the Video Tag bucket keeps both entries', () => {
     const metadata = extractMp4(makeMdtaMp4([
         ['prompt', A1111],
         ['com.apple.quicktime.make', 'Apple'],
@@ -216,7 +216,7 @@ test('REQ-G2: a real prompt next to the Video Tag bucket keeps both entries', ()
     assert.equal(metadata['Video Tag: \u00A9too'], 'Lavf62.12.103');
 });
 
-test('REQ-G2: the already-shipped encoder-only fixtures still confirm empty', async () => {
+test('the already-shipped encoder-only fixtures still confirm empty', async () => {
     const bytes = makeMdtaMp4([['\u00A9too', 'Lavf58.45.100']]);
     const scanned = await scanMp4VideoMetadata(
         async (offset, length) => bytes.subarray(offset, offset + length),
@@ -269,7 +269,7 @@ function makeWebmTags(entries) {
 // Software は値の形で分類する
 // ---------------------------------------------------------------------------
 
-test('REQ-G3: Software alone is never a display signal (named / version / UUID)', () => {
+test('Software alone is never a display signal (named / version / UUID)', () => {
     for (const value of ['Adobe Photoshop 26.4', '26.4', '3f2a0b1c-1111-2222-3333-444455556666']) {
         const metadata = { Software: value };
         assert.equal(classifier.hasDisplaySignal(metadata), false, value);
@@ -279,7 +279,7 @@ test('REQ-G3: Software alone is never a display signal (named / version / UUID)'
     }
 });
 
-test('REQ-G3: only a named Software value stays active for attribution', () => {
+test('only a named Software value stays active for attribution', () => {
     assert.equal(classifier.classifySoftware('Adobe Photoshop 26.4').active, true);
     assert.equal(classifier.classifySoftware('Adobe Photoshop 26.4').toolName, 'Adobe Photoshop 26.4');
     assert.equal(classifier.classifySoftware('26.4').active, false);
@@ -288,7 +288,7 @@ test('REQ-G3: only a named Software value stays active for attribution', () => {
     assert.equal(classifier.classifySoftware(undefined).active, false);
 });
 
-test('REQ-G3: Software plus a valid parameters block is displayed', () => {
+test('Software plus a valid parameters block is displayed', () => {
     const metadata = { Software: '26.4', parameters: A1111 };
     assert.equal(classifier.hasDisplaySignal(metadata), true);
 });
@@ -297,7 +297,7 @@ test('REQ-G3: Software plus a valid parameters block is displayed', () => {
 // 日時キーは来歴
 // ---------------------------------------------------------------------------
 
-test('REQ-G4: date keys are provenance and never a display signal', () => {
+test('date keys are provenance and never a display signal', () => {
     for (const key of ['date:create', 'date:modify', 'CreateDate', 'ModifyDate', 'DateTimeOriginal']) {
         const metadata = { [key]: '2024-05-06T07:08:09+00:00' };
         assert.equal(classifier.hasDisplaySignal(metadata), false, key);
@@ -310,7 +310,7 @@ test('REQ-G4: date keys are provenance and never a display signal', () => {
     assert.equal(classifier.isDateValue('yesterday'), false);
 });
 
-test('REQ-G4: date keys do not suppress the Stealth scan', () => {
+test('date keys do not suppress the Stealth scan', () => {
     const context = loadScannerContext();
     const png = stealthPng(context, '{"prompt":"from pixels"}', [
         textChunk(context, 'date:create', '2024-05-06T07:08:09+00:00'),
@@ -321,7 +321,7 @@ test('REQ-G4: date keys do not suppress the Stealth scan', () => {
     assert.match(result.metadata['Stealth PNG Info (Alpha)'], /from pixels/);
 });
 
-test('REQ-G4: a generation key still suppresses the Stealth scan (U-5)', () => {
+test('a generation key still suppresses the Stealth scan', () => {
     const context = loadScannerContext();
     const png = stealthPng(context, '{"prompt":"from pixels"}', [
         textChunk(context, 'parameters', A1111),
@@ -335,14 +335,14 @@ test('REQ-G4: a generation key still suppresses the Stealth scan (U-5)', () => {
 // Description の昇格は生成パターンのみ
 // ---------------------------------------------------------------------------
 
-test('REQ-G5: a natural-language caption is descriptive, an A1111 text is generation', () => {
+test('a natural-language caption is descriptive, an A1111 text is generation', () => {
     assert.equal(classifier.hasDisplaySignal({ Description: 'a quiet forest at dawn' }), false);
     assert.equal(classifier.hasDisplaySignal({ Description: A1111 }), true);
     assert.equal(classifier.hasDisplaySignal({ Comment: '{"prompt":"cat","steps":20}' }), true);
     assert.equal(classifier.hasDisplaySignal({ Description: 'Job ID: 1234 --ar 2:1' }), true);
 });
 
-test('REQ-G5: case13 (ad copy + URL bearing encoder tag) is not displayed', () => {
+test('case13 (ad copy + URL bearing encoder tag) is not displayed', () => {
     const metadata = extractMp4(makeMdtaMp4([
         ['description', 'Create stunning AI videos with our free generator — https://example.test/app'],
         ['encoder', 'Lavf60.16.100 (https://example.test/encoder)'],
@@ -350,7 +350,7 @@ test('REQ-G5: case13 (ad copy + URL bearing encoder tag) is not displayed', () =
     assert.equal(metadata.parserState, 'empty-confirmed');
 });
 
-test('REQ-G5: case18 (conversion credit + Lavf) is not displayed', () => {
+test('case18 (conversion credit + Lavf) is not displayed', () => {
     const metadata = extractMp4(makeMdtaMp4([
         ['description', 'Converted with HandBrake 1.7.2 — video-tool.example'],
         ['\u00A9too', 'Lavf60.16.100'],
@@ -358,7 +358,7 @@ test('REQ-G5: case18 (conversion credit + Lavf) is not displayed', () => {
     assert.equal(metadata.parserState, 'empty-confirmed');
 });
 
-test('REQ-G5: a caption next to a generation record is kept in Other Settings', () => {
+test('a caption next to a generation record is kept in Other Settings', () => {
     const metadata = extractMp4(makeMdtaMp4([
         ['prompt', A1111],
         ['description', 'a quiet forest at dawn'],
@@ -372,7 +372,7 @@ test('REQ-G5: a caption next to a generation record is kept in Other Settings', 
 // 署名・不透明レコードは来歴
 // ---------------------------------------------------------------------------
 
-test('REQ-G7: signature / hash labels are provenance, not prompts', () => {
+test('signature / hash labels are provenance, not prompts', () => {
     for (const value of ['Signature: MEUCIQD...', 'Hash: 9f2c1a', 'SHA256: 9f2c1a...']) {
         const metadata = { Description: value };
         assert.equal(classifier.hasDisplaySignal(metadata), false, value);
@@ -380,7 +380,7 @@ test('REQ-G7: signature / hash labels are provenance, not prompts', () => {
     }
 });
 
-test('REQ-G7: a long opaque Base64 token is provenance and is kept verbatim', () => {
+test('a long opaque Base64 token is provenance and is kept verbatim', () => {
     const token = 'A'.repeat(150);
     assert.equal(classifier.isOpaqueToken(token), true);
     assert.equal(classifier.isOpaqueToken('short'), false);
@@ -395,7 +395,7 @@ test('REQ-G7: a long opaque Base64 token is provenance and is kept verbatim', ()
     assert.equal(metadata['Video Tag: Signature'], token);
 });
 
-test('REQ-G7: signature plus Lavf alone is not displayed', () => {
+test('signature plus Lavf alone is not displayed', () => {
     const metadata = extractMp4(makeMdtaMp4([
         ['description', 'Signature: MEUCIQDexample'],
         ['\u00A9too', 'Lavf58.45.100'],

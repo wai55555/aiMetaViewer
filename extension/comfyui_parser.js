@@ -798,7 +798,7 @@
     const MAX_RESOLVED_TEXT_LENGTH = 65536;
 
     //
-    // LoRA tables (catalogue §3.10). Same rule as text: only verified
+    // LoRA tables. Same rule as text: only verified
     // class_type strings are listed, and nothing is guessed.
     //
     const LORA_RESOLVERS = new Map();
@@ -917,7 +917,7 @@
     }
     const NAMED_DELIMITERS = Object.freeze({ none: '', space: ' ', comma: ', ', newline: '\n', 'new line': '\n' });
 
-    // Keys an unknown node may use to hold prompt text (catalogue §4.1).
+    // Keys an unknown node may use to hold prompt text.
     // A bare `value` is deliberately absent: widget-value nodes (PrimitiveString,
     // PrimitiveInt, math helpers, ...) all carry their payload there, and reading
     // it as a prompt is what displayed a dimension formula as a prompt
@@ -1492,7 +1492,7 @@
             // A generic "CONDITIONING" output can still be resolved when the
             // node's own schema is verified (ControlNetApplyAdvanced, the
             // efficiency loaders, ...). The slot table is what makes that
-            // safe; a bare link position never is (catalogue §0.3).
+            // safe; a bare link position never is.
             const declaredSlots = OUTPUT_SLOTS.get(normalizeResolverType(node?.type));
             if (declaredSlots && hasSlot &&
                 (declaredSlots[slot] === 'positive' || declaredSlots[slot] === 'negative')) {
@@ -1732,7 +1732,7 @@
                     addTemplate(template);
                 }
             } else {
-                // Catalogue §4.1: an unknown node holding prompt text in a
+                // An unknown node holding prompt text in a
                 // known key is adopted only when it was reached through a
                 // known consumer (that is how we got here).
                 text = genericTextField(node);

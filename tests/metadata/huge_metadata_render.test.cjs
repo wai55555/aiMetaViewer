@@ -454,7 +454,7 @@ test('raw sections keep their line breaks but wrap long lines', async () => {
 // 上限で切り詰めたセクションは編集させない（コピーの不整合解消）
 // ---------------------------------------------------------------------------
 
-test('項目3: a display-limited section is read-only and copies the full source', async () => {
+test('a display-limited section is read-only and copies the full source', async () => {
     const { context, document, clipboard } = loadUi();
     const metadata = hugeMetadata();
     const overlay = await openModal(context, document, metadata);
@@ -470,7 +470,7 @@ test('項目3: a display-limited section is read-only and copies the full source
     assert.equal(clipboard[0], metadata.workflow);
 });
 
-test('項目3: a normal section stays editable and copies the edited text', async () => {
+test('a normal section stays editable and copies the edited text', async () => {
     const { context, document, clipboard } = loadUi();
     // A1111 の positive は編集可能なセクション（ComfyUI の要約は読み取り専用）。
     const overlay = await openModal(context, document, {
@@ -493,7 +493,7 @@ test('項目3: a normal section stays editable and copies the edited text', asyn
 // Other Settings も raw 表示（pre ＋横スクロール）
 // ---------------------------------------------------------------------------
 
-test('項目5: Other Settings renders with the raw (non-wrapping) class', async () => {
+test('Other Settings renders with the raw (non-wrapping) class', async () => {
     const { context, document } = loadUi();
     const overlay = await openModal(context, document, {
         generator: 'ComfyUI',
@@ -511,7 +511,7 @@ test('項目5: Other Settings renders with the raw (non-wrapping) class', async 
 // Stealth 結果も上限つき描画経路を通る
 // ---------------------------------------------------------------------------
 
-test('項目5b: the stealth result is rendered through the bounded path', async () => {
+test('the stealth result is rendered through the bounded path', async () => {
     const hugePayload = '{"prompt":"' + 's'.repeat(90000) + '"}';
     const { context, document } = loadUi({
         probePngInfo: () => ({ success: true, format: 'png', colorType: 6, bitDepth: 8, stealthEligible: true }),
@@ -546,7 +546,7 @@ test('項目5b: the stealth result is rendered through the bounded path', async 
 });
 
 // ---------------------------------------------------------------------------
-// 未決4: メタデータ書き戻しも上限つき表示に引きずられない
+// メタデータ書き戻しも上限つき表示に引きずられない
 // ---------------------------------------------------------------------------
 
 const WRITE_SETTINGS = { advancedModeEnabled: true, enableExperimentalWriting: true };
@@ -558,7 +558,7 @@ function clickUpdateAndDownload(overlay) {
     button.click();
 }
 
-test('未決4: a display-limited section is written back from the full source', async () => {
+test('a display-limited section is written back from the full source', async () => {
     const writes = [];
     const { context, document } = loadUi({}, { settings: WRITE_SETTINGS, writes });
     const longPositive = 'a'.repeat(70000);
@@ -577,7 +577,7 @@ test('未決4: a display-limited section is written back from the full source', 
     assert.equal(writes[0].metadata.positive, longPositive);
 });
 
-test('未決4: an edited section is written back with the edited text', async () => {
+test('an edited section is written back with the edited text', async () => {
     const writes = [];
     const { context, document } = loadUi({}, { settings: WRITE_SETTINGS, writes });
     const overlay = await openModal(context, document, {
@@ -595,10 +595,10 @@ test('未決4: an edited section is written back with the edited text', async ()
 });
 
 // ---------------------------------------------------------------------------
-// 残件（描画の細部）
+// 描画の細部
 // ---------------------------------------------------------------------------
 
-test('R8: child blocks share one section budget', async () => {
+test('child blocks share one section budget', async () => {
     const { context, document } = loadUi();
     // 30,000 文字の正プロンプトを 4 本。合計 120,000 文字で 1 セクション上限を超える。
     const longPrompt = index => `${'word '.repeat(6000)}prompt-${index}`;
@@ -623,7 +623,7 @@ test('R8: child blocks share one section budget', async () => {
     assert.match(section.textContent, /block\(s\) not rendered/);
 });
 
-test('R9: truncation never splits a surrogate pair', () => {
+test('truncation never splits a surrogate pair', () => {
     const { context } = loadUi();
     const limit = context.AI_META_RENDER_LIMITS.sectionText;
     // 境界のちょうど 1 文字目が上位サロゲートになるように組む。
@@ -637,7 +637,7 @@ test('R9: truncation never splits a surrogate pair', () => {
     assert.match(rendered, /display limited/);
 });
 
-test('R10: the token note reports the original token length', () => {
+test('the token note reports the original token length', () => {
     const { context } = loadUi();
     const token = 'x'.repeat(100000);
     const rendered = context.buildSectionDisplayText(token);
@@ -646,7 +646,7 @@ test('R10: the token note reports the original token length', () => {
     assert.equal(rendered.includes('[65536 characters]'), false);
 });
 
-test('未決4: section truncation (not token elision) makes a section read-only', async () => {
+test('section truncation (not token elision) makes a section read-only', async () => {
     const writes = [];
     const { context, document } = loadUi({}, { settings: WRITE_SETTINGS, writes });
     // 2,000 文字超のトークンを含めず、総量だけで上限を超える本文。
@@ -680,7 +680,7 @@ test('長いトークンの省略境界（2000 / 2001 文字）', () => {
     assert.match(context.buildSectionDisplayText(at2001), /\[2001 characters\]/);
 });
 
-test('未決4: Copy and Copy All keep children that the render budget skipped', async () => {
+test('Copy and Copy All keep children that the render budget skipped', async () => {
     const { context, document, clipboard } = loadUi();
     // 1 セクションの子ブロック合計が 65,536 文字を超える（各 30,000 文字 × 4）。
     const texts = ['a', 'b', 'c', 'd'].map((letter, childIndex) =>
@@ -723,7 +723,7 @@ test('未決4: Copy and Copy All keep children that the render budget skipped', 
     }
 });
 
-test('未決4: a long literal from a direct encoder is copied in full', async () => {
+test('a long literal from a direct encoder is copied in full', async () => {
     const { context, document, clipboard } = loadUi();
     // エンコーダー直書きの長い本文。表示は上限で切り詰めるが、コピーは全文。
     const literal = Array.from({ length: 14000 }, (_, index) => `tag${index}`).join(' ');

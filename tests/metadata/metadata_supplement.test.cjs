@@ -5,7 +5,7 @@
  * 担体の形解釈を動画経路にも適用（ケース25）
  * WebM Tags の値の重複排除（ケース27。条件付け鎖の帰属は記録のみ）
  * 表示述語の固定（未知キー・カメラ EXIF は表示しない）
- * 正ゲート化と stealth の到達可能性（署名プローブ A'、ケース32）
+ * 正ゲート化と stealth の到達可能性（署名プローブ、ケース32）
  */
 'use strict';
 
@@ -87,7 +87,7 @@ const SWARM_RECORD = JSON.stringify({
 // WebM Tags はバケット（ケース23）
 // ---------------------------------------------------------------------------
 
-test('追補1: WebM tags made of brands, VIDEOAI, encoders and duration are not displayed', () => {
+test('WebM tags made of brands, VIDEOAI, encoders and duration are not displayed', () => {
     // ケース23: brand 3件＋Topaz Video AI の処理記録＋ENCODER 2件＋HANDLER_NAME＋
     // DURATION。AI 処理の記録だが、プロンプトでも生成パラメータでもない。
     const bytes = webmFile([
@@ -105,7 +105,7 @@ test('追補1: WebM tags made of brands, VIDEOAI, encoders and duration are not 
     assert.deepEqual(Object.keys(metadata), []);
 });
 
-test('追補1: the WebM Tags key alone never establishes a display', () => {
+test('the WebM Tags key alone never establishes a display', () => {
     // タグ配列そのものは未解釈タグの集合であり、単独では表示の根拠にならない。
     assert.equal(classifier.hasDisplaySignal({ 'WebM Tags': [{ name: 'ENCODER', value: 'Lavf60' }] }), false);
     assert.equal(classifier.hasDisplaySignal({ 'WebM Tags': [{ name: 'PROMPT', value: 'a fox' }] }), true);
@@ -115,7 +115,7 @@ test('追補1: the WebM Tags key alone never establishes a display', () => {
 // 担体の形解釈を動画経路にも適用する（ケース25）
 // ---------------------------------------------------------------------------
 
-test('追補2: a SwarmUI record in a WebM COMMENT tag is interpreted, not dumped', () => {
+test('a SwarmUI record in a WebM COMMENT tag is interpreted, not dumped', () => {
     const bytes = webmFile([
         ['COMMENT', SWARM_RECORD],
         ['ENCODER', 'Lavf60.16.100'],
@@ -133,12 +133,12 @@ test('追補2: a SwarmUI record in a WebM COMMENT tag is interpreted, not dumped
     assert.equal(record.grid.find(row => row.key === 'Steps').value, '26');
 });
 
-test('追補2: the record-shaped Description is a generation signal for the display gate', () => {
+test('the record-shaped Description is a generation signal for the display gate', () => {
     const metadata = extractWebmVideoMetadata(webmFile([['COMMENT', SWARM_RECORD]]), { inputComplete: true });
     assert.equal(classifier.hasDisplaySignal(metadata), true);
 });
 
-test('追補2: the modal shows the record prompts with their origin instead of the JSON', () => {
+test('the modal shows the record prompts with their origin instead of the JSON', () => {
     const context = { window: { ComfyUIParser, MetadataClassifier: classifier }, console };
     vm.runInNewContext(uiSource, context, { filename: 'ui.js' });
     const metadata = { Description: SWARM_RECORD, 'WebM Tags': [{ name: 'COMMENT', value: SWARM_RECORD, promoted: true }] };
@@ -161,7 +161,7 @@ test('追補2: the modal shows the record prompts with their origin instead of t
 // WebM Tags の値の重複排除（ケース27）
 // ---------------------------------------------------------------------------
 
-test('追補3: promoted WebM tags keep their name and drop the duplicated value', () => {
+test('promoted WebM tags keep their name and drop the duplicated value', () => {
     const prompt = 'p'.repeat(31 * 1024);
     const workflow = `{"nodes":[],"padding":"${'w'.repeat(80 * 1024)}"}`;
     const metadata = extractWebmVideoMetadata(webmFile([
@@ -191,7 +191,7 @@ test('追補3: promoted WebM tags keep their name and drop the duplicated value'
     assert.equal(metadata['WebM Tags'].find(tag => tag.name === 'ENCODER').value, 'Lavf60.16.100');
 });
 
-test('追補3: the Other Settings section no longer repeats the promoted payload', () => {
+test('the Other Settings section no longer repeats the promoted payload', () => {
     const workflow = `{"nodes":[],"padding":"${'w'.repeat(60 * 1024)}"}`;
     const metadata = extractWebmVideoMetadata(webmFile([
         ['PROMPT', 'a fox under snow'],
@@ -214,7 +214,7 @@ test('追補3: the Other Settings section no longer repeats the promoted payload
 // 表示述語の固定
 // ---------------------------------------------------------------------------
 
-test('追補4: unknown keys alone never establish a display', () => {
+test('unknown keys alone never establish a display', () => {
     for (const metadata of [
         { Title: 'sunset over the bay' },
         { Title: 'x', Author: 'someone' },
@@ -229,7 +229,7 @@ test('追補4: unknown keys alone never establish a display', () => {
     }
 });
 
-test('追補4: camera EXIF alone never establishes a display', () => {
+test('camera EXIF alone never establishes a display', () => {
     const cameraExif = {
         Make: 'Canon',
         Model: 'Canon EOS R5',
@@ -249,7 +249,7 @@ test('追補4: camera EXIF alone never establishes a display', () => {
     assert.equal(classifier.hasDisplaySignal(cameraExif), false);
 });
 
-test('追補4: the background gate uses the same predicate for both fixtures', () => {
+test('the background gate uses the same predicate for both fixtures', () => {
     const gate = loadBackgroundGate();
     for (const metadata of [
         { Title: 'sunset over the bay', Author: 'someone' },
@@ -266,7 +266,7 @@ test('追補4: the background gate uses the same predicate for both fixtures', (
     }
 });
 
-test('追補4: known generation forms still display', () => {
+test('known generation forms still display', () => {
     // ケース25 の記録形、ケース9 のグラフ、A1111 の parameters。
     assert.equal(classifier.hasDisplaySignal({ Description: SWARM_RECORD }), true);
     assert.equal(classifier.hasDisplaySignal({
@@ -323,7 +323,7 @@ function stealthPng(context, text, { beforeIdat = [], colorType = 6, width = 64,
     });
 }
 
-test('追補5: the signature probe matches a PNG whose pixels carry stealth', () => {
+test('the signature probe matches a PNG whose pixels carry stealth', () => {
     const context = loadScannerContext();
     const png = stealthPng(context, '{"prompt":"from pixels"}', {
         beforeIdat: [textChunk(context, 'XML:com.adobe.xmp', '<x:xmpmeta/>')],
@@ -336,7 +336,7 @@ test('追補5: the signature probe matches a PNG whose pixels carry stealth', ()
     assert.equal(probe.bitLength, '{"prompt":"from pixels"}'.length * 8);
 });
 
-test('追補5: the probe stays silent for images without the signature', () => {
+test('the probe stays silent for images without the signature', () => {
     const context = loadScannerContext();
     const plain = makePng(context, {
         width: 64,
@@ -347,7 +347,7 @@ test('追補5: the probe stays silent for images without the signature', () => {
     assert.equal(context.probeStealthSignature(exactArrayBuffer(plain)), null);
 });
 
-test('追補5: the probe skips the layouts the extractor does not support', () => {
+test('the probe skips the layouts the extractor does not support', () => {
     const context = loadScannerContext();
     // alpha を持たない PNG（colorType 0）は対象外。
     const gray = makePng(context, {
@@ -363,7 +363,7 @@ test('追補5: the probe skips the layouts the extractor does not support', () =
     assert.equal(context.probeStealthSignature(exactArrayBuffer(stealth.subarray(0, 20))), null);
 });
 
-test('追補5: the probe reads gray+alpha PNGs as well', () => {
+test('the probe reads gray+alpha PNGs as well', () => {
     const context = loadScannerContext();
     const png = stealthPng(context, '{"prompt":"gray alpha"}', { colorType: 4 });
     const probe = context.probeStealthSignature(exactArrayBuffer(png));
@@ -371,7 +371,7 @@ test('追補5: the probe reads gray+alpha PNGs as well', () => {
     assert.equal(probe.matched, true);
 });
 
-test('追補5: a large non-stealth PNG is not decompressed in full', () => {
+test('a large non-stealth PNG is not decompressed in full', () => {
     const context = loadScannerContext();
     const width = 800;
     const height = 800;
@@ -422,7 +422,7 @@ test('追補5: a large non-stealth PNG is not decompressed in full', () => {
     );
 });
 
-test('追補5: the display gate keeps a stealth candidate visible', () => {
+test('the display gate keeps a stealth candidate visible', () => {
     const gate = loadBackgroundGate();
     const result = gate.applyMetadataDisplayGate({
         success: true,
@@ -436,7 +436,7 @@ test('追補5: the display gate keeps a stealth candidate visible', () => {
     assert.ok(result.metadata['XML:com.adobe.xmp'], 'provenance stays available in Other Settings');
 });
 
-test('追補5: the badge gate accepts a candidate response with no metadata', () => {
+test('the badge gate accepts a candidate response with no metadata', () => {
     // 応答分類はバッジ側の共通規則に一本化してあり、署名候補だけの応答でも
     // バッジを出す。各経路は複製を持たず、その規則を呼ぶ。
     const badgeSource = fs.readFileSync(path.join(REPO, 'extension/badge_controller.js'), 'utf8');
@@ -481,7 +481,7 @@ function stealthRgbPng(context, text, { width = 64, height = 64, signature = 'st
     });
 }
 
-test('追補5: the probe matches an RGB PNG whose pixels carry stealth', () => {
+test('the probe matches an RGB PNG whose pixels carry stealth', () => {
     const context = loadScannerContext();
     const png = stealthRgbPng(context, '{"prompt":"rgb pixels"}');
     const probe = context.probeStealthSignature(exactArrayBuffer(png));
@@ -491,7 +491,7 @@ test('追補5: the probe matches an RGB PNG whose pixels carry stealth', () => {
     assert.equal(probe.bitLength, '{"prompt":"rgb pixels"}'.length * 8);
 });
 
-test('追補5: an RGB PNG without the signature is not reported as a candidate', () => {
+test('an RGB PNG without the signature is not reported as a candidate', () => {
     const context = loadScannerContext();
     const plain = makePng(context, {
         width: 32,
@@ -503,7 +503,7 @@ test('追補5: an RGB PNG without the signature is not reported as a candidate',
     assert.equal(context.probeStealthSignature(exactArrayBuffer(plain)), null);
 });
 
-test('追補5: an RGB 16bit PNG stays out of the probe range', () => {
+test('an RGB 16bit PNG stays out of the probe range', () => {
     const context = loadScannerContext();
     const png = makePng(context, {
         width: 16,
@@ -515,7 +515,7 @@ test('追補5: an RGB 16bit PNG stays out of the probe range', () => {
     assert.equal(context.probeStealthSignature(exactArrayBuffer(png)), null);
 });
 
-test('追補5: the probe rejects an invalid length field', () => {
+test('the probe rejects an invalid length field', () => {
     const context = loadScannerContext();
     const build = (bitLength) => {
         const raw = Buffer.alloc(16 * (16 * 4 + 1));
@@ -550,7 +550,7 @@ test('追補5: the probe rejects an invalid length field', () => {
     assert.equal(context.probeStealthSignature(exactArrayBuffer(build(112))), null, 'capacity + 8 is rejected');
 });
 
-test('追補5: a very wide PNG is probed from its leading pixels only', () => {
+test('a very wide PNG is probed from its leading pixels only', () => {
     const context = loadScannerContext();
     // 16bit RGBA、幅 16384。全文をフィルタ解除すると 1 行 131,072 bytes になる。
     const width = 16384;
@@ -579,7 +579,7 @@ test('追補5: a very wide PNG is probed from its leading pixels only', () => {
     assert.ok(elapsed < 5000, `probe took ${elapsed}ms`);
 });
 
-test('追補5: a large RGB payload is probed with the RGB capacity', () => {
+test('a large RGB payload is probed with the RGB capacity', () => {
     const context = loadScannerContext();
     // 512x512 RGB は 786,432 bit 使える。32KiB 超（262,144 bit 超）のペイロードは
     // Alpha 用の容量（width*height）で判定すると落ちる。

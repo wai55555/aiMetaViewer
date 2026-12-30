@@ -4071,7 +4071,7 @@ chrome.runtime.onInstalled.addListener(async (details) => {
 /**
  * Content Scriptからのメッセージを処理
  */
-// --- 遅延注入（Phase 1） ---
+// --- 遅延注入 ---
 // module の値はこの固定対応表のキーとしてのみ解釈する。
 // リクエスト内のファイル名・パスは一切使用しない。
 const LAZY_MODULE_FILES = Object.freeze({

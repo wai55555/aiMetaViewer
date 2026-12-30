@@ -34,7 +34,7 @@ test('extractMetadata PNG path is the scanner-only implementation', () => {
     assert.match(parserSource, /scanPngMetadataBuffer/);
 });
 
-test('B-05 representative PNG cases keep the scanner baseline through extractMetadata', () => {
+test('representative PNG cases keep the scanner baseline through extractMetadata', () => {
     const context = loadScannerContext();
     const dimensions = pngChunkArray(context);
     const cases = [
